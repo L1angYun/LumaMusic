@@ -1,0 +1,717 @@
+//! Native lyric layout, clock-driven highlighting and manual browsing.
+use std::{sync::Arc, time::Duration};
+
+use egui::{
+    Color32, CursorIcon, FontFamily, FontId, Galley, Painter, Pos2, Rect, Sense, Ui, pos2,
+    text::{LayoutJob, TextFormat},
+    vec2,
+};
+
+use crate::library::Line;
+
+#[derive(Default)]
+pub struct Karaoke {
+    // The top of this line is 'offset' points below the reading position.
+    anchor: Option<usize>,
+    offset: f32,
+    velocity: f32,
+    browsing_until: f64,
+    previous_time: f32,
+    was_playing: bool,
+}
+
+impl Karaoke {
+    /// Scrubbing, including a short scrub inside the current verse, always
+    /// leaves manual browsing and re-anchors to the audio clock.
+    pub fn follow_position(&mut self) {
+        self.anchor = None;
+        self.velocity = 0.0;
+        self.offset = 0.0;
+        self.browsing_until = 0.0;
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        lines: &[Line],
+        position: f32,
+        playing: bool,
+        reduced: bool,
+    ) -> Option<f32> {
+        if lines.is_empty() || rect.width() < 40.0 || rect.height() < 40.0 {
+            return None;
+        }
+        let timed = lines[0].time >= 0.0;
+        let cue = cue_at(lines, position);
+        let active = cue.first;
+        let painter = ui.painter().with_clip_rect(rect);
+        let size = (rect.width() / 14.0)
+            .min(rect.height() / 11.5)
+            .clamp(20.0, 52.0)
+            .round();
+        let gap = size * if timed { 0.98 } else { 0.68 };
+        let focus = rect.top()
+            + if timed {
+                rect.height() * 0.43 - size * 0.62
+            } else {
+                size * 0.9
+            };
+        let width = rect.width() - size * 0.72;
+        // egui caches the shaped text. Only ask for lines near the viewport,
+        // so opening a large lyric file doesn't rasterize its entire alphabet.
+        let layout = |index: usize| {
+            let text = &lines[index].text;
+            let (main, translation) = split_translation(text);
+            let font = |s| FontId::new(s, FontFamily::Name("Bold".into()));
+            let mut job = LayoutJob::simple(main.into(), font(size), Color32::WHITE, width);
+            job.sections[0].format.line_height = Some(size * 1.27);
+            if let Some(second) = translation {
+                let mut format =
+                    TextFormat::simple(font(size * 0.65), Color32::from_white_alpha(190));
+                format.line_height = Some(size * 1.01);
+                job.append("\n", 0.0, format.clone());
+                job.append(&second.replace(" / ", "\n"), 0.0, format);
+            }
+            let galley = painter.layout_job(job);
+            // On a two-line lyric, avoid leaving just the final syllable on
+            // the second row. Preserve whole words and the original row count.
+            if translation.is_none()
+                && galley.rows.len() == 2
+                && galley.rows[1].size.x < width * 0.44
+            {
+                let mut balanced = (*galley.job).clone();
+                balanced.wrap.max_width =
+                    0.5 * (galley.rows[0].size.x + galley.rows[1].size.x) + 0.75 * size;
+                let candidate = painter.layout_job(balanced);
+                if candidate.rows.len() == 2 {
+                    return candidate;
+                }
+            }
+            galley
+        };
+        let pitch = |index| layout(index).size().y + gap;
+        let response = ui.interact(rect, ui.id().with("karaoke"), Sense::click_and_drag());
+        let (now, dt) = ui.input(|i| (i.time, i.stable_dt.min(0.065)));
+        let elapsed = position - self.previous_time;
+        let jump = !(-0.025..=0.8).contains(&elapsed) || (!playing && elapsed.abs() > 0.025);
+        if timed && (jump || (playing && !self.was_playing && self.browsing_until > 0.0)) {
+            self.follow_position();
+        }
+        self.was_playing = playing;
+        self.previous_time = position;
+        let mut anchor = self.anchor.unwrap_or(active).min(lines.len() - 1);
+        let wheel = if response.hovered() {
+            ui.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y))
+        } else {
+            0.0
+        };
+        let shift = wheel + response.drag_delta().y;
+        if shift != 0.0 || response.dragged() {
+            self.offset += shift.clamp(-rect.height(), rect.height());
+            self.velocity = 0.0;
+            self.browsing_until = now + 4.0;
+        }
+        // While paused the user can read a different passage without a timer
+        // pulling it back under the pointer. Playback or a seek restores focus.
+        let browsing =
+            !timed || (self.browsing_until > 0.0 && (!playing || now < self.browsing_until));
+        let wait = cue.wait.filter(|_| !browsing);
+        let slot = wait.map_or(0.0, |w| w.visibility(position, reduced) * size * 1.72);
+        let extra_gap = |i: usize| if i + 1 == active { slot } else { 0.0 };
+        if browsing {
+            // Re-base on the next visible line instead of accumulating a
+            // potentially large absolute offset for the whole song.
+            if !timed {
+                // Plain text stops with the last line above the fade, keeping
+                // the screen full even for a short text or one long verse.
+                let mut bottom = focus + self.offset;
+                for index in anchor..lines.len() {
+                    bottom += pitch(index);
+                    if bottom >= rect.bottom() {
+                        break;
+                    }
+                }
+                self.offset += (rect.bottom() - bottom - 0.3 * size).max(0.0);
+            }
+            while self.offset > 0.0 && anchor > 0 {
+                anchor -= 1;
+                self.offset -= pitch(anchor);
+            }
+            while anchor + 1 < lines.len() && self.offset <= -pitch(anchor) {
+                self.offset += pitch(anchor);
+                anchor += 1;
+            }
+            if anchor == 0 {
+                self.offset = self.offset.min(0.0);
+            }
+            if timed && anchor == lines.len() - 1 {
+                let overflow = focus + pitch(anchor) - rect.bottom();
+                self.offset = self.offset.max(-overflow.max(0.0));
+            }
+            if timed && playing {
+                ui.ctx()
+                    .request_repaint_after(Duration::from_secs_f64(self.browsing_until - now));
+            }
+        } else {
+            self.browsing_until = 0.0;
+            let target = if cue.end > active {
+                let first = layout(active);
+                let mut height = first.size().y;
+                // Some formats keep simultaneous vocal lines in separate
+                // entries. Center them together and share the next boundary.
+                for i in active + 1..cue.end {
+                    if height >= rect.height() {
+                        break;
+                    }
+                    height += pitch(i);
+                }
+                let progress = if height > rect.height() * 0.73 {
+                    reading_progress(&lines[active], position, cue.until)
+                } else {
+                    0.0
+                };
+                let first_height = first.rows.first().map_or(size * 1.27, |row| row.height());
+                reading_offset(rect, focus, first_height, height, progress)
+            } else {
+                slot
+            };
+            if anchor != active {
+                if anchor.abs_diff(active) <= 4 {
+                    let distance: f32 = (anchor.min(active)..anchor.max(active)).map(pitch).sum();
+                    self.offset += if active > anchor { distance } else { -distance };
+                } else {
+                    // Skip the intervening verses when seeking across the track.
+                    self.offset = if active > anchor { size } else { -size };
+                    self.velocity = 0.0;
+                }
+                anchor = active;
+            }
+            let error = self.offset - target;
+            if reduced
+                || !playing
+                || self.anchor.is_none()
+                || error.abs() > rect.height()
+                || (error.abs() < 0.08 && self.velocity.abs() < 1.0)
+            {
+                self.offset = target;
+                self.velocity = 0.0;
+            } else {
+                // Closed-form critically damped spring, independent of refresh rate.
+                let omega = 13.4;
+                let decay = (-omega * dt).exp();
+                let b = self.velocity + omega * error;
+                self.offset = target + (error + b * dt) * decay;
+                self.velocity = (self.velocity - omega * b * dt) * decay;
+                ui.ctx().request_repaint();
+            }
+        }
+        self.anchor = Some(anchor);
+        let mut first = anchor;
+        let mut top = focus + self.offset;
+        if let Some(wait) = wait {
+            draw_wait(
+                &painter,
+                pos2(rect.left() + size * 0.36, top - slot + size * 0.62),
+                size,
+                wait,
+                position,
+                reduced,
+            );
+        }
+        while first > 0 && top > rect.top() - gap {
+            first -= 1;
+            top -= pitch(first) + extra_gap(first);
+        }
+        let pointer = response.hover_pos();
+        let mut seek = None;
+        for (index, line) in lines.iter().enumerate().skip(first) {
+            if top > rect.bottom() + gap {
+                break;
+            }
+            let galley = layout(index);
+            let height = galley.size().y;
+            let distance = (top - focus) / (size * 2.25);
+            // The lower rows follow a few milliseconds after the upper ones.
+            let lag =
+                (-self.velocity * 0.027).clamp(-gap * 0.45, gap * 0.45) * (distance * 0.48).tanh();
+            let y = top + lag;
+            top += height + gap + extra_gap(index);
+            if y + height < rect.top() {
+                continue;
+            }
+            let origin = pos2(rect.left() + size * 0.36, y);
+            let hit = Rect::from_min_size(
+                pos2(rect.left(), y - gap * 0.26),
+                vec2(rect.width(), height + gap * 0.52),
+            )
+            .intersect(rect);
+            let hover = timed && response.hovered() && pointer.is_some_and(|p| hit.contains(p));
+            if hover {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                painter.rect_filled(hit, size * 0.38, Color32::from_white_alpha(15));
+                if response.clicked() {
+                    self.follow_position();
+                    seek = Some(line.time);
+                    ui.ctx().request_repaint();
+                }
+            }
+
+            let selected = (cue.first..cue.end).contains(&index);
+            let focus_amount = if browsing || cue.first == cue.end || reduced {
+                f32::from(selected)
+            } else {
+                // Focus the incoming line immediately. Let the outgoing one
+                // lose contrast as it moves rather than flashing both white.
+                0.64 * (1.0 - smooth((distance.abs() - 0.04) / 0.91))
+            };
+            let mut alpha = if !timed {
+                0.89
+            } else if browsing {
+                0.72
+            } else {
+                0.57 - 0.17 * smooth(distance.abs() / 3.4)
+            };
+            alpha += (1.0 - alpha) * focus_amount;
+            if selected {
+                alpha = 1.0;
+            } else if hover {
+                alpha = alpha.max(0.9);
+            }
+            let blur = if browsing || hover || selected || reduced {
+                0.0
+            } else {
+                size * 0.064 * smooth((distance.abs() - 0.57) / 2.1)
+            };
+            let cursor = if selected && !line.words.is_empty() {
+                Some(sung_chars(line, position, cue.until))
+            } else {
+                None
+            };
+            let fade = if timed {
+                rect.height() * 0.135
+            } else {
+                size * 0.87
+            };
+            draw_line(
+                &painter,
+                origin,
+                galley,
+                LineStyle {
+                    alpha,
+                    blur,
+                    cursor,
+                    reduced,
+                    playing,
+                    fade,
+                },
+            );
+        }
+        if playing && timed && !reduced {
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
+        }
+        seek
+    }
+}
+
+fn smooth(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+fn split_translation(text: &str) -> (&str, Option<&str>) {
+    text.split_once(" / ")
+        .or_else(|| text.split_once('\n'))
+        .map_or((text, None), |(main, second)| (main, Some(second)))
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Wait {
+    start: f32,
+    end: f32,
+}
+
+impl Wait {
+    fn visibility(self, position: f32, reduced: bool) -> f32 {
+        if reduced {
+            return 1.0;
+        }
+        let enter = if self.start == 0.0 {
+            1.0
+        } else {
+            smooth((position - self.start) / 0.55)
+        };
+        enter * smooth((self.end - position) / 0.38)
+    }
+}
+
+struct Cue {
+    // [first, end) is the active group. An empty group means the upcoming
+    // line is in view but has not started singing yet.
+    first: usize,
+    end: usize,
+    until: f32,
+    wait: Option<Wait>,
+}
+
+fn cue_at(lines: &[Line], position: f32) -> Cue {
+    let mut cue = Cue {
+        first: 0,
+        end: 0,
+        until: f32::INFINITY,
+        wait: None,
+    };
+    let Some(first) = lines.first().filter(|l| l.time >= 0.0) else {
+        return cue;
+    };
+    let end = lines.partition_point(|line| line.time <= position);
+    if end == 0 {
+        if first.time >= 2.4 {
+            cue.wait = Some(Wait {
+                start: 0.0,
+                end: first.time,
+            });
+        }
+        return cue;
+    }
+    let begin = lines[end - 1].time;
+    cue.first = lines[..end].partition_point(|line| line.time < begin);
+    cue.end = end;
+    if let Some(next) = lines.get(end) {
+        cue.until = next.time;
+        // Bare LRC has no end timestamps. Only infer a rest if a generous
+        // allowance for every simultaneous phrase still leaves a long gap.
+        if next.time - begin >= 9.0 {
+            let start = lines[cue.first..end]
+                .iter()
+                .map(phrase_end)
+                .fold(begin, f32::max);
+            if position >= start && next.time - start >= 4.0 {
+                cue.first = end;
+                cue.wait = Some(Wait {
+                    start,
+                    end: next.time,
+                });
+            }
+        }
+    }
+    cue
+}
+
+fn phrase_end(line: &Line) -> f32 {
+    if let Some((start, word)) = line.words.iter().rev().find(|(_, w)| !w.starts_with(" / ")) {
+        let hold = (word.chars().count() as f32 * 0.25).clamp(1.6, 5.0);
+        return (start + hold).max(line.time + 3.0);
+    }
+    let text = split_translation(&line.text).0;
+    let estimate: f32 = text
+        .chars()
+        .map(|c| if c.is_ascii() { 0.16 } else { 0.39 })
+        .sum();
+    line.time + estimate.max(5.8)
+}
+
+fn draw_wait(p: &Painter, origin: Pos2, size: f32, wait: Wait, position: f32, reduced: bool) {
+    let progress = ((position - wait.start) / (wait.end - wait.start)).clamp(0.0, 1.0);
+    let alpha = wait.visibility(position, reduced);
+    for i in 0..3 {
+        let phase = progress * 3.0 - i as f32;
+        let fill = if reduced {
+            f32::from(phase >= 0.5)
+        } else {
+            smooth(phase)
+        };
+        let radius = size * if reduced { 0.12 } else { 0.115 + 0.028 * fill };
+        let c = origin + vec2(size * (0.17 + i as f32 * 0.53), 0.0);
+        p.circle_filled(
+            c,
+            radius,
+            Color32::from_white_alpha(((96.0 + 150.0 * fill) * alpha) as u8),
+        );
+    }
+}
+
+// For very long paragraphs the reading position needs to advance *within*
+// the timed line. Use syllable progress, falling back to its time interval.
+fn reading_progress(line: &Line, position: f32, next: f32) -> f32 {
+    if !line.words.is_empty() {
+        let n = split_translation(&line.text).0.chars().count().max(1);
+        return (sung_chars(line, position, next) / n as f32).clamp(0.0, 1.0);
+    }
+    let end = if next.is_finite() {
+        next
+    } else {
+        phrase_end(line)
+    };
+    ((position - line.time) / (end - line.time).max(0.001)).clamp(0.0, 1.0)
+}
+
+fn reading_offset(rect: Rect, focus: f32, first_height: f32, height: f32, progress: f32) -> f32 {
+    let inset = rect.height() * 0.135;
+    let first_y = rect.top() + inset - focus;
+    let last_y = rect.bottom() - inset - focus - height;
+    if first_y <= last_y {
+        // A translation is part of the singer's current phrase, not another
+        // future line. Center the entire block if there is enough room.
+        (-0.5 * (height - first_height)).clamp(first_y, last_y)
+    } else {
+        let from_top = (first_height * 0.5 + progress * (height - first_height)).max(0.0);
+        (first_height * 0.5 - from_top).clamp(last_y, first_y)
+    }
+}
+
+// Work in Unicode scalar units, the same coordinate system as egui's glyphs.
+// This preserves inter-word spaces and words split across two visual rows.
+fn sung_chars(line: &Line, position: f32, next: f32) -> f32 {
+    let mut count = 0.0;
+    let mut words = line
+        .words
+        .iter()
+        .take_while(|(_, w)| !w.starts_with(" / "))
+        .peekable();
+    while let Some((start, word)) = words.next() {
+        if position < *start {
+            break;
+        }
+        // Preserve a smooth sweep across simultaneous syllables and across
+        // timestamps collapsed to the same instant by an LRC offset.
+        let mut len = word.chars().count() as f32;
+        while let Some((_, part)) = words.next_if(|item| item.0 <= *start) {
+            len += part.chars().count() as f32;
+        }
+        let end = words
+            .peek()
+            .map_or(*start + (len * 0.21).max(1.2), |w| w.0)
+            .min(next);
+        if position < end {
+            return count + len * (position - start) / (end - start).max(0.001);
+        }
+        count += len;
+    }
+    count
+}
+
+struct LineStyle {
+    alpha: f32,
+    blur: f32,
+    cursor: Option<f32>,
+    reduced: bool,
+    playing: bool,
+    fade: f32,
+}
+
+fn draw_line(painter: &Painter, origin: Pos2, mut galley: Arc<Galley>, style: LineStyle) {
+    let LineStyle {
+        alpha,
+        blur,
+        mut cursor,
+        reduced,
+        playing,
+        fade,
+    } = style;
+    let clip = painter.clip_rect();
+    let scale = galley.pixels_per_point;
+    let snapped = (origin.to_vec2() * scale).round() / scale;
+    let offset = origin.to_vec2() - snapped;
+    // Only copy the meshes that can actually reach the scissor. This matters
+    // for lyrics imported as a single very long paragraph.
+    let layout = Arc::make_mut(&mut galley);
+    let first = layout
+        .rows
+        .partition_point(|row| origin.y + row.max_y() + blur * 2.0 < clip.top());
+    let end = layout
+        .rows
+        .partition_point(|row| origin.y + row.min_y() - blur * 2.0 <= clip.bottom());
+    if first >= end {
+        return;
+    }
+    if first != 0 || end < layout.rows.len() {
+        layout.rows.truncate(end);
+        for row in layout.rows.drain(..first) {
+            if row.ends_with_newline {
+                cursor = None;
+            } else if let Some(n) = &mut cursor {
+                *n -= row.glyphs.len() as f32;
+            }
+        }
+        layout.num_vertices = layout
+            .rows
+            .iter()
+            .map(|row| row.visuals.mesh.vertices.len())
+            .sum();
+        layout.num_indices = layout
+            .rows
+            .iter()
+            .map(|row| row.visuals.mesh.indices.len())
+            .sum();
+    }
+    for placed in &mut layout.rows {
+        let y = origin.y + placed.pos.y;
+        let height = placed.height();
+        placed.pos += offset;
+        let row = Arc::make_mut(&mut placed.row);
+        let sweep = cursor.map(|n| {
+            let i = n.max(0.0) as usize;
+            if n < 0.0 {
+                -height
+            } else if let Some(glyph) = row.glyphs.get(i) {
+                glyph.pos.x + glyph.advance_width * n.fract()
+            } else {
+                row.size.x + height
+            }
+        });
+        if row.ends_with_newline {
+            cursor = None; // The translated line follows the original's overall focus.
+        } else if let Some(n) = &mut cursor {
+            *n -= row.glyphs.len() as f32;
+        }
+        for vertex in &mut row.visuals.mesh.vertices {
+            let screen_y = y + vertex.pos.y;
+            let edge = (screen_y - clip.top()).min(clip.bottom() - screen_y);
+            let mut opacity = alpha * smooth(edge / fade);
+            if let Some(x) = sweep {
+                let phase = (x - vertex.pos.x) / height;
+                // Keep unsung words on the paused line legible, especially
+                // immediately after seeking to the first syllable.
+                let floor = if playing { 0.56 } else { 0.78 };
+                opacity *= floor + (1.0 - floor) * smooth(0.5 + phase * 1.5);
+                if !reduced && playing {
+                    vertex.pos.y -= 0.055 * height * (-phase * phase * 0.82).exp();
+                }
+            }
+            vertex.color = vertex.color.gamma_multiply(opacity);
+        }
+    }
+
+    if blur < 0.2 {
+        painter.galley(snapped.to_pos2(), galley, Color32::WHITE);
+        return;
+    }
+    // Subpixel offsets on the row keep the defocus radius independent of DPI.
+    // Reuse the same glyph meshes for all samples of a small Gaussian kernel.
+    let kernel = [1.0_f32, 4.0, 6.0, 4.0, 1.0];
+    for (x, wx) in kernel.into_iter().enumerate() {
+        for (y, wy) in kernel.into_iter().enumerate() {
+            if wx * wy < 2.0 {
+                continue;
+            }
+            let mut copy = (*galley).clone();
+            let delta = vec2(x as f32 - 2.0, y as f32 - 2.0) * (blur * 0.61);
+            for row in &mut copy.rows {
+                row.pos += delta;
+            }
+            let weight = wx * wy * (1.24 / 252.0);
+            let text =
+                egui::epaint::TextShape::new(snapped.to_pos2(), Arc::new(copy), Color32::WHITE);
+            painter.add(text.with_opacity_factor(weight));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(time: f32, text: &str) -> Line {
+        Line {
+            time,
+            text: text.into(),
+            words: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn intro_never_highlights_a_future_line() {
+        let lines = [line(8.0, "first"), line(11.0, "second")];
+        let intro = cue_at(&lines, 2.0);
+        assert_eq!((intro.first, intro.end), (0, 0));
+        assert_eq!(intro.wait.unwrap().end, 8.0);
+        assert_eq!(cue_at(&lines, 8.0).end, 1);
+        assert!(cue_at(&[line(0.45, "quick")], 0.1).wait.is_none());
+        assert!(cue_at(&[line(-1.0, "untimed")], 100.0).wait.is_none());
+    }
+
+    #[test]
+    fn simultaneous_rows_share_one_time_interval() {
+        let lines = [
+            line(2.0, "A"),
+            line(2.0, "B"),
+            line(2.0, "C"),
+            line(6.5, "D"),
+        ];
+        let cue = cue_at(&lines, 2.0);
+        assert_eq!((cue.first, cue.end, cue.until), (0, 3, 6.5));
+        let cue = cue_at(&lines, 6.5);
+        assert_eq!((cue.first, cue.end), (3, 4));
+        assert!(cue.wait.is_none());
+    }
+
+    #[test]
+    fn interlude_waits_for_last_syllable_and_reverses_on_seek() {
+        let mut first = line(1.0, "甲乙");
+        first.words = vec![(1.0, "甲".into()), (9.0, "乙".into())];
+        let lines = [first, line(18.0, "丙")];
+        assert!(cue_at(&lines, 8.9).wait.is_none());
+        let gap = cue_at(&lines, 12.0);
+        assert_eq!((gap.first, gap.end), (1, 1));
+        assert_eq!(gap.wait.unwrap().end, 18.0);
+        assert!(cue_at(&lines, 18.0).wait.is_none());
+        assert!(cue_at(&lines, 6.0).wait.is_none());
+        assert!(cue_at(&lines, 100.0).wait.is_none());
+    }
+
+    #[test]
+    fn simultaneous_syllables_and_translations_do_not_skip_a_word() {
+        let mut words = line(2.0, "甲乙 / A / B");
+        words.words = vec![
+            (2.0, "甲".into()),
+            (2.0, "乙".into()),
+            (2.0, " / A".into()),
+            (2.0, " / B".into()),
+        ];
+        assert_eq!(sung_chars(&words, 2.0, 3.0), 0.0);
+        assert_eq!(sung_chars(&words, 2.5, 3.0), 1.0);
+        assert_eq!(sung_chars(&words, 3.0, 3.0), 2.0);
+    }
+
+    #[test]
+    fn oversized_verse_reaches_both_edges_of_the_reading_area() {
+        let r = Rect::from_min_size(Pos2::ZERO, vec2(480.0, 500.0));
+        let offset = |height, progress| reading_offset(r, 200.0, 40.0, height, progress);
+        assert_eq!(offset(40.0, 0.0), 0.0);
+        assert_eq!(offset(120.0, 0.0), -40.0);
+        assert_eq!(offset(1500.0, 0.0) + 200.0, 67.5);
+        assert_eq!(offset(1500.0, 1.0) + 200.0 + 1500.0, 432.5);
+        assert!(offset(1500.0, 0.4) > offset(1500.0, 0.6));
+    }
+
+    #[test]
+    fn seeking_discards_the_previous_scroll_velocity() {
+        let mut state = Karaoke {
+            anchor: Some(4),
+            offset: 63.0,
+            velocity: 50.0,
+            browsing_until: 16.0,
+            ..Default::default()
+        };
+        state.follow_position();
+        assert_eq!(state.anchor, None);
+        assert_eq!(
+            (state.offset, state.velocity, state.browsing_until),
+            (0.0, 0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn timestamped_words_use_character_units() {
+        let line = Line {
+            time: 2.0,
+            text: "云间 星河".into(),
+            words: vec![(2.0, "云间 ".into()), (3.0, "星河".into())],
+        };
+        assert_eq!(sung_chars(&line, 1.0, 4.0), 0.0);
+        assert_eq!(sung_chars(&line, 2.5, 4.0), 1.5);
+        assert_eq!(sung_chars(&line, 3.5, 4.0), 4.0);
+        assert_eq!(sung_chars(&line, 4.0, 4.0), 5.0);
+    }
+}
