@@ -18,17 +18,39 @@ pub fn center(x: f32, y: f32, w: f32, h: f32) -> Rect {
     Rect::from_center_size(pos2(x, y), vec2(w, h))
 }
 pub fn setup(ctx: &Context) {
+    // Install the palette into the theme egui will keep after Windows delivers
+    // the system theme on the first frame. Our custom surfaces are always dark.
+    ctx.set_theme(Theme::Dark);
     miuix::Palette::DARK.accent(ACC).apply(ctx);
     let mut d = FontDefinitions::default();
     let fallback = d.families[&FontFamily::Proportional].clone();
+    // Windows supports both system and per-user fonts, including installations
+    // on volumes other than the default system drive.
+    let font_dirs: Vec<_> = [
+        ("WINDIR", "Fonts"),
+        ("LOCALAPPDATA", "Microsoft/Windows/Fonts"),
+    ]
+    .into_iter()
+    .filter_map(|(var, sub)| {
+        std::env::var_os(var).map(|path| std::path::PathBuf::from(path).join(sub))
+    })
+    .collect();
     for (name, files) in [
-        ("Regular", ["MiSans-Regular.ttf", "msyh.ttc"]),
-        ("Bold", ["MiSans-Bold.ttf", "msyhbd.ttc"]),
-        ("Medium", ["MiSans-Medium.ttf", "msyh.ttc"]),
+        (
+            "Regular",
+            ["MiSans-Regular.ttf", "MiSans-Regular.otf", "msyh.ttc"],
+        ),
+        ("Bold", ["MiSans-Bold.ttf", "MiSans-Bold.otf", "msyhbd.ttc"]),
+        (
+            "Medium",
+            ["MiSans-Medium.ttf", "MiSans-Medium.otf", "msyh.ttc"],
+        ),
     ] {
         let mut fonts = fallback.clone();
         if let Some(data) = files.iter().find_map(|file| {
-            std::fs::read(std::path::Path::new("C:/Windows/Fonts").join(file)).ok()
+            font_dirs
+                .iter()
+                .find_map(|dir| std::fs::read(dir.join(file)).ok())
         }) {
             d.font_data
                 .insert(name.into(), std::sync::Arc::new(FontData::from_owned(data)));
@@ -45,6 +67,23 @@ pub fn setup(ctx: &Context) {
     }
     ctx.set_fonts(d);
     ctx.style_mut(|s| {
+        s.visuals.hyperlink_color = ACC;
+        s.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(43, 47, 56);
+        s.visuals.widgets.inactive.bg_fill = Color32::from_rgb(43, 47, 56);
+        s.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(55, 61, 75);
+        s.visuals.widgets.active.weak_bg_fill = Color32::from_rgb(61, 73, 94);
+        s.visuals.widgets.noninteractive.fg_stroke.color = FG;
+        s.visuals.widgets.inactive.fg_stroke.color = FG;
+        s.visuals.widgets.hovered.fg_stroke.color = FG;
+        s.visuals.widgets.active.fg_stroke.color = FG;
+        for widget in [
+            &mut s.visuals.widgets.active,
+            &mut s.visuals.widgets.inactive,
+            &mut s.visuals.widgets.hovered,
+            &mut s.visuals.widgets.open,
+        ] {
+            widget.corner_radius = 10.into();
+        }
         s.visuals.window_fill = Color32::from_rgb(36, 40, 49);
         s.visuals.window_stroke = Stroke::new(1_f32, pale(24));
         s.text_styles
@@ -65,6 +104,7 @@ pub fn font(size: f32, w: u8) -> FontId {
         },
     )
 }
+#[allow(clippy::too_many_arguments)]
 pub fn txt(
     ui: &Ui,
     at: Pos2,
@@ -88,6 +128,7 @@ pub fn txt(
     ui.painter()
         .galley(align.anchor_size(at, gal.size()).min, gal, color);
 }
+#[allow(clippy::too_many_arguments)]
 pub fn label(
     ui: &Ui,
     x: f32,

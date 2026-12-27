@@ -12,12 +12,42 @@ impl App {
         let w = body.width();
         match self.page {
             Page::Qq => {
-                if let Some(a) = self.qq.show(ui, body, &self.lib.tracks) {
+                if let Some(a) = self.qq.show(ui, body, &self.lib.tracks, &self.lib.qq_lists) {
                     match a {
                         qqview::Action::Play(i) => {
-                            self.start(i, (0..self.lib.tracks.len()).collect())
+                            self.start_at(i, (0..self.lib.tracks.len()).collect())
+                        }
+                        qqview::Action::Lyrics(item, index) => {
+                            let track = index.and_then(|i| self.lib.tracks.get(i));
+                            self.finder = Some(lyric_finder::Finder::new(item, track, false));
                         }
                         qqview::Action::Import => self.import(),
+                        qqview::Action::Queue { slot, tracks } => self.start_at(slot, tracks),
+                        qqview::Action::Search(q) => self.qq.submit(ui.ctx(), q),
+                        qqview::Action::Server(title, artist) => {
+                            self.sources.search_from_qq(ui.ctx(), &title, &artist);
+                            self.page = Page::Server;
+                        }
+                        qqview::Action::Save(list) => {
+                            self.qq.select_list(self.lib.qq_lists.len());
+                            self.lib.qq_lists.push(list);
+                            self.dirty = true;
+                            self.say("已保存到 QQ 音乐 · 我的歌单");
+                        }
+                        qqview::Action::Remove(i) => {
+                            if i < self.lib.qq_lists.len() {
+                                self.lib.qq_lists.remove(i);
+                                self.dirty = true;
+                                self.say("已移除歌单，音乐文件保留");
+                            }
+                        }
+                        qqview::Action::Local(list) => {
+                            self.page = Page::List(self.lib.playlists.len());
+                            self.lib.playlists.push(list);
+                            self.catalog_cache.invalidate();
+                            self.query.clear();
+                            self.dirty = true;
+                        }
                         qqview::Action::Open(url) => ui.ctx().open_url(OpenUrl::new_tab(url)),
                     }
                 }
@@ -67,17 +97,9 @@ impl App {
                             .add_filter("本机年报", &["json"])
                             .save_file()
                         {
-                            if !out
-                                .extension()
-                                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-                                || out == dir.join("library.json")
-                            {
-                                self.say("请选择独立的 JSON 文件");
-                            } else {
-                                match fs::write(out, bytes) {
-                                    Ok(_) => self.say("本机年报已导出"),
-                                    Err(e) => self.say(format!("导出失败 · {e}")),
-                                }
+                            match crate::year::save_report(&out, &dir, &bytes) {
+                                Ok(()) => self.say("本机年报已导出"),
+                                Err(e) => self.say(e),
                             }
                         }
                     } else {
@@ -90,7 +112,7 @@ impl App {
                     &self.lib,
                     &mut self.year,
                 ) {
-                    self.start(i, (0..self.lib.tracks.len()).collect())
+                    self.start_at(i, (0..self.lib.tracks.len()).collect())
                 }
             }
             Page::Settings => self.settings(ui, body),
@@ -204,7 +226,16 @@ impl App {
         ui.painter()
             .vline(w, r.y_range(), Stroke::new(1_f32, pale(10)));
         brand(ui, pos2(37., y));
-        label(ui, 61., y, "Luma Music", 18., 2, FG, w - 62.);
+        label(
+            ui,
+            61.,
+            y,
+            "Luma Music",
+            if w < 192. { 16. } else { 18. },
+            2,
+            FG,
+            w - 68.,
+        );
         let sh = if h < 565. { 38. } else { 43. };
         let row = |y| rect(13., y, w - 26., sh - 2.);
         label(ui, 27., 87., "音乐服务", 12., 1, QUIET, w - 55.);
@@ -491,20 +522,25 @@ impl App {
         let x = r.left();
         let y = r.top();
         label(ui, x, y + 20., "设置", 28., 2, FG, r.width());
+        let mut steady = self.steady || self.steady_override;
         for (i, (name, desc)) in [
             ("减少动态效果", "暂停背景流动，关闭歌词弹性动画"),
             ("记录本地播放", "用于最近播放和本机年报，不会上传到 QQ 音乐"),
+            (
+                "稳定刷新",
+                "前台曲库跟随屏幕刷新，适合亮度闪烁时开启。减少动态时暂停",
+            ),
             ("播放记录", "清除最近播放和本机年报数据，保留曲库与歌单"),
         ]
         .into_iter()
         .enumerate()
         {
-            let b = rect(x, y + 64. + i as f32 * 84., r.width(), 76.);
+            let b = rect(x, y + 56. + i as f32 * 68., r.width(), 62.);
             ui.painter().rect_filled(b, 13., PANEL);
             label(
                 ui,
                 x + 22.,
-                b.top() + 25.,
+                b.top() + 20.,
                 name,
                 16.,
                 1,
@@ -514,14 +550,14 @@ impl App {
             label(
                 ui,
                 x + 22.,
-                b.top() + 51.,
+                b.top() + 43.,
                 desc,
                 13.,
                 0,
                 DIM,
                 r.width() - 160.,
             );
-            if i == 2 {
+            if i == 3 {
                 if pill(
                     ui,
                     center(r.right() - 65., b.center().y, 90., 32.),
@@ -534,15 +570,19 @@ impl App {
             } else if ui
                 .put(
                     center(r.right() - 51., b.center().y, 52., 32.),
-                    miuix::Switch::new(if i == 0 {
-                        &mut self.reduced
-                    } else {
-                        &mut self.remember
+                    miuix::Switch::new(match i {
+                        0 => &mut self.reduced,
+                        1 => &mut self.remember,
+                        _ => &mut steady,
                     }),
                 )
                 .changed()
             {
                 self.dirty = true;
+                if i == 2 {
+                    self.steady_override = false;
+                    self.steady = steady;
+                }
                 if i == 1 {
                     self.history_index = None;
                 }
@@ -551,7 +591,7 @@ impl App {
         label(
             ui,
             x + 3.,
-            y + 344.,
+            y + 343.,
             "空格 播放或暂停    ·    左右键 快进或快退    ·    M 静音    ·    F11 全屏    ·    Esc 返回",
             13.,
             0,
@@ -561,7 +601,7 @@ impl App {
         label(
             ui,
             x + 3.,
-            y + 377.,
+            y + 368.,
             format!("数据目录    {}", library::data_dir().display()),
             13.,
             0,
@@ -570,9 +610,28 @@ impl App {
         );
         if pill(
             ui,
-            rect(x, y + 400., 184., 32.),
+            rect(r.right() - 148., y + 1., 148., 36.),
+            Some(S::Import),
+            "批量匹配歌词",
+            false,
+        ) {
+            self.scan_lyrics()
+        }
+        label(
+            ui,
+            x + 206.,
+            y + 405.,
+            format!("图形后端    {}", self.fx.backend()),
+            13.,
+            0,
+            DIM,
+            r.width() - 212.,
+        );
+        if pill(
+            ui,
+            rect(x, y + 389., 184., 32.),
             Some(S::Link),
-            "Luma Music  0.1.0",
+            concat!("Luma Music  ", env!("CARGO_PKG_VERSION")),
             false,
         ) {
             ui.ctx()
@@ -580,7 +639,11 @@ impl App {
         }
     }
     pub(super) fn edges(&self, ui: &mut Ui, r: Rect) {
-        if self.full || self.dialog_open() || ui.input(|i| i.viewport().maximized.unwrap_or(false))
+        if self.finder.is_some()
+            || self.lyric_editor.is_some()
+            || self.full
+            || self.dialog_open()
+            || ui.input(|i| i.viewport().maximized.unwrap_or(false))
         {
             return;
         }
@@ -616,10 +679,12 @@ impl App {
 
     fn remove(&mut self, i: usize) {
         self.catalog_cache.invalidate();
+        self.qq.library_changed();
         let t = self.lib.tracks.remove(i);
         for p in &mut self.lib.playlists {
             p.paths.retain(|path| *path != t.path)
         }
+        let occurrence = self.occurrence();
         self.queue.retain(|j| *j != i);
         for j in &mut self.queue {
             if *j > i {
@@ -646,6 +711,7 @@ impl App {
         {
             *j -= 1;
         }
+        self.back.slot = order::locate(&self.queue, self.current, occurrence);
         self.dirty = true;
     }
     pub(super) fn overlays(&mut self, ui: &mut Ui, r: Rect) {
@@ -687,7 +753,11 @@ impl App {
                 WHITE,
                 w - 22.,
             );
-            ui.ctx().request_repaint_after(Duration::from_millis(200));
+            if let Some((start, _)) = &self.notice {
+                ui.ctx().request_repaint_after(
+                    Duration::from_millis(3405).saturating_sub(start.elapsed()),
+                );
+            }
         }
         if !self.dialog_open() {
             return;
@@ -709,17 +779,18 @@ impl App {
                     ui.separator();
                     if ui.button("下一首播放").clicked() {
                         if self.current != Some(i) {
-                            self.queue.retain(|n| *n != i);
-                            let n = self
-                                .queue
-                                .iter()
-                                .position(|j| Some(*j) == self.current)
-                                .map_or(0, |n| n + 1);
-                            self.queue.insert(n, i);
-                            self.back.enqueue(i);
+                            order::play_next(&mut self.queue, self.current, i, &mut self.back);
                             self.dirty = true;
                             self.say("已加入下一首");
                         }
+                        close = true;
+                    }
+                    if ui.button("在线查找歌词…").clicked() {
+                        self.find_lyrics(i);
+                        close = true;
+                    }
+                    if ui.button("编辑歌词与校时…").clicked() {
+                        self.edit_lyrics(i);
                         close = true;
                     }
                     if ui.button("关联歌词文件…").clicked() {

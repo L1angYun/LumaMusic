@@ -25,15 +25,15 @@ impl<T> Cache<T> {
         Some(item)
     }
     pub fn insert(&mut self, path: PathBuf, item: T) {
-        if self.entries.len() >= self.capacity && !self.entries.contains_key(&path) {
-            if let Some(old) = self
+        if self.entries.len() >= self.capacity
+            && !self.entries.contains_key(&path)
+            && let Some(old) = self
                 .entries
                 .iter()
                 .min_by_key(|(_, v)| v.0)
                 .map(|(p, _)| p.clone())
-            {
-                self.entries.remove(&old);
-            }
+        {
+            self.entries.remove(&old);
         }
         self.clock = self.clock.wrapping_add(1);
         self.entries.insert(path, (self.clock, item));

@@ -238,14 +238,14 @@ fn supported(probe: &Value) -> Result<bool, String> {
     let mut dolby = false;
     let mut duration = None;
     for stream in streams {
-        if let Some(data) = stream["side_data_list"].as_array() {
-            if data.iter().any(|entry| {
+        if let Some(data) = stream["side_data_list"].as_array()
+            && data.iter().any(|entry| {
                 entry["side_data_type"]
                     .as_str()
                     .is_some_and(|s| s.to_ascii_lowercase().contains("encrypt"))
-            }) {
-                return Err(PROTECTED.into());
-            }
+            })
+        {
+            return Err(PROTECTED.into());
         }
         if stream["codec_type"] == "video" && stream["disposition"]["attached_pic"] == 1 {
             continue;
@@ -303,6 +303,11 @@ pub fn prepare_cancellable(
         .and_then(|e| e.to_str())
         .unwrap_or_default();
     if !ext.eq_ignore_ascii_case("m4a") && !ext.eq_ignore_ascii_case("mp4") {
+        return Ok(None);
+    }
+    // Server audio has already passed the native decoder check. The external
+    // probes use a read-only share mode incompatible with delete-on-close.
+    if crate::provider::StreamCache::is_stream(path, data_dir) {
         return Ok(None);
     }
     let source = std::path::absolute(path).map_err(|_| "无法定位本地曲目")?;

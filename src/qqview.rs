@@ -1,8 +1,16 @@
-//! QQ Music metadata search. Only matched tracks in the local index can play here.
+//! Public catalog, user-owned playlists and the optional personal music assistant.
+#[path = "qq_collection.rs"]
+mod collection;
+#[path = "qq_personal.rs"]
+mod personal;
 use crate::design::*;
 use crate::{
     library::Track,
     qqmeta::{self, Hit},
+};
+use crate::{
+    library::{QqList, QqSong},
+    qq_share::Share,
 };
 use egui::*;
 use std::{
@@ -14,8 +22,39 @@ use std::{
 
 pub enum Action {
     Play(usize),
+    Lyrics(Hit, Option<usize>),
     Import,
     Open(String),
+    Search(String),
+    Server(String, String),
+    Save(QqList),
+    Remove(usize),
+    Queue { slot: usize, tracks: Vec<usize> },
+    Local(crate::library::Playlist),
+}
+
+impl Action {
+    // Convert the *row*, not just its track ID, to a position among playable
+    // entries. Two copies of a recording may have different successors.
+    fn in_queue(self, row: usize, matches: impl Iterator<Item = Option<usize>>) -> Self {
+        let Self::Play(id) = self else {
+            return self;
+        };
+        let mut slot = None;
+        let mut tracks = Vec::new();
+        for (pos, entry) in matches.enumerate() {
+            if let Some(track) = entry {
+                if pos == row && id == track {
+                    slot = Some(tracks.len());
+                }
+                tracks.push(track);
+            }
+        }
+        match slot {
+            Some(slot) => Self::Queue { slot, tracks },
+            None => Self::Play(id),
+        }
+    }
 }
 
 struct Request {
@@ -25,6 +64,10 @@ struct Request {
 
 #[derive(Default)]
 pub struct QqView {
+    section: usize,
+    share: Option<Share>,
+    collection: collection::Collection,
+    personal: personal::Personal,
     query: String,
     active: Option<Request>,
     queued: Option<String>,
@@ -38,8 +81,133 @@ pub struct QqView {
 }
 
 impl QqView {
+    pub fn library_changed(&mut self) {
+        self.collection.invalidate();
+        self.local.clear();
+    }
+    pub fn select_list(&mut self, i: usize) {
+        self.section = 1;
+        self.collection.select(i);
+    }
+    pub fn select_section(&mut self, n: usize) {
+        self.section = n.min(3);
+    }
+    fn share_panel(
+        &mut self,
+        ui: &mut Ui,
+        r: Rect,
+        s: Share,
+        tracks: &[Track],
+        lists: &[QqList],
+    ) -> Option<Action> {
+        let kind = match &s {
+            Share::Song(_) => "歌曲",
+            Share::Album(_) => "专辑",
+            Share::Singer(_) => "歌手",
+            Share::Playlist(_) => "歌单",
+        };
+        let x = r.left();
+        let y = r.top() + 21.;
+        label(
+            ui,
+            x,
+            y,
+            format!("QQ 音乐{kind}链接"),
+            20.,
+            2,
+            FG,
+            r.width(),
+        );
+        label(ui, x, y + 38., s.url(), 14., 0, DIM, r.width());
+        if pill(
+            ui,
+            rect(x, y + 71., 156., 36.),
+            Some(S::OpenWithOtherApp),
+            "打开官方页面",
+            false,
+        ) {
+            return Some(Action::Open(s.url()));
+        }
+        if let Share::Song(mid) = &s {
+            let item = shared_song(mid, lists);
+            if pill(
+                ui,
+                rect(x + 169., y + 71., 156., 36.),
+                None,
+                "找逐字歌词",
+                true,
+            ) {
+                let local = local_matches(std::slice::from_ref(&item), tracks)[0]
+                    .as_ref()
+                    .map(|(i, _)| *i);
+                return Some(Action::Lyrics(item, local));
+            }
+            if !item.title.is_empty() {
+                label(
+                    ui,
+                    x,
+                    y + 144.,
+                    format!("{}   ·   {}", item.title, item.artist),
+                    16.,
+                    1,
+                    FG,
+                    r.width(),
+                );
+                let matched = local_matches(std::slice::from_ref(&item), tracks)[0]
+                    .as_ref()
+                    .map(|(i, _)| *i);
+                if let Some(i) = matched
+                    && pill(
+                        ui,
+                        rect(x + 338., y + 71., 138., 36.),
+                        Some(S::Play),
+                        "本地播放",
+                        false,
+                    )
+                {
+                    return Some(Action::Play(i));
+                }
+            } else {
+                label(
+                    ui,
+                    x,
+                    y + 144.,
+                    "按分享链接中的歌曲编号查找 AMLL 歌词，预览后可关联本地歌曲。",
+                    14.,
+                    0,
+                    DIM,
+                    r.width(),
+                );
+            }
+        }
+        if let Share::Playlist(id) = s
+            && pill(
+                ui,
+                rect(x + 169., y + 71., 186., 36.),
+                None,
+                "在个人助手查看歌单",
+                true,
+            )
+        {
+            self.personal.set_playlist(id);
+            self.section = 2;
+        }
+        None
+    }
     /// Home-page submissions share one in-flight request and one replaceable slot.
     pub fn submit(&mut self, ctx: &egui::Context, query: String) {
+        self.section = 0;
+        self.discard_results();
+        if let Some(s) = Share::parse(&query) {
+            self.query = s.url();
+            self.share = Some(s);
+            return;
+        }
+        if query.contains("://") || query.contains("qmk-") {
+            self.query.clear();
+            self.error = Some("请粘贴 QQ 音乐官方歌曲、专辑、歌手或歌单链接".into());
+            return;
+        }
         self.query = query
             .trim()
             .chars()
@@ -61,6 +229,7 @@ impl QqView {
     }
 
     fn discard_results(&mut self) {
+        self.share = None;
         self.queued = None;
         self.searched = false;
         self.error = None;
@@ -113,7 +282,13 @@ impl QqView {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, r: Rect, tracks: &[Track]) -> Option<Action> {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        r: Rect,
+        tracks: &[Track],
+        lists: &[QqList],
+    ) -> Option<Action> {
         self.poll(ui.ctx());
         ui.scope_builder(
             UiBuilder::new()
@@ -123,56 +298,80 @@ impl QqView {
             |ui| {
                 ui.set_clip_rect(ui.clip_rect().intersect(r));
                 ui.painter().rect_filled(r, 0, BASE);
-                let compact = r.width() < 480.;
                 let x = r.left();
-                let top = r.top();
-                let import_width = if compact { 108. } else { 142. };
-                label(
-                    ui,
-                    x,
-                    top + 21.,
-                    "QQ 音乐",
-                    if compact { 25. } else { 30. },
-                    2,
-                    FG,
-                    r.width() - import_width - 8.,
-                );
-                let import = rect(r.right() - import_width, top + 2., import_width, 38.);
+                let y = r.top();
+                let right = r.right();
+                label(ui, x, y + 21., "QQ 音乐", 30., 2, FG, r.width() - 268.);
                 if pill(
                     ui,
-                    import,
+                    rect(right - 246., y + 2., 116., 36.),
+                    Some(S::OpenWithOtherApp),
+                    "打开官网",
+                    false,
+                ) {
+                    return Some(Action::Open("https://y.qq.com/".into()));
+                }
+                if pill(
+                    ui,
+                    rect(right - 120., y + 2., 120., 36.),
                     Some(S::Import),
-                    if compact {
-                        "导入歌单"
-                    } else {
-                        "导入歌单文件"
-                    },
+                    "导入歌单",
                     false,
                 ) {
                     return Some(Action::Import);
                 }
-                label(
-                    ui,
-                    x,
-                    top + 60.,
-                    if compact {
-                        "公开曲目搜索 · 仅播放本地文件"
-                    } else {
-                        "搜索公开曲目信息，仅播放已匹配的本地文件。暂不支持 QQ 账号登录。"
-                    },
-                    14.,
-                    0,
-                    DIM,
-                    r.width(),
-                );
-                let bar = rect(x, top + 88., r.width(), 46.);
+                let sections = ["搜索", "我的歌单", "个人助手", "听歌报告"];
+                let mut left = x;
+                for (i, name) in sections.iter().enumerate() {
+                    let w = if i == 0 { 44. } else { 74. };
+                    let area = rect(left, y + 54., w, 42.);
+                    let resp = hit(ui, area, ("qq-section", i));
+                    if resp.clicked() {
+                        self.section = i;
+                    }
+                    let on = i == self.section;
+                    label(
+                        ui,
+                        left + 2.,
+                        area.center().y,
+                        *name,
+                        16.,
+                        if on { 2 } else { 1 },
+                        if on {
+                            FG
+                        } else if resp.hovered() {
+                            ACC
+                        } else {
+                            DIM
+                        },
+                        w,
+                    );
+                    if on {
+                        ui.painter()
+                            .rect_filled(rect(left + 2., y + 92., w - 10., 3.), 1.5, ACC);
+                    }
+                    left += w + 18.;
+                }
+                ui.painter()
+                    .hline(r.x_range(), y + 96., Stroke::new(1_f32, pale(18)));
+                let content = rect(x, y + 116., r.width(), r.height() - 116.);
+                if self.section == 1 {
+                    return self.collection.show(ui, content, tracks, lists);
+                }
+                if self.section >= 2 {
+                    return self.personal.show(ui, content, tracks, self.section == 3);
+                }
+                let bar = rect(x, content.top(), r.width(), 46.);
                 self.search_bar(ui, bar);
                 let body = rect(
                     x,
-                    bar.bottom() + 18.,
+                    bar.bottom() + 16.,
                     r.width(),
-                    r.bottom() - bar.bottom() - 18.,
+                    r.bottom() - bar.bottom() - 16.,
                 );
+                if let Some(share) = self.share.clone() {
+                    return self.share_panel(ui, body, share, tracks, lists);
+                }
                 if self.hits.iter().all(Vec::is_empty) {
                     self.empty(ui, body);
                     return None;
@@ -244,40 +443,16 @@ impl QqView {
                     r.width() - 106.,
                 );
                 let list = rect(x, body.top() + 44., r.width(), body.height() - 44.);
-                ui.painter()
-                    .hline(list.x_range(), list.top(), Stroke::new(1_f32, pale(18)));
-                let mut action = None;
-                ui.scope_builder(
-                    UiBuilder::new()
-                        .max_rect(list)
-                        .layout(Layout::top_down(Align::Min)),
-                    |ui| {
-                        ui.set_clip_rect(ui.clip_rect().intersect(list));
-                        ui.spacing_mut().item_spacing.y = 2.;
-                        let mut scroll = ScrollArea::vertical()
-                            .id_salt("qq-results")
-                            .auto_shrink([false; 2]);
-                        if std::mem::take(&mut self.reset_scroll) {
-                            scroll = scroll.vertical_scroll_offset(0.);
-                        }
-                        scroll.show_rows(ui, 64., hits.len(), |ui, rows| {
-                            for i in rows {
-                                let (_, row) = ui.allocate_space(vec2(ui.available_width(), 64.));
-                                let local = if self.category == 0 {
-                                    self.local[i].as_ref().map(|(index, _)| *index)
-                                } else {
-                                    None
-                                };
-                                if let Some(selected) =
-                                    result_row(ui, row, &hits[i], i, local, self.category)
-                                {
-                                    action = Some(selected);
-                                }
-                            }
-                        });
-                    },
-                );
-                action
+                let reset = std::mem::take(&mut self.reset_scroll);
+                rows(ui, list, "qq-results", hits.len(), reset, |ui, row, i| {
+                    let local = if self.category == 0 {
+                        self.local[i].as_ref().map(|(index, _)| *index)
+                    } else {
+                        None
+                    };
+                    result_row(ui, row, &hits[i], i, local, self.category)
+                        .map(|a| a.in_queue(i, self.local.iter().map(|e| e.as_ref().map(|v| v.0))))
+                })
             },
         )
         .inner
@@ -306,13 +481,13 @@ impl QqView {
             edit,
             TextEdit::singleline(&mut self.query)
                 .id(id)
-                .char_limit(120)
+                .char_limit(2048)
                 .font(font(16., 0))
                 .frame(false)
                 .margin(Margin::ZERO)
                 .vertical_align(Align::Center)
                 .text_color(FG)
-                .hint_text(RichText::new("搜索歌名或歌手").color(QUIET))
+                .hint_text(RichText::new("搜索歌名、歌手，或粘贴 QQ 音乐分享链接").color(QUIET))
                 .min_size(edit.size())
                 .desired_width(edit.width()),
         );
@@ -381,7 +556,7 @@ impl QqView {
         } else {
             (
                 "按歌名或歌手搜索",
-                "还可以导入 JSON、CSV、TSV 或 TXT 歌单，匹配本地歌曲。",
+                "可直接播放匹配的本地歌曲，或打开 QQ 音乐官方页面查看播放与歌词。",
             )
         };
         let x = r.center().x;
@@ -424,6 +599,45 @@ impl QqView {
     }
 }
 
+fn rows<T>(
+    ui: &mut Ui,
+    area: Rect,
+    id: &'static str,
+    n: usize,
+    reset: bool,
+    mut paint: impl FnMut(&mut Ui, Rect, usize) -> Option<T>,
+) -> Option<T> {
+    if area.height() < 2. || area.width() < 2. {
+        return None;
+    }
+    let mut selected = None;
+    ui.painter()
+        .hline(area.x_range(), area.top(), Stroke::new(1_f32, pale(18)));
+    ui.scope_builder(
+        UiBuilder::new()
+            .id_salt(id)
+            .max_rect(area)
+            .layout(Layout::top_down(Align::Min)),
+        |ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(area));
+            ui.spacing_mut().item_spacing.y = 2.;
+            let mut scroll = ScrollArea::vertical().id_salt(id).auto_shrink([false; 2]);
+            if reset {
+                scroll = scroll.vertical_scroll_offset(0.);
+            }
+            scroll.show_rows(ui, 64., n, |ui, visible| {
+                for i in visible {
+                    let (_, slot) = ui.allocate_space(vec2(ui.available_width(), 64.));
+                    if let Some(a) = paint(ui, slot, i) {
+                        selected = Some(a)
+                    }
+                }
+            });
+        },
+    );
+    selected
+}
+
 fn result_row(
     ui: &mut Ui,
     r: Rect,
@@ -441,11 +655,12 @@ fn result_row(
         36.,
     );
     let play = rect(external.left() - 100., y - 18., 96., 36.);
+    let lyric = rect(play.left() - 70., y - 18., 64., 36.);
     let content = rect(
         r.left(),
         r.top(),
-        if local.is_some() {
-            play.left()
+        if category == 0 {
+            lyric.left()
         } else {
             external.left()
         } - r.left(),
@@ -454,11 +669,40 @@ fn result_row(
     let row = hit(ui, content, ("qq-title", index)).on_hover_text(if local.is_some() {
         "播放本地文件"
     } else {
-        "在浏览器中打开 QQ 音乐官方详情页"
+        if item.mid.is_empty() {
+            "查询 QQ 音乐"
+        } else {
+            "打开 QQ 音乐官方页面"
+        }
     });
-    let link =
-        hit(ui, external, ("qq-link", index)).on_hover_text("在浏览器中打开 QQ 音乐官方详情页");
-    let button = local.map(|_| hit(ui, play, ("qq-play", index)));
+    let link = hit(ui, external, ("qq-link", index)).on_hover_text(if item.mid.is_empty() {
+        "在 QQ 音乐搜索"
+    } else {
+        "播放权限和歌词由 QQ 音乐官网提供"
+    });
+    if category == 0 {
+        let response = hit(ui, lyric, ("qq-find-lyrics", index))
+            .on_hover_text("按 QQ 歌曲标识查逐字歌词或按曲名查 LRC");
+        let color = if response.hovered() || response.has_focus() {
+            ACC
+        } else {
+            DIM
+        };
+        txt(
+            ui,
+            lyric.center(),
+            Align2::CENTER_CENTER,
+            "找歌词",
+            14.,
+            0,
+            color,
+            60.,
+        );
+        if response.clicked() {
+            return Some(Action::Lyrics(item.clone(), local));
+        }
+    }
+    let button = (category == 0).then(|| hit(ui, play, ("qq-play", index)));
     let play_hover = button
         .as_ref()
         .is_some_and(|b| b.hovered() || b.has_focus());
@@ -480,7 +724,7 @@ fn result_row(
             36.,
         );
     }
-    let album = r.width() >= 680. && !item.album.is_empty();
+    let album = r.width() >= 772. && !item.album.is_empty();
     let end = if album {
         r.left() + r.width() * 0.46
     } else {
@@ -521,7 +765,7 @@ fn result_row(
             14.,
             0,
             DIM,
-            play.left() - end - 18.,
+            content.right() - end - 18.,
         );
     }
     if let Some(i) = local {
@@ -534,6 +778,21 @@ fn result_row(
         if row.clicked() || button.is_some_and(|b| b.clicked()) {
             return Some(Action::Play(i));
         }
+    } else if category == 0 {
+        let b = button.unwrap();
+        label(
+            ui,
+            play.left() + 9.,
+            y,
+            "个人曲库",
+            14.,
+            0,
+            if play_hover { ACC } else { DIM },
+            82.,
+        );
+        if b.on_hover_text("到自己已授权的在线曲库查找").clicked() {
+            return Some(Action::Server(item.title.clone(), item.artist.clone()));
+        }
     }
     let tint = if link.hovered() || link.has_focus() {
         ACC
@@ -541,7 +800,22 @@ fn result_row(
         DIM
     };
     if !compact {
-        label(ui, external.left() + 6., y, "官方详情", 14., 0, tint, 64.);
+        label(
+            ui,
+            external.left() + 6.,
+            y,
+            if item.mid.is_empty() {
+                "搜索歌曲"
+            } else if category == 0 {
+                "官方页面"
+            } else {
+                "官方详情"
+            },
+            14.,
+            0,
+            tint,
+            64.,
+        );
     }
     draw(
         ui,
@@ -552,12 +826,17 @@ fn result_row(
         tint,
     );
     if link.clicked() || (local.is_none() && row.clicked()) {
-        // Only an alphanumeric identifier from qqmeta can enter this fixed origin.
-        return Some(Action::Open(format!(
-            "https://y.qq.com/n/ryqq/{}/{}",
-            ["songDetail", "singer", "albumDetail"][category],
-            item.mid
-        )));
+        let target = match category {
+            1 => Share::Singer(item.mid.clone()),
+            2 => Share::Album(item.mid.clone()),
+            _ => Share::Song(item.mid.clone()),
+        }
+        .url();
+        return Some(if target.is_empty() {
+            Action::Search(format!("{} {}", item.title, item.artist))
+        } else {
+            Action::Open(target)
+        });
     }
     None
 }
@@ -583,6 +862,21 @@ fn artists(s: &str) -> Vec<String> {
     names
 }
 
+fn shared_song(mid: &str, lists: &[QqList]) -> Hit {
+    // Resolve metadata from a user's own imports without forwarding a share URL.
+    let song = lists
+        .iter()
+        .flat_map(|list| &list.songs)
+        .find(|song| song.mid == mid && !song.title.is_empty());
+    Hit {
+        mid: mid.into(),
+        numeric_id: mid.parse().ok().filter(|&i| i > 0),
+        title: song.map(|s| s.title.clone()).unwrap_or_default(),
+        artist: song.map(|s| s.artist.clone()).unwrap_or_default(),
+        album: song.map(|s| s.album.clone()).unwrap_or_default(),
+    }
+}
+
 fn local_matches(hits: &[Hit], tracks: &[Track]) -> Vec<Option<(usize, PathBuf)>> {
     let mut wanted: HashMap<String, Vec<_>> = HashMap::new();
     for (i, song) in hits.iter().enumerate() {
@@ -604,6 +898,9 @@ fn local_matches(hits: &[Hit], tracks: &[Track]) -> Vec<Option<(usize, PathBuf)>
         let names = artists(&track.artist);
         for (i, artist, album) in candidates {
             if *artist != names {
+                continue;
+            }
+            if !album.is_empty() && *album != normalized(&track.album) {
                 continue;
             }
             let score = if !album.is_empty() && *album == normalized(&track.album) {
@@ -629,6 +926,7 @@ mod tests {
 
     fn sample() -> Hit {
         Hit {
+            numeric_id: None,
             mid: "sample".into(),
             title: "测试歌曲".into(),
             artist: "甲 / 乙".into(),
@@ -659,6 +957,30 @@ mod tests {
     }
 
     #[test]
+    fn rejects_other_version_even_if_only_match() {
+        for album in ["现场", "重制版", "未知专辑", ""] {
+            let track = Track {
+                title: "测试歌曲".into(),
+                artist: "甲 / 乙".into(),
+                album: album.into(),
+                ..Default::default()
+            };
+            assert!(local_matches(&[sample()], &[track])[0].is_none());
+        }
+    }
+    #[test]
+    fn shared_links_never_become_search_requests() {
+        let mut page = QqView::default();
+        for text in [
+            "https://y.qq.com/n/ryqq/songDetail/abc1?from=test",
+            "https://other.invalid/test",
+        ] {
+            page.submit(&Context::default(), text.into());
+            assert!(page.active.is_none());
+        }
+    }
+
+    #[test]
     fn late_reply_after_input_change_is_ignored() {
         let (tx, result) = mpsc::channel();
         let mut page = QqView {
@@ -672,5 +994,34 @@ mod tests {
         tx.send(Ok([vec![sample()], vec![], vec![]])).unwrap();
         page.poll(&Context::default());
         assert!(page.hits.iter().all(Vec::is_empty) && page.active.is_none() && !page.searched);
+    }
+
+    #[test]
+    fn shared_song_uses_only_exact_user_imports_and_can_keep_a_bare_mid() {
+        let list = [QqList {
+            name: "收藏".into(),
+            songs: vec![QqSong {
+                mid: "a9".into(),
+                title: "示例".into(),
+                artist: "歌手甲".into(),
+                ..Default::default()
+            }],
+        }];
+        assert_eq!(shared_song("a9", &list).title, "示例");
+        let unknown = shared_song("A9", &list);
+        assert!(unknown.title.is_empty());
+        assert_eq!(unknown.mid, "A9");
+        assert_eq!(shared_song("232", &[]).numeric_id, Some(232));
+    }
+
+    #[test]
+    fn queue_maps_selected_row_after_unmatched_and_repeated_entries() {
+        let source = [Some(4), None, Some(9), Some(4), Some(6)];
+        let action = Action::Play(4).in_queue(3, source.into_iter());
+        let Action::Queue { slot, tracks } = action else {
+            panic!("no playlist")
+        };
+        assert_eq!(slot, 2);
+        assert_eq!(tracks, [4, 9, 4, 6]);
     }
 }

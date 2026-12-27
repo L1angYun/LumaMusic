@@ -17,6 +17,7 @@ void main() {
 #[derive(Default)]
 pub struct Visuals {
     pipeline: Option<Pipeline>,
+    dx: Option<crate::dxvisuals::DxVisuals>,
 }
 
 #[derive(Clone, Copy)]
@@ -32,6 +33,26 @@ struct Pipeline {
 }
 
 impl Visuals {
+    pub fn from_state(cc: &eframe::CreationContext<'_>) -> Self {
+        if let Some(rs) = cc.wgpu_render_state.as_ref() {
+            return Self {
+                pipeline: None,
+                dx: Some(crate::dxvisuals::DxVisuals::new(rs)),
+            };
+        }
+        cc.gl
+            .as_ref()
+            .and_then(|gl| Self::new(gl).ok())
+            .unwrap_or_default()
+    }
+    pub fn backend(&self) -> &'static str {
+        if self.dx.is_some() {
+            "Direct3D 12"
+        } else {
+            "OpenGL"
+        }
+    }
+
     pub fn new(gl: &Arc<glow::Context>) -> Result<Self, String> {
         let version = gl.version();
         if version.major < 3 || (!version.is_embedded && (version.major, version.minor) < (3, 1)) {
@@ -49,7 +70,7 @@ impl Visuals {
                 None
             }
         };
-        Ok(Self { pipeline })
+        Ok(Self { pipeline, dx: None })
     }
 
     pub fn paint(
@@ -61,6 +82,10 @@ impl Visuals {
         palette: [[f32; 3]; 4],
         a: &Analysis,
     ) {
+        if let Some(dx) = &self.dx {
+            dx.paint(painter, rect, mode, time, palette, a);
+            return;
+        }
         if !rect.is_positive() || !painter.is_visible() {
             return;
         }

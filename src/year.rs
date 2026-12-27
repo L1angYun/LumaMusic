@@ -1,7 +1,7 @@
 use crate::library::History;
 use chrono::{Datelike, Local, TimeZone};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Default, Clone)]
 pub struct Summary {
@@ -56,16 +56,42 @@ pub fn summarize(items: &[History], year: i32) -> Summary {
 mod tests {
     use super::*;
 
+    #[test]
+    fn reports_never_replace_a_library_or_an_existing_export() {
+        use std::fs;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("checks/tmp");
+        fs::create_dir_all(&root).unwrap();
+        let dir = tempfile::tempdir_in(root).unwrap();
+        let data = dir.path();
+        let index = data.join("library.json");
+        let report = data.join("report.JSON");
+        assert!(save_report(&index, data, b"report").is_err());
+        assert!(!index.exists());
+        fs::write(&index, b"original library").unwrap();
+        #[cfg(windows)]
+        assert!(save_report(&data.join("LIBRARY.JSON"), data, b"report").is_err());
+        assert_eq!(fs::read(&index).unwrap(), b"original library");
+        assert!(save_report(&data.join("report.mp3"), data, b"report").is_err());
+        save_report(&report, data, b"first").unwrap();
+        assert!(
+            save_report(&report, data, b"second")
+                .unwrap_err()
+                .contains("未覆盖")
+        );
+        assert_eq!(fs::read(&report).unwrap(), b"first");
+        assert_eq!(fs::read_dir(data).unwrap().count(), 2);
+    }
+
     fn entry(path: &str, year: i32, month: u32, day: u32, seconds: f32) -> History {
-        let mut h = History::default();
-        h.path = path.into();
-        h.started = Local
-            .with_ymd_and_hms(year, month, day, 12, 0, 0)
-            .single()
-            .unwrap()
-            .timestamp() as u64;
-        h.seconds = seconds;
-        h
+        History {
+            path: path.into(),
+            started: Local
+                .with_ymd_and_hms(year, month, day, 12, 0, 0)
+                .single()
+                .unwrap()
+                .timestamp() as u64,
+            seconds,
+        }
     }
 
     #[test]
@@ -97,6 +123,36 @@ mod tests {
         assert!(s.top.is_empty());
         assert_eq!(s.months, [0.0; 12]);
     }
+}
+
+/// Publish only complete reports and never replace an existing file, even
+/// through a different name for the library or a concurrent export.
+pub fn save_report(out: &Path, data: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::{self, Write};
+    if !out
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+    {
+        return Err("请选择以 .json 结尾的新文件名".into());
+    }
+    if crate::library::path_key(out) == crate::library::path_key(&data.join("library.json")) {
+        return Err("此文件名由曲库索引使用，请更换年报文件名".into());
+    }
+    let dir = out.parent().ok_or("请选择年报保存目录")?;
+    let write = || -> io::Result<()> {
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        tmp.write_all(bytes)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist_noclobber(out).map_err(|e| e.error)?;
+        Ok(())
+    };
+    write().map_err(|e| {
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            "文件已存在，未覆盖。请更换年报文件名".to_owned()
+        } else {
+            format!("年报导出失败，{e}")
+        }
+    })
 }
 
 /// Avoid serializing Library or History here: they contain local paths, playlist

@@ -11,13 +11,29 @@ impl App {
         let d = self.engine.duration();
         if d > 0. { d } else { self.track().duration }
     }
-    pub(super) fn start(&mut self, i: usize, queue: Vec<usize>) {
+    pub(super) fn start_at(&mut self, slot: usize, queue: Vec<usize>) {
+        let Some(&i) = queue.get(slot) else { return };
         if i >= self.lib.tracks.len() {
             return;
         }
         self.queue = queue;
         self.back.clear();
+        self.back.slot = Some(slot);
         self.select(i);
+    }
+    pub(super) fn queue_slot(&self) -> Option<usize> {
+        self.back
+            .slot
+            .filter(|&n| self.queue.get(n).copied() == self.current && self.current.is_some())
+            .or_else(|| order::locate(&self.queue, self.current, 0))
+    }
+    pub(super) fn occurrence(&self) -> usize {
+        self.queue_slot().map_or(0, |n| {
+            self.queue[..n]
+                .iter()
+                .filter(|&&i| Some(i) == self.current)
+                .count()
+        })
     }
     pub(super) fn select(&mut self, i: usize) {
         if i >= self.lib.tracks.len() {
@@ -25,6 +41,7 @@ impl App {
         }
         let changed = self.current != Some(i) || self.remote.is_some();
         self.current = Some(i);
+        self.back.slot = self.queue_slot();
         self.engine.stop();
         self.remote = None;
         if changed {
@@ -70,7 +87,15 @@ impl App {
         if self.current.is_none() && self.remote.is_none() {
             return;
         }
-        let t = t.clamp(0., self.duration().max(0.));
+        if !t.is_finite() {
+            return;
+        }
+        let duration = self.duration();
+        let t = if duration.is_finite() && duration > 0. {
+            t.clamp(0., duration)
+        } else {
+            t.max(0.)
+        };
         if !self.loaded {
             self.play();
             if !self.loaded {
@@ -80,12 +105,19 @@ impl App {
         if let Err(e) = self.engine.seek(t) {
             self.say(e)
         } else {
+            self.karaoke.follow_position();
             self.ledger.reset(t)
         }
     }
     pub(super) fn step(&mut self, prev: bool, natural: bool) {
-        if self.remote.is_some() && natural {
-            if self.cycle_mode == 1 {
+        if self.remote.is_some() {
+            if !natural {
+                // A server selection has no implicit relationship with the local queue.
+                self.deep = false;
+                self.queue_open = false;
+                self.page = Page::Server;
+                self.say("请从个人服务器选择下一首歌曲");
+            } else if self.cycle_mode == 1 {
                 self.play()
             } else {
                 self.engine.stop();
@@ -134,7 +166,9 @@ impl App {
         let ico = [S::Refresh, S::Refresh, S::Sort2, S::OrderedList][i];
         if icon(ui, x, y, 19., ico, if i == 0 { DIM } else { ACC }, name) {
             self.cycle_mode = (self.cycle_mode + 1) % 4;
+            let slot = self.queue_slot();
             self.back.clear();
+            self.back.slot = slot;
             self.dirty = true;
             self.say(["列表循环", "单曲循环", "随机播放", "顺序播放"][self.cycle_mode as usize]);
         }
@@ -203,6 +237,9 @@ impl App {
     }
     pub(super) fn shortcuts(&mut self, ctx: &Context) {
         let key = |k| ctx.input(|i| i.key_pressed(k));
+        if self.finder.is_some() || self.lyric_editor.is_some() {
+            return;
+        }
         if key(Key::Escape) {
             if self.menu.is_some()
                 || self.delete_list.is_some()
@@ -348,6 +385,7 @@ impl App {
             self.queue_open = false
         }
         let list = rect(x, y + 54., r.width(), r.height() - 58.);
+        let current_slot = self.queue_slot();
         ui.scope_builder(UiBuilder::new().max_rect(list), |ui| {
             ui.set_clip_rect(list);
             ui.spacing_mut().item_spacing.y = 2.;
@@ -362,8 +400,8 @@ impl App {
                             ui.allocate_exact_size(vec2(list.width() - 8., 56.), Sense::hover());
                         let t = self.lib.tracks[i].clone();
                         let y = r.center().y;
-                        let resp = hit(ui, rect(x, y - 27., r.width() - 40., 54.), ("jump", i));
-                        let on = Some(i) == self.current;
+                        let resp = hit(ui, rect(x, y - 27., r.width() - 40., 54.), ("jump", n));
+                        let on = Some(n) == current_slot;
                         if on || resp.hovered() {
                             ui.painter()
                                 .rect_filled(r, 9., pale(if on { 24 } else { 12 }));
@@ -390,12 +428,15 @@ impl App {
                             r.width() - 106.,
                         );
                         if resp.clicked() {
+                            self.back.slot = Some(n);
                             self.select(i)
                         }
                         if !on && icon(ui, r.right() - 17., y, 14., S::Close1, DIM, "移出队列")
                         {
                             self.queue.remove(n);
                             self.back.clear();
+                            self.back.slot =
+                                current_slot.map(|slot| if slot > n { slot - 1 } else { slot });
                             self.dirty = true;
                             break;
                         }

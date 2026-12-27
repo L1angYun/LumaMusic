@@ -3,23 +3,113 @@
 use serde_json::Value;
 use std::{
     io::{self, Read, Write},
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 use ureq::{Agent, Body};
 use url::{Host, Url};
+use zeroize::Zeroizing;
+
+#[path = "server_lyrics.rs"]
+mod server_lyrics;
+#[path = "stream_cache.rs"]
+mod stream_cache;
+pub(crate) use stream_cache::StreamCache;
 
 const MAX_AUDIO: u64 = 512 * 1024 * 1024;
 const MAX_RESULTS: usize = 100;
 const TOO_LARGE: &str = "单首歌曲不能超过 512 MiB";
 const AUTH_ERROR: &str = "请检查 API Key、访问权限和服务器的 API Key 与表单 POST 支持";
+const CANCELLED: &str = "已取消传输";
+
+// One selection owns one transfer. Polling a snapshot never consumes an event
+// or grows an event queue while the window is minimized.
+#[derive(Default)]
+pub(crate) struct Transfer {
+    cancelled: AtomicBool,
+    received: AtomicU64,
+    total: AtomicU64,
+    notify: Option<Box<dyn Fn(Duration) + Send + Sync>>,
+}
+
+impl Transfer {
+    pub(crate) fn notifying(notify: impl Fn(Duration) + Send + Sync + 'static) -> Self {
+        Self {
+            notify: Some(Box::new(notify)),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn snapshot(&self) -> (u64, Option<u64>) {
+        let received = self.received.load(Ordering::Acquire);
+        let total = self.total.load(Ordering::Relaxed);
+        (received, (total > 0).then_some(total))
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(CANCELLED.into());
+        }
+        Ok(())
+    }
+}
+
+struct AudioReader<'a, R> {
+    stream: R,
+    transfer: &'a Transfer,
+    next_update: Instant,
+}
+
+impl<R: Read> Read for AudioReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // An in-progress socket read is bounded by timeout_per_read. Never
+        // forward its bytes to the file after a cancellation.
+        self.transfer.check().map_err(io::Error::other)?;
+        let n = self.stream.read(buf)?;
+        self.transfer.check().map_err(io::Error::other)?;
+        self.transfer
+            .received
+            .fetch_add(n as u64, Ordering::Release);
+        // Schedule one trailing refresh per burst of bytes. Stalled sockets
+        // and idle pages never schedule a timer or a stream of progress events.
+        if n > 0
+            && let Some(notify) = &self.transfer.notify
+        {
+            let now = Instant::now();
+            if now >= self.next_update {
+                let interval = Duration::from_millis(150);
+                self.next_update = now + interval;
+                notify(interval);
+            }
+        }
+        Ok(n)
+    }
+}
+
+fn transfer_error(transfer: &Transfer, error: io::Error, fallback: &str) -> String {
+    if transfer.check().is_err() {
+        return CANCELLED.into();
+    }
+    match error.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => "音频传输超时，请重试".into(),
+        _ => fallback.into(),
+    }
+}
 
 #[derive(Clone)]
 pub struct Server {
     rest: Url,
-    key: Arc<str>,
+    key: Arc<Zeroizing<String>>,
     agent: Agent,
+    transfer: Option<Arc<Transfer>>,
 }
 
 #[derive(Clone)]
@@ -73,16 +163,25 @@ impl Server {
             .http_status_as_error(false)
             .max_redirects(0)
             .proxy(None)
-            .timeout_connect(Some(Duration::from_secs(8)))
-            .timeout_per_read(Some(Duration::from_secs(15)))
-            .timeout_recv_response(Some(Duration::from_secs(15)))
+            .timeout_resolve(Some(Duration::from_secs(5)))
+            .timeout_connect(Some(Duration::from_secs(6)))
+            .timeout_per_read(Some(Duration::from_secs(5)))
+            .timeout_per_write(Some(Duration::from_secs(5)))
+            .timeout_recv_response(Some(Duration::from_secs(10)))
             .build()
             .into();
         Ok(Self {
             rest,
-            key: key.into(),
+            key: Arc::new(Zeroizing::new(key.to_owned())),
             agent,
+            transfer: None,
         })
+    }
+
+    /// Attach progress only to the worker's clone, never to the session client.
+    pub(crate) fn for_transfer(mut self, transfer: Arc<Transfer>) -> Self {
+        self.transfer = Some(transfer);
+        self
     }
 
     // Keep response bodies, credentials and raw network errors out of user-facing messages.
@@ -92,9 +191,22 @@ impl Server {
         params: &[(&str, &str)],
         seconds: u64,
     ) -> Result<Body, String> {
+        self.optional_request(endpoint, params, seconds)?
+            .ok_or_else(|| "未找到 OpenSubsonic 接口，请检查服务器地址".into())
+    }
+
+    fn optional_request(
+        &self,
+        endpoint: &str,
+        params: &[(&str, &str)],
+        seconds: u64,
+    ) -> Result<Option<Body>, String> {
+        if let Some(transfer) = &self.transfer {
+            transfer.check()?;
+        }
         let url = self.rest.join(endpoint).map_err(|_| "服务器地址无效")?;
         let auth = [
-            ("apiKey", self.key.as_ref()),
+            ("apiKey", self.key.as_str()),
             ("v", "1.16.1"),
             ("c", "LumaMusic"),
             ("f", "json"),
@@ -111,11 +223,14 @@ impl Server {
                 ureq::Error::Timeout(_) => "连接曲库超时，请稍后重试",
                 _ => "无法连接曲库，请检查地址、网络和 HTTPS 证书",
             })?;
+        if let Some(transfer) = &self.transfer {
+            transfer.check()?;
+        }
         match response.status().as_u16() {
-            200 => Ok(response.into_body()),
+            200 => Ok(Some(response.into_body())),
             300..=399 => Err("曲库返回了重定向，请直接输入目标服务器地址".into()),
             401 | 403 | 405 => Err(AUTH_ERROR.into()),
-            404 => Err("未找到 OpenSubsonic 接口，请检查服务器地址".into()),
+            404 | 501 => Ok(None),
             code => Err(format!("曲库请求失败（HTTP {code}）")),
         }
     }
@@ -129,7 +244,7 @@ impl Server {
                 ("albumCount", "0"),
                 ("songCount", &MAX_RESULTS.to_string()),
             ],
-            25,
+            15,
         )?;
         let doc: Value = body
             .with_config()
@@ -190,43 +305,56 @@ impl Server {
         Ok(songs)
     }
 
-    pub fn fetch(&self, song: &Song, dir: &Path) -> Result<PathBuf, String> {
+    pub(crate) fn fetch(&self, song: &Song, dir: &Path) -> Result<StreamCache, String> {
         let body = self.request("stream.view", &[("id", &song.id), ("format", "raw")], 180)?;
         let expected = body.content_length();
         if expected.is_some_and(|n| n > MAX_AUDIO) {
             return Err(TOO_LARGE.into());
         }
-        let mut stream = body.into_reader();
+        let transfer = self.transfer.clone().unwrap_or_default();
+        transfer
+            .total
+            .store(expected.unwrap_or(0), Ordering::Relaxed);
+        let mut stream = AudioReader {
+            stream: body.into_reader(),
+            transfer: &transfer,
+            next_update: Instant::now(),
+        };
         let mut header = [0u8; 16];
         stream
             .read_exact(&mut header)
-            .map_err(|_| "曲库未返回完整的音频数据")?;
+            .map_err(|e| transfer_error(&transfer, e, "曲库未返回完整的音频数据"))?;
         let ext = extension(&header).ok_or("曲库没有返回支持的音频，请检查格式与播放权限")?;
 
-        // No server-controlled path, title, id, MIME header or filename is used on disk.
-        // NamedTempFile deletes incomplete or invalid responses on every error path.
-        let mut file = tempfile::Builder::new()
-            .prefix(&fastrand::u128(..).to_string())
-            .rand_bytes(0)
-            .suffix(ext)
-            .tempfile_in(dir)
-            .map_err(|_| "无法创建临时音频文件")?;
-        file.write_all(&header)
+        // Do not allocate a path while connecting, waiting for headers or
+        // receiving a non-audio response. Only the magic bytes choose a suffix.
+        transfer.check()?;
+        let mut cache = StreamCache::create(dir, ext)
+            .map_err(|_| "无法创建临时音频，请检查数据目录和写入权限")?;
+        cache
+            .audio()
+            .write_all(&header)
             .map_err(|_| "无法写入临时音频文件")?;
+        transfer.check()?;
+        // Only fetch optional text after the destination is known to work.
+        let lyrics = server_lyrics::begin(self, song);
         let remaining = MAX_AUDIO - header.len() as u64;
-        let read = io::copy(&mut stream.take(remaining + 1), &mut file)
-            .map_err(|_| "获取音频失败，请检查网络和剩余磁盘空间")?;
+        let read = io::copy(&mut stream.take(remaining + 1), cache.audio())
+            .map_err(|e| transfer_error(&transfer, e, "获取音频失败，请检查网络和剩余磁盘空间"))?;
+        transfer.check()?;
         if read > remaining {
             return Err(TOO_LARGE.into());
         }
         if expected.is_some_and(|n| n != read + header.len() as u64) {
             return Err("未收到完整音频，请重试".into());
         }
-        let input = file.reopen().map_err(|_| "无法读取临时音频文件")?;
+        let input = std::fs::File::open(cache.path()).map_err(|_| "无法读取临时音频文件")?;
         rodio::Decoder::try_from(input).map_err(|_| "曲库返回的音频已损坏或编码不受支持")?;
-        file.keep()
-            .map(|(_, path)| path)
-            .map_err(|_| "无法保留临时音频文件".into())
+        transfer.check()?;
+        let text = server_lyrics::text_if_ready(lyrics, cache.path());
+        transfer.check()?;
+        cache.set_lyrics(text);
+        Ok(cache)
     }
 }
 
@@ -244,7 +372,7 @@ fn extension(data: &[u8; 16]) -> Option<&'static str> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::{
         collections::HashMap,
@@ -253,53 +381,85 @@ mod tests {
         thread::{self, JoinHandle},
     };
 
-    fn mock(
+    pub(crate) fn scratch() -> tempfile::TempDir {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("checks/tmp");
+        std::fs::create_dir_all(&root).unwrap();
+        tempfile::tempdir_in(root).unwrap()
+    }
+
+    fn listener() -> (Server, TcpListener) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}/music/rest/", listener.local_addr().unwrap());
+        (Server::new(&url, "unit+test&only").unwrap(), listener)
+    }
+
+    pub(crate) fn mock(
         endpoint: &'static str,
         status: &str,
         size: u64,
         data: Vec<u8>,
     ) -> (Server, JoinHandle<HashMap<String, String>>) {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let url = format!("http://{}/music/rest/", listener.local_addr().unwrap());
-        let server = Server::new(&url, "unit+test&only").unwrap();
+        let (server, listener) = listener();
         let status = status.to_owned();
-        let task = thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .unwrap();
-            let mut reader = BufReader::new(&socket);
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            assert_eq!(
-                line.trim(),
-                format!("POST /music/rest/{endpoint}.view HTTP/1.1")
-            );
-            let mut length = 0;
-            loop {
-                line.clear();
-                assert!(reader.read_line(&mut line).unwrap() > 0);
-                if line.trim().is_empty() {
-                    break;
-                }
-                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    length = value.trim().parse().unwrap();
-                }
-            }
-            let mut params = vec![0u8; length];
-            reader.read_exact(&mut params).unwrap();
-            let form: HashMap<_, _> = url::form_urlencoded::parse(&params).into_owned().collect();
-            assert_eq!(form["apiKey"], "unit+test&only");
-            assert!(!form.contains_key("u") && !form.contains_key("p"));
-            write!(
-                socket,
-                "HTTP/1.1 {status}\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n"
-            )
-            .unwrap();
-            socket.write_all(&data).unwrap();
-            form
-        });
+        let task = thread::spawn(move || respond(&listener, endpoint, &status, size, &data));
         (server, task)
+    }
+
+    fn respond(
+        listener: &TcpListener,
+        endpoint: &str,
+        status: &str,
+        size: u64,
+        data: &[u8],
+    ) -> HashMap<String, String> {
+        listener.set_nonblocking(true).unwrap();
+        let start = std::time::Instant::now();
+        let mut socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        && start.elapsed() < Duration::from_secs(3) =>
+                {
+                    thread::sleep(Duration::from_millis(5))
+                }
+                Err(_) => panic!("expected local {endpoint} request"),
+            }
+        };
+        socket.set_nonblocking(false).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut reader = BufReader::new(&socket);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(
+            line.trim(),
+            format!("POST /music/rest/{endpoint}.view HTTP/1.1")
+        );
+        let mut length = 0;
+        loop {
+            line.clear();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            if line.trim().is_empty() {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        let mut params = vec![0u8; length];
+        reader.read_exact(&mut params).unwrap();
+        let form: HashMap<_, _> = url::form_urlencoded::parse(&params).into_owned().collect();
+        assert_eq!(form["apiKey"], "unit+test&only");
+        assert!(!form.contains_key("u") && !form.contains_key("p"));
+        write!(
+            socket,
+            "HTTP/1.1 {status}\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        socket.write_all(data).unwrap();
+        form
     }
 
     #[test]
@@ -310,6 +470,52 @@ mod tests {
         assert!(Server::new("http://example.invalid", "test").is_err());
         assert!(Server::new("https://example.invalid/?x=y", "test").is_err());
         assert!(Server::new("https://example.invalid", "").is_err());
+    }
+
+    #[test]
+    fn progress_is_bounded_and_cancellation_stops_the_reader() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let transfer = Transfer::notifying(move |delay| tx.send(delay).unwrap());
+        let mut stream = AudioReader {
+            stream: &b"abcdefghijklmnop"[..],
+            transfer: &transfer,
+            next_update: Instant::now(),
+        };
+        assert_eq!(transfer.snapshot(), (0, None));
+        let mut buf = [0; 4];
+        stream.read_exact(&mut buf).unwrap();
+        assert_eq!(rx.try_recv().unwrap(), Duration::from_millis(150));
+        assert_eq!(transfer.snapshot(), (4, None));
+        stream.next_update = Instant::now() + Duration::from_secs(10);
+        stream.read_exact(&mut buf).unwrap();
+        assert!(rx.try_recv().is_err());
+        transfer.cancel();
+        assert!(stream.read_exact(&mut buf).is_err());
+        assert_eq!(transfer.snapshot(), (8, None));
+        assert_eq!(stream.stream, b"ijklmnop");
+    }
+
+    #[test]
+    fn cancellation_during_a_blocking_read_does_not_write_its_bytes() {
+        struct CancelOnRead<'a>(&'a Transfer);
+        impl Read for CancelOnRead<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.0.cancel();
+                buf.fill(1);
+                Ok(buf.len())
+            }
+        }
+        let transfer = Transfer::default();
+        let mut stream = AudioReader {
+            stream: CancelOnRead(&transfer),
+            transfer: &transfer,
+            next_update: Instant::now(),
+        };
+        let mut output = Vec::new();
+        let error = io::copy(&mut stream, &mut output).unwrap_err();
+        assert_eq!(transfer_error(&transfer, error, "失败"), CANCELLED);
+        assert!(output.is_empty());
+        assert_eq!(transfer.snapshot(), (0, None));
     }
 
     #[test]
@@ -327,26 +533,91 @@ mod tests {
         assert_eq!(songs[0].title, "自制样本");
         let mut wav = b"RIFF\x64\x1f\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x40\x1f\0\0\x01\0\x08\0data\x40\x1f\0\0".to_vec();
         wav.resize(8044, 128);
-        let dir = tempfile::tempdir().unwrap();
-        let (server, worker) = mock("stream", "200 OK", wav.len() as u64, wav.clone());
-        let path = server.fetch(&songs[0], dir.path()).unwrap();
+        let dir = scratch();
+        let (server, socket) = listener();
+        let audio = wav.clone();
+        let worker = thread::spawn(move || {
+            let audio_form = respond(&socket, "stream", "200 OK", audio.len() as u64, &audio);
+            let lyrics = serde_json::json!({"subsonic-response":{"status":"ok","lyricsList":{
+                "structuredLyrics":[
+                    {"synced":false,"line":[{"value":"无时间标记"}]},
+                    {"synced":true,"offset":125,"line":[{"start":250,"value":"测试行甲"},{"start":875,"value":"测试行乙"}]}
+                ]}}}).to_string();
+            let form = respond(
+                &socket,
+                "getLyricsBySongId",
+                "200 OK",
+                lyrics.len() as u64,
+                lyrics.as_bytes(),
+            );
+            assert_eq!(form["id"], audio_form["id"]);
+            audio_form
+        });
+        let transfer = Arc::new(Transfer::default());
+        let cache = server
+            .clone()
+            .for_transfer(transfer.clone())
+            .fetch(&songs[0], dir.path())
+            .unwrap();
+        let path = cache.path().to_owned();
+        assert_eq!(transfer.snapshot(), (8044, Some(8044)));
+        assert!(server.transfer.is_none());
         assert_eq!(worker.join().unwrap()["id"], "sample-123");
         assert_eq!(path.parent(), Some(dir.path()));
-        assert!(
-            path.file_stem()
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .chars()
-                .all(|c| c.is_ascii_digit())
-        );
+        assert!(StreamCache::is_stream(&path, dir.path()));
         assert_eq!(path.extension().unwrap(), "wav");
-        assert_eq!(std::fs::read(path).unwrap(), wav);
+        assert_eq!(std::fs::read(&path).unwrap(), wav);
+        let lines = crate::library::lyrics(&path);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "测试行甲");
+        assert_eq!(lines[0].time, 0.125);
+        assert_eq!(lines[1].time, 0.75);
+        drop(cache);
+        assert!(!path.exists() && !path.with_extension("lrc").exists());
+    }
+
+    #[test]
+    fn legacy_text_requires_both_exact_fields() {
+        let song = Song {
+            id: "demo".into(),
+            title: "测试曲目".into(),
+            artist: "测试者".into(),
+            album: String::new(),
+            duration: 1.,
+        };
+        for (title, matches) in [("测试曲目", true), ("测试曲目（另一版本）", false)]
+        {
+            let (server, socket) = listener();
+            let task = thread::spawn(move || {
+                respond(&socket, "getLyricsBySongId", "404 Not Found", 0, &[]);
+                let lyrics = serde_json::json!({"subsonic-response":{"status":"ok","lyrics":{
+                    "artist":"测试者","title":title,"value":"示例文本第一行\n示例文本第二行"
+                }}})
+                .to_string();
+                respond(
+                    &socket,
+                    "getLyrics",
+                    "200 OK",
+                    lyrics.len() as u64,
+                    lyrics.as_bytes(),
+                )
+            });
+            let text = server_lyrics::begin(&server, &song)
+                .recv_timeout(Duration::from_secs(3))
+                .ok();
+            let form = task.join().unwrap();
+            assert_eq!(form["artist"], song.artist);
+            assert_eq!(form["title"], song.title);
+            assert_eq!(text.is_some(), matches);
+            if let Some(text) = text {
+                assert_eq!(crate::library::parse_lrc(&text)[0].time, -1.);
+            }
+        }
     }
 
     #[test]
     fn redirect_and_invalid_audio_leave_no_file() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = scratch();
         let song = Song {
             id: "sample".into(),
             title: String::new(),
@@ -362,7 +633,7 @@ mod tests {
             ("200 OK", 128, b"RIFF1234WAVEabcd".to_vec()),
         ] {
             let (server, task) = mock("stream", status, size, data);
-            let error = server.fetch(&song, dir.path()).unwrap_err();
+            let error = server.fetch(&song, dir.path()).err().unwrap();
             if status == redirect {
                 assert!(error.contains("重定向"));
             }

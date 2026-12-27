@@ -4,6 +4,7 @@ use std::collections::HashSet;
 #[derive(Clone, Debug)]
 pub struct Hit {
     pub mid: String,
+    pub numeric_id: Option<u64>,
     pub title: String,
     pub artist: String,
     pub album: String,
@@ -45,10 +46,10 @@ fn group(v: &Value, name: &str) -> Vec<Hit> {
         .iter()
         .filter_map(|item| {
             let mid = item.get("mid")?.as_str()?;
-            if mid.is_empty() || !mid.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            if mid.is_empty() || mid.len() > 64 || !mid.bytes().all(|b| b.is_ascii_alphanumeric()) {
                 return None;
             }
-            let title = label(&item["name"]).or_else(|| label(&item["title"]))?;
+            let title = label(&item["title"]).or_else(|| label(&item["name"]))?;
             if !seen.insert(mid) {
                 return None;
             }
@@ -58,6 +59,10 @@ fn group(v: &Value, name: &str) -> Vec<Hit> {
             };
             Some(Hit {
                 mid: mid.to_owned(),
+                numeric_id: item["id"]
+                    .as_u64()
+                    .or_else(|| item["id"].as_str()?.parse().ok())
+                    .filter(|v| *v > 0),
                 title,
                 artist,
                 album: label(&item["album"]).unwrap_or_default(),
@@ -74,7 +79,7 @@ mod tests {
     #[test]
     fn parses_and_filters() {
         let v = json!({"data":{"song":{"item":[
-            {"mid":"A1","title":"<em>星</em>&amp;月",
+            {"mid":"A1","id":"92","title":"<em>星</em>&amp;月",
              "singer":[{"name":"甲"},{"name":"乙"}],"album":"夜"},
             {"mid":"A1","name":"重复"},
             {"mid":"a-b","name":"非法"},
@@ -83,6 +88,7 @@ mod tests {
         ]}}});
         let [hits, _, _] = categories(&v);
         assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].numeric_id, Some(92));
         assert_eq!(hits[0].title, "星&月");
         assert_eq!(hits[0].artist, "甲 / 乙");
         assert_eq!(hits[0].album, "夜");

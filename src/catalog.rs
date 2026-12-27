@@ -376,7 +376,7 @@ impl App {
             return;
         }
         let mut play = if pill(ui, play_rect, Some(S::PlayFill), "播放全部", true) {
-            rows.first().copied()
+            Some(0)
         } else {
             None
         };
@@ -412,6 +412,9 @@ impl App {
                 ui.input(|i| i.time as f32)
             }
         });
+        let active_slot = self.back.slot.filter(|&n| {
+            matches!(self.page, Page::List(_)) && rows.get(n).copied() == self.current
+        });
         scroll.show_rows(&mut list, row_height, rows.len(), |ui, range| {
             for pos in range {
                 let index = rows[pos];
@@ -423,7 +426,9 @@ impl App {
                 let row = rect(r.left(), slot.top() + 2., r.width() - 9., row_height - 4.);
                 let hitbox = Rect::from_min_max(row.min, pos2(cols.heart - 18., row.bottom()));
                 let response = hit(ui, hitbox, ("catalog-track", pos, index));
-                let active = self.remote.is_none() && self.current == Some(index);
+                let active = self.remote.is_none()
+                    && self.current == Some(index)
+                    && active_slot.is_none_or(|n| n == pos);
                 let hover = response.hovered() || response.has_focus();
                 if hover || ui.rect_contains_pointer(row) || active {
                     let tint = if hover {
@@ -436,7 +441,7 @@ impl App {
                     ui.painter().rect_filled(row, 10, tint);
                 }
                 if response.clicked() {
-                    play = Some(index);
+                    play = Some(pos);
                 }
                 if response.secondary_clicked() {
                     self.menu = Some(index);
@@ -510,9 +515,9 @@ impl App {
                 }
             }
         });
-        if let Some(index) = play {
+        if let Some(slot) = play {
             // Playback owns its queue independently of later filtering or sorting.
-            self.start(index, rows.as_ref().clone());
+            self.start_at(slot, rows.as_ref().clone());
         }
     }
 }

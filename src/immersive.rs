@@ -267,11 +267,11 @@ impl App {
                 ui,
                 right,
                 &self.lines,
-                position,
+                crate::lyric_clock::display(position, track.lyric_delay_ms),
                 self.engine.is_playing() && scrub.is_none(),
-                self.reduced,
+                self.reduced || ui.input(|i| i.viewport().minimized == Some(true)),
             ) {
-                self.seek(seconds);
+                self.seek(crate::lyric_clock::audio(seconds, track.lyric_delay_ms));
                 ui.ctx().request_repaint();
             }
         }
@@ -428,7 +428,7 @@ impl App {
         if active {
             if self.lines.is_empty() {
                 if let Some(i) = self.current {
-                    self.link_lyrics(i)
+                    self.find_lyrics(i)
                 } else {
                     self.say("这首歌暂无歌词");
                 }

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 pub struct Resume {
     pub queue: Vec<usize>,
@@ -13,11 +13,11 @@ pub fn restore<'a>(
 ) -> Resume {
     let tracks: Vec<_> = tracks.into_iter().collect();
     let by_path: HashMap<_, _> = tracks.iter().enumerate().map(|(i, t)| (t.0, i)).collect();
-    let mut seen = HashSet::new();
+    // Each saved row represents an occurrence. Remove missing paths only,
+    // preserving position and multiplicity for order::locate.
     let mut queue: Vec<_> = saved
         .into_iter()
         .filter_map(|p| by_path.get(p).copied())
-        .filter(|id| seen.insert(*id))
         .collect();
     if queue.is_empty() {
         queue.extend(0..tracks.len())
@@ -49,8 +49,28 @@ mod tests {
         let c = Path::new("c");
         let r = restore([(b, 12.), (a, 20.)], [a, c, b, a], Some(b), 5.0);
         assert_eq!(r.current, Some(0));
-        assert_eq!(r.queue, [1, 0]);
+        assert_eq!(r.queue, [1, 0, 1]);
         assert_eq!(r.seconds, 5.);
+    }
+
+    #[test]
+    fn repeated_paths_keep_their_slots_when_missing_files_are_removed() {
+        let a = Path::new("a");
+        let b = Path::new("b");
+        let c = Path::new("c");
+        let gone = Path::new("gone");
+        let r = restore(
+            [(c, 40.), (a, 20.), (b, 15.)],
+            [a, gone, b, a, c],
+            Some(a),
+            7.,
+        );
+        assert_eq!(r.queue, [1, 2, 1, 0]);
+        assert_eq!(r.current, Some(1));
+        assert_eq!(r.seconds, 7.);
+        let r = restore([(a, 20.), (b, 15.)], [a, a, a], Some(b), 5.);
+        assert_eq!(r.queue, [1, 0, 0, 0]);
+        assert_eq!(r.current, Some(1));
     }
     #[test]
     fn invalid_and_finished_tracks_restart_at_zero() {

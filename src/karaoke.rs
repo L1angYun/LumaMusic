@@ -61,25 +61,12 @@ impl Karaoke {
         // egui caches the shaped text. Only ask for lines near the viewport,
         // so opening a large lyric file doesn't rasterize its entire alphabet.
         let layout = |index: usize| {
-            let text = &lines[index].text;
-            let (main, translation) = split_translation(text);
-            let font = |s| FontId::new(s, FontFamily::Name("Bold".into()));
-            let mut job = LayoutJob::simple(main.into(), font(size), Color32::WHITE, width);
-            job.sections[0].format.line_height = Some(size * 1.27);
-            if let Some(second) = translation {
-                let mut format =
-                    TextFormat::simple(font(size * 0.65), Color32::from_white_alpha(190));
-                format.line_height = Some(size * 1.01);
-                job.append("\n", 0.0, format.clone());
-                job.append(&second.replace(" / ", "\n"), 0.0, format);
-            }
+            let job = lyric_job(&lines[index], size, width);
+            let main_only = job.sections.len() == 1;
             let galley = painter.layout_job(job);
             // On a two-line lyric, avoid leaving just the final syllable on
             // the second row. Preserve whole words and the original row count.
-            if translation.is_none()
-                && galley.rows.len() == 2
-                && galley.rows[1].size.x < width * 0.44
-            {
+            if main_only && galley.rows.len() == 2 && galley.rows[1].size.x < width * 0.44 {
                 let mut balanced = (*galley.job).clone();
                 balanced.wrap.max_width =
                     0.5 * (galley.rows[0].size.x + galley.rows[1].size.x) + 0.75 * size;
@@ -325,6 +312,39 @@ fn split_translation(text: &str) -> (&str, Option<&str>) {
         .map_or((text, None), |(main, second)| (main, Some(second)))
 }
 
+fn lyric_job(line: &Line, size: f32, width: f32) -> LayoutJob {
+    let (main, legacy) = split_translation(&line.text);
+    let bold = |s| FontId::new(s, FontFamily::Name("Bold".into()));
+    let mut job = LayoutJob::simple(main.into(), bold(size), Color32::WHITE, width);
+    job.sections[0].format.line_height = Some(size * 1.27);
+    if let Some(second) = legacy {
+        let mut format = TextFormat::simple(bold(size * 0.65), Color32::from_white_alpha(190));
+        format.line_height = Some(size * 1.01);
+        job.append("\n", 0.0, format.clone());
+        job.append(&second.replace(" / ", "\n"), 0.0, format);
+    }
+    // Keep the notes in this paragraph so they wrap, scroll and seek as a
+    // unit. The first hard line break ends the main lyric's sweep.
+    for (text, scale, color) in [
+        (&line.translation, 0.65, Color32::from_white_alpha(202)),
+        (
+            &line.romanization,
+            0.55,
+            Color32::from_rgba_unmultiplied(255, 235, 207, 185),
+        ),
+    ] {
+        if text.is_empty() {
+            continue;
+        }
+        let font = FontId::new((size * scale).max(12.), FontFamily::Name("Medium".into()));
+        let mut format = TextFormat::simple(font, color);
+        format.line_height = Some(format.font_id.size * 1.4);
+        job.append("\n", 0.0, format.clone());
+        job.append(text, 0.0, format);
+    }
+    job
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Wait {
     start: f32,
@@ -379,13 +399,13 @@ fn cue_at(lines: &[Line], position: f32) -> Cue {
     cue.end = end;
     if let Some(next) = lines.get(end) {
         cue.until = next.time;
-        // Bare LRC has no end timestamps. Only infer a rest if a generous
-        // allowance for every simultaneous phrase still leaves a long gap.
-        if next.time - begin >= 9.0 {
-            let start = lines[cue.first..end]
-                .iter()
-                .map(phrase_end)
-                .fold(begin, f32::max);
+        // Require a generous interval when we have to guess the end of
+        // any simultaneous phrase. Explicit ends can pinpoint shorter rests.
+        let group = &lines[cue.first..end];
+        if next.time - begin >= 9.0
+            || (next.time - begin >= 4.0 && group.iter().all(|l| explicit_phrase_end(l).is_some()))
+        {
+            let start = group.iter().map(phrase_end).fold(begin, f32::max);
             if position >= start && next.time - start >= 4.0 {
                 cue.first = end;
                 cue.wait = Some(Wait {
@@ -398,7 +418,45 @@ fn cue_at(lines: &[Line], position: f32) -> Cue {
     cue
 }
 
+fn declared_line_end(line: &Line) -> Option<f32> {
+    line.end.filter(|&end| {
+        end.is_finite()
+            && end > line.time
+            && line.words.last().is_none_or(|(start, _)| end > *start)
+    })
+}
+
+fn word_end(line: &Line, index: usize) -> Option<f32> {
+    let end = line.word_ends.get(index).copied().flatten()?;
+    (end.is_finite() && end > line.words.get(index)?.0).then_some(end)
+}
+
+fn explicit_phrase_end(line: &Line) -> Option<f32> {
+    if let Some(end) = declared_line_end(line) {
+        return Some(end);
+    }
+    if line.word_ends.is_empty() {
+        return None;
+    }
+    // TTML can time every syllable but omit the containing paragraph's end.
+    // An earlier word's end alone says nothing about the last sung word.
+    let last = line
+        .words
+        .iter()
+        .rposition(|(_, w)| !w.starts_with(" / "))?;
+    let start = line.words[last].0;
+    (0..=last)
+        .rev()
+        .take_while(|&i| line.words[i].0 == start)
+        .filter_map(|i| word_end(line, i))
+        .filter(|&end| end > line.time)
+        .reduce(f32::max)
+}
+
 fn phrase_end(line: &Line) -> f32 {
+    if let Some(end) = explicit_phrase_end(line) {
+        return end;
+    }
     if let Some((start, word)) = line.words.iter().rev().find(|(_, w)| !w.starts_with(" / ")) {
         let hold = (word.chars().count() as f32 * 0.25).clamp(1.6, 5.0);
         return (start + hold).max(line.time + 3.0);
@@ -438,7 +496,9 @@ fn reading_progress(line: &Line, position: f32, next: f32) -> f32 {
         let n = split_translation(&line.text).0.chars().count().max(1);
         return (sung_chars(line, position, next) / n as f32).clamp(0.0, 1.0);
     }
-    let end = if next.is_finite() {
+    let end = if let Some(end) = declared_line_end(line) {
+        end.min(next)
+    } else if next.is_finite() {
         next
     } else {
         phrase_end(line)
@@ -464,25 +524,37 @@ fn reading_offset(rect: Rect, focus: f32, first_height: f32, height: f32, progre
 // This preserves inter-word spaces and words split across two visual rows.
 fn sung_chars(line: &Line, position: f32, next: f32) -> f32 {
     let mut count = 0.0;
+    let line_end = declared_line_end(line);
+    let limit = line_end.unwrap_or(f32::INFINITY).min(next);
     let mut words = line
         .words
         .iter()
         .take_while(|(_, w)| !w.starts_with(" / "))
+        .enumerate()
         .peekable();
-    while let Some((start, word)) = words.next() {
+    while let Some((index, (start, word))) = words.next() {
         if position < *start {
             break;
         }
         // Preserve a smooth sweep across simultaneous syllables and across
         // timestamps collapsed to the same instant by an LRC offset.
         let mut len = word.chars().count() as f32;
-        while let Some((_, part)) = words.next_if(|item| item.0 <= *start) {
+        let mut explicit = word_end(line, index);
+        while let Some((i, (_, part))) = words.next_if(|(_, item)| item.0 <= *start) {
             len += part.chars().count() as f32;
+            if let Some(end) = word_end(line, i) {
+                explicit = Some(explicit.map_or(end, |old| old.max(end)));
+            }
         }
-        let end = words
-            .peek()
-            .map_or(*start + (len * 0.21).max(1.2), |w| w.0)
-            .min(next);
+        // Hold the completed sweep through any space before the next word.
+        // Overlapping or malformed times cannot delay that next word.
+        let following = words.peek().map(|(_, w)| w.0);
+        let boundary = following.unwrap_or(limit).min(limit);
+        let end = explicit
+            .or(following)
+            .or(line_end)
+            .unwrap_or_else(|| *start + (len * 0.21).max(1.2))
+            .min(boundary);
         if position < end {
             return count + len * (position - start) / (end - start).max(0.001);
         }
@@ -616,8 +688,32 @@ mod tests {
         Line {
             time,
             text: text.into(),
-            words: Vec::new(),
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn companion_layout_keeps_sweep_and_wrap_on_the_original_clock() {
+        let mut verse = line(1.0, "甲乙");
+        verse.words = vec![(1., "甲".into()), (2., "乙".into())];
+        let plain = lyric_job(&verse, 30., 180.);
+        assert_eq!(plain.sections.len(), 1);
+        assert_eq!(plain.text, "甲乙");
+        verse.translation = "丙丁".into();
+        verse.romanization = "jia yi".into();
+        let job = lyric_job(&verse, 30., 180.);
+        assert_eq!(job.text, "甲乙\n丙丁\njia yi");
+        assert_eq!(job.wrap.max_width, 180.);
+        assert_eq!(job.sections[0].format.font_id.size, 30.);
+        assert!(job.sections[2].format.font_id.size < 30.);
+        assert!(job.sections[4].format.font_id.size < job.sections[2].format.font_id.size);
+        assert_ne!(job.sections[2].format.color, job.sections[4].format.color);
+        assert_eq!(sung_chars(&verse, 1.5, 3.), 0.5);
+        assert_eq!(reading_progress(&verse, 1.5, 3.), 0.25);
+        assert_eq!(
+            lyric_job(&line(1., "甲 / 乙 / 丙"), 30., 180.).text,
+            "甲\n乙\n丙"
+        );
     }
 
     #[test]
@@ -658,6 +754,65 @@ mod tests {
         assert!(cue_at(&lines, 18.0).wait.is_none());
         assert!(cue_at(&lines, 6.0).wait.is_none());
         assert!(cue_at(&lines, 100.0).wait.is_none());
+    }
+
+    #[test]
+    fn sustained_qrc_note_finishes_before_the_rest_and_seeks_back() {
+        let lines = crate::qrc::parse("[1000,10000]啊(1000,10000)\n[16000,1200]乙(16000,1200)");
+        let first = &lines[0];
+        assert_eq!(first.end, Some(11.0));
+        assert_eq!(first.word_ends, [Some(11.0)]);
+        assert_eq!(sung_chars(first, 6.0, 16.0), 0.5);
+        assert_eq!(reading_progress(first, 6.0, 16.0), 0.5);
+        assert!(cue_at(&lines, 10.999).wait.is_none());
+        assert_eq!(sung_chars(first, 11.0, 16.0), 1.0);
+        let rest = cue_at(&lines, 11.0).wait.unwrap();
+        assert_eq!((rest.start, rest.end), (11.0, 16.0));
+        assert_eq!(cue_at(&lines, 16.0).first, 1);
+        assert_eq!(cue_at(&lines, 7.0).first, 0);
+    }
+
+    #[test]
+    fn ttml_sweep_holds_between_syllables_and_uses_the_final_duration() {
+        let lines = crate::ttml::parse(
+            r#"<tt><p begin="1s">
+            <span begin="1s" end="2s">甲</span><span begin="5s" dur="6s">乙</span>
+            </p><p begin="16s">丙</p></tt>"#,
+        );
+        let first = &lines[0];
+        assert_eq!(sung_chars(first, 1.5, 16.0), 0.5);
+        assert_eq!(sung_chars(first, 4.0, 16.0), 1.0);
+        assert_eq!(sung_chars(first, 8.0, 16.0), 1.5);
+        assert_eq!(reading_progress(first, 8.0, 16.0), 0.75);
+        assert_eq!(cue_at(&lines, 11.0).wait.unwrap().start, 11.0);
+    }
+
+    #[test]
+    fn line_end_controls_paragraph_scroll_and_the_final_untimed_syllable() {
+        let lines = crate::ttml::parse(
+            r#"<tt>
+            <p begin="1s" dur="2s">甲乙丙</p>
+            <p begin="1s" end="4s"><span begin="2s">丁</span></p>
+            <p begin="8s">戊</p></tt>"#,
+        );
+        assert_eq!(reading_progress(&lines[0], 2.0, 8.0), 0.5);
+        assert_eq!(sung_chars(&lines[1], 3.0, 8.0), 0.5);
+        assert!(cue_at(&lines, 3.5).wait.is_none());
+        assert_eq!(cue_at(&lines, 4.0).wait.unwrap().start, 4.0);
+    }
+
+    #[test]
+    fn overlapping_or_invalid_ends_do_not_block_following_words_or_lines() {
+        let mut first = line(1.0, "甲乙");
+        first.words = vec![(1.0, "甲".into()), (3.0, "乙".into())];
+        first.end = Some(2.0);
+        first.word_ends = vec![Some(10.0), Some(f32::NAN)];
+        assert_eq!(sung_chars(&first, 2.0, 4.0), 0.5);
+        assert_eq!(sung_chars(&first, 3.5, 4.0), 1.5);
+        first.end = Some(f32::INFINITY);
+        first.word_ends.clear();
+        assert_eq!(sung_chars(&first, 3.5, 4.0), 1.5);
+        assert!(phrase_end(&first).is_finite());
     }
 
     #[test]
@@ -708,6 +863,7 @@ mod tests {
             time: 2.0,
             text: "云间 星河".into(),
             words: vec![(2.0, "云间 ".into()), (3.0, "星河".into())],
+            ..Default::default()
         };
         assert_eq!(sung_chars(&line, 1.0, 4.0), 0.0);
         assert_eq!(sung_chars(&line, 2.5, 4.0), 1.5);

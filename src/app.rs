@@ -18,6 +18,10 @@ use std::{
 mod catalog;
 #[path = "immersive.rs"]
 mod immersive;
+#[path = "lyric_editor.rs"]
+mod lyric_editor;
+#[path = "lyric_finder.rs"]
+mod lyric_finder;
 #[path = "player.rs"]
 mod player;
 #[path = "shell.rs"]
@@ -35,20 +39,28 @@ enum Page {
     Settings,
 }
 enum Msg {
-    Scan(Vec<Track>, Option<String>),
-    Import(Result<(Playlist, usize), String>),
+    Scan(Vec<Track>, Option<String>, usize, Vec<(PathBuf, PathBuf)>),
+    Lyrics(Result<crate::lyric_store::Batch, String>),
+    Import(Result<(Playlist, Vec<library::QqSong>, usize), String>),
     Art(
         PathBuf,
         Option<PathBuf>,
         Option<image::RgbaImage>,
+        [[f32; 3]; 4],
         Vec<Line>,
     ),
     Thumb(PathBuf, Option<image::RgbaImage>),
 }
 struct Capture {
     out: PathBuf,
-    started: Instant,
+    started: Option<Instant>,
+    focused: usize,
+    minimized: usize,
+    paced: usize,
     requested: bool,
+    probe: crate::framecheck::Probe,
+    observe: Duration,
+    ticks: Vec<Instant>,
 }
 pub struct App {
     ctx: Context,
@@ -67,7 +79,7 @@ pub struct App {
     resume_at: f32,
     volume: f32,
     previous: f32,
-    remote: Option<(Track, tempfile::TempDir)>,
+    remote: Option<(Track, crate::provider::StreamCache)>,
     history_index: Option<usize>,
     ledger: clock::Ledger,
     remember: bool,
@@ -83,11 +95,15 @@ pub struct App {
     fx: visuals::Visuals,
     mode: usize,
     reduced: bool,
+    steady: bool,
+    steady_override: bool,
     deep: bool,
     full: bool,
     timer: crate::timer::Sleep,
     queue_open: bool,
     lyric_open: bool,
+    finder: Option<lyric_finder::Finder>,
+    lyric_editor: Option<lyric_editor::Editor>,
     menu: Option<usize>,
     delete_list: Option<usize>,
     new_list: Option<String>,
@@ -138,8 +154,21 @@ impl App {
         let arg = |k: &str| args.windows(2).find(|p| p[0] == k).map(|p| p[1].as_str());
         let capture = arg("--snapshot").map(|s| Capture {
             out: s.into(),
-            started: Instant::now(),
+            started: None,
+            focused: 0,
+            minimized: 0,
+            paced: 0,
             requested: false,
+            ticks: Vec::new(),
+            observe: Duration::from_secs(
+                arg("--observe")
+                    .and_then(|x| x.parse::<u64>().ok())
+                    .unwrap_or(0)
+                    .min(25),
+            ),
+            probe: crate::framecheck::Probe::new(
+                arg("--frames").and_then(|n| n.parse().ok()).unwrap_or(1),
+            ),
         });
         let lib = if capture.is_some() && !args.iter().any(|s| s == "--local") {
             let mut lib = Library::default();
@@ -161,6 +190,14 @@ impl App {
                 .map(Path::new),
             s["current"].as_str().map(Path::new),
             s["seconds"].as_f64().unwrap_or(0.) as f32,
+        );
+        let slot = order::locate(
+            &restored.queue,
+            restored.current,
+            s["occurrence"]
+                .as_u64()
+                .and_then(|i| usize::try_from(i).ok())
+                .unwrap_or(0),
         );
         let volume = (s["volume"].as_f64().unwrap_or(0.58) as f32).clamp(0., 1.);
         let mut engine = audio::Engine::new();
@@ -190,18 +227,18 @@ impl App {
                     .map(library::lyric_file)
                     .filter(|v| !v.is_empty())
                     .unwrap_or_else(|| read_lines(&p));
-                if response.send(Msg::Art(p, linked, art, lines)).is_err() {
+                let palette = art.as_ref().map(colors::extract).unwrap_or(DEFAULT_PALETTE);
+                if response
+                    .send(Msg::Art(p, linked, art, palette, lines))
+                    .is_err()
+                {
                     break;
                 }
                 repaint.request_repaint();
             }
         });
         let now = Instant::now();
-        let fx = cc
-            .gl
-            .as_ref()
-            .and_then(|gl| visuals::Visuals::new(gl).ok())
-            .unwrap_or_default();
+        let fx = visuals::Visuals::from_state(cc);
         let mut a = Self {
             ctx: ctx.clone(),
             catalog_cache: Default::default(),
@@ -233,12 +270,16 @@ impl App {
             karaoke: Default::default(),
             fx,
             mode: s["mode"].as_u64().unwrap_or(0).min(3) as usize,
+            steady: s["steady"].as_bool().unwrap_or(false),
+            steady_override: args.iter().any(|a| a == "--steady"),
             reduced: s["reduced"].as_bool().unwrap_or(false),
             deep: false,
             full: false,
             timer: Default::default(),
             queue_open: false,
             lyric_open: true,
+            finder: None,
+            lyric_editor: None,
             menu: None,
             delete_list: None,
             new_list: None,
@@ -261,10 +302,39 @@ impl App {
                 .and_then(|n| n.parse::<usize>().ok())
                 .filter(|i| *i < a.lib.tracks.len())
         {
-            a.current = Some(i)
+            a.current = Some(i);
+            a.back.slot = order::locate(&a.queue, a.current, 0);
+        }
+        if a.capture.is_none() {
+            a.back.slot = slot;
+        }
+        if let Some(capture) = &a.capture
+            && let Some(dir) = arg("--lyric-folder")
+            && let Ok(b) = crate::lyric_store::scan(Path::new(dir), &a.lib.tracks)
+        {
+            let out = &capture.out;
+            let _ = fs::write(
+                out.with_extension("counts"),
+                format!(
+                    "scanned={} matches={} invalid={} ambiguous={} unmatched={} skipped={} truncated={}",
+                    b.scanned,
+                    b.matches.len(),
+                    b.invalid,
+                    b.ambiguous,
+                    b.unmatched,
+                    b.skipped,
+                    b.truncated
+                ),
+            );
         }
         a.load_art(ctx);
         if a.capture.is_some() {
+            if args.iter().any(|s| s == "--playing")
+                && a.current.is_some()
+                && arg("--mode").is_none()
+            {
+                a.toggle();
+            }
             if let Some(n) = arg("--mode") {
                 a.deep = true;
                 a.mode = n.parse::<usize>().unwrap_or(0).min(3);
@@ -279,6 +349,30 @@ impl App {
                         a.qq.submit(ctx, q.into())
                     }
                     Page::Qq
+                }
+                Some("assistant") => {
+                    a.qq.select_section(2);
+                    Page::Qq
+                }
+                Some("qqreport") => {
+                    a.qq.select_section(3);
+                    Page::Qq
+                }
+                Some("qqlists") => {
+                    a.qq.select_list(0);
+                    Page::Qq
+                }
+                Some("lyricfind") => {
+                    if let Some(i) = a.current {
+                        a.find_lyrics(i)
+                    }
+                    Page::Home
+                }
+                Some("lyricedit") => {
+                    if let Some(i) = a.current {
+                        a.edit_lyrics(i)
+                    }
+                    Page::Home
                 }
                 Some("queue") => {
                     a.queue_open = true;
@@ -311,7 +405,20 @@ impl App {
             .iter()
             .filter_map(|&i| self.lib.tracks.get(i).map(|t| &t.path))
             .collect();
-        self.lib.settings = serde_json::json!({"queue":queue,"seconds":if self.remote.is_some(){0.}else{self.position()},"current":self.current.and_then(|i|self.lib.tracks.get(i)).map(|t|&t.path),"remember":self.remember,"mode":self.mode,"volume":self.volume,"cycle":self.cycle_mode,"reduced":self.reduced});
+        let preferences = serde_json::json!({
+            "queue":queue, "occurrence":self.occurrence(),
+            "seconds": if self.remote.is_some() {0.} else {self.position()},
+            "current":self.current.and_then(|i|self.lib.tracks.get(i)).map(|t|&t.path),
+            "remember":self.remember, "mode":self.mode, "volume":self.volume,
+            "cycle":self.cycle_mode, "reduced":self.reduced, "steady":self.steady
+        });
+        if let Some(existing) = self.lib.settings.as_object_mut() {
+            if let serde_json::Value::Object(map) = preferences {
+                existing.extend(map)
+            }
+        } else {
+            self.lib.settings = preferences
+        }
         let result = self.lib.save();
         self.dirty = result.is_err();
         if let Err(e) = result {
@@ -340,25 +447,61 @@ impl App {
             .add_filter("同步歌词", &["lrc", "ttml", "qrc"])
             .pick_file()
         {
-            let lines = library::lyric_file(&path);
-            if lines.is_empty() {
-                self.say("可选择 LRC、TTML 或明文 QRC 文件，暂不支持二进制缓存");
-                return;
+            self.bind_lyrics(i, path)
+        }
+    }
+    fn bind_lyrics(&mut self, i: usize, path: PathBuf) {
+        if i >= self.lib.tracks.len() {
+            return;
+        }
+        if library::is_stream_asset(&path) {
+            self.say("无法关联临时播放歌词，请选择本地歌词文件");
+            return;
+        }
+        let lines = library::lyric_file(&path);
+        if lines.is_empty() {
+            self.say("可选择 LRC、TTML 或明文 QRC 文件，暂不支持二进制缓存");
+            return;
+        }
+        self.lib.tracks[i].lyric_file = Some(path);
+        self.dirty = true;
+        if self.current == Some(i) {
+            self.lines = lines;
+            self.karaoke = Default::default();
+            self.lyric_open = true;
+            if self.deep {
+                self.queue_open = false;
+                self.mode = 0;
             }
-            self.lib.tracks[i].lyric_file = Some(path);
-            self.dirty = true;
-            if self.current == Some(i) {
-                self.lines = lines;
-                self.karaoke = Default::default();
-                self.lyric_open = true;
-            }
-            self.say("已关联歌词文件");
+        }
+        self.say("已关联歌词文件");
+    }
+    fn scan_lyrics(&mut self) {
+        if self.lib.tracks.is_empty() {
+            self.say("请先添加本地歌曲");
+            return;
+        }
+        if let Some(dir) = rfd::FileDialog::new()
+            .set_title("选择歌词文件夹")
+            .pick_folder()
+        {
+            self.busy += 1;
+            worker(
+                self.ctx.clone(),
+                self.tx.clone(),
+                (dir, self.lib.tracks.clone()),
+                |(dir, tracks)| Msg::Lyrics(crate::lyric_store::scan(&dir, &tracks)),
+            );
         }
     }
     fn load_art(&mut self, ctx: &Context) {
         let path = self.track().path;
-        self.cover = None;
-        self.palette = DEFAULT_PALETTE;
+        // Replace art and palette together on the worker reply, without a
+        // transient flash of the fallback palette between two real covers.
+        if path.as_os_str().is_empty() {
+            self.cover = None;
+            self.palette = DEFAULT_PALETTE;
+        }
         self.lines.clear();
         self.karaoke = Default::default();
         if !path.as_os_str().is_empty() {
@@ -406,8 +549,11 @@ impl App {
         }
     }
     fn scan(&mut self, paths: Vec<PathBuf>) {
+        self.scan_with_lyrics(paths, vec![]);
+    }
+    fn scan_with_lyrics(&mut self, paths: Vec<PathBuf>, lyrics: Vec<PathBuf>) {
         self.busy += 1;
-        worker(self.ctx.clone(), self.tx.clone(), paths, |files| {
+        worker(self.ctx.clone(), self.tx.clone(), paths, move |files| {
             let title = (files.len() == 1
                 && files[0].extension().is_some_and(|e| {
                     matches!(
@@ -422,7 +568,12 @@ impl App {
                     .to_string_lossy()
                     .to_string()
             });
-            Msg::Scan(library::scan(playlist::expand(files)), title)
+            let tracks = library::scan(playlist::expand(files));
+            let pairs = crate::lyric_drop::pairs(&tracks, &lyrics)
+                .into_iter()
+                .filter(|(_, p)| crate::lyric_store::read(p).is_ok())
+                .collect();
+            Msg::Scan(tracks, title, lyrics.len(), pairs)
         });
     }
     fn import(&mut self) {
@@ -435,24 +586,51 @@ impl App {
                 self.ctx.clone(),
                 self.tx.clone(),
                 (p, self.lib.tracks.clone()),
-                |(p, tracks)| Msg::Import(qq::match_export(&p, &tracks)),
+                |(p, tracks)| Msg::Import(qq::import_export(&p, &tracks)),
             );
         }
+    }
+    // A background scan may finish after the user has bound a file manually.
+    // Resolve against the live library and do not replace the newer selection.
+    fn attach_pairs(&mut self, pairs: Vec<(PathBuf, PathBuf)>) -> usize {
+        let mut paths: std::collections::HashMap<_, _> = pairs
+            .into_iter()
+            .map(|(audio, lyric)| (library::path_key(&audio), lyric))
+            .collect();
+        let mut count = 0;
+        let mut current = None;
+        for (i, t) in self.lib.tracks.iter_mut().enumerate() {
+            if t.lyric_file.is_none()
+                && let Some(p) = paths.remove(&library::path_key(&t.path))
+            {
+                if Some(i) == self.current && self.remote.is_none() {
+                    current = Some((i, p));
+                } else {
+                    t.lyric_file = Some(p);
+                    count += 1;
+                }
+            }
+        }
+        if let Some((i, p)) = current {
+            self.bind_lyrics(i, p);
+            count += usize::from(self.lib.tracks[i].lyric_file.is_some());
+        }
+        self.dirty |= count > 0;
+        count
     }
     fn events(&mut self, ctx: &Context) {
         while let Ok(m) = self.rx.try_recv() {
             match m {
-                Msg::Scan(tracks, name) => {
+                Msg::Scan(tracks, name, requested, pairs) => {
                     self.busy = self.busy.saturating_sub(1);
                     let before = self.lib.tracks.len();
-                    let list = name.map(|name| Playlist {
-                        name,
-                        paths: tracks.iter().map(|t| t.path.clone()).collect(),
-                    });
                     self.catalog_cache.invalidate();
-                    let count = self.lib.merge(tracks);
+                    let (count, list) = self.lib.merge_import(tracks, name);
+                    self.qq.library_changed();
                     if count > 0 {
+                        let slot = self.queue_slot();
                         self.back.clear();
+                        self.back.slot = slot;
                         self.queue.extend(before..self.lib.tracks.len());
                         if self.current.is_none() && self.remote.is_none() {
                             self.current = Some(before);
@@ -467,42 +645,62 @@ impl App {
                         self.lib.playlists.push(p);
                         self.dirty = true;
                     }
-                    self.say(if count > 0 {
-                        format!("已加入 {count} 首歌曲")
+                    if requested > 0 {
+                        let done = self.attach_pairs(pairs);
+                        self.say(format!("新加入 {count} 首，已关联 {done} / {requested} 份歌词。已有绑定和不确定的版本已跳过"));
                     } else {
-                        "没有找到新的可用曲目".to_string()
-                    });
+                        self.say(if count > 0 {
+                            format!("已加入 {count} 首歌曲")
+                        } else {
+                            "没有找到新的可用曲目".to_string()
+                        });
+                    }
+                }
+                Msg::Lyrics(result) => {
+                    self.busy = self.busy.saturating_sub(1);
+                    match result {
+                        Err(e) => self.say(e),
+                        Ok(b) if b.truncated => {
+                            self.say("扫描超出上限，未改动歌词。请选择较小的文件夹。")
+                        }
+                        Ok(b) => {
+                            let count = self.attach_pairs(b.matches);
+                            self.say(format!(
+                                "扫描 {} 份歌词，关联 {count} 首，{} 份格式不支持，{} 首有多个版本",
+                                b.scanned, b.invalid, b.ambiguous
+                            ));
+                        }
+                    }
                 }
                 Msg::Import(res) => {
                     self.busy = self.busy.saturating_sub(1);
                     match res {
-                        Ok((list, n)) if !list.paths.is_empty() => {
+                        Ok((list, songs, n)) => {
                             self.say(format!(
-                                "匹配了 {} 首本地曲目，{n} 首未匹配",
-                                list.paths.len()
+                                "已导入 {} 首，匹配 {} 首，其余 {n} 首仍保留在歌单中",
+                                songs.len(),
+                                songs.len().saturating_sub(n)
                             ));
-                            self.page = Page::List(self.lib.playlists.len());
-                            self.lib.playlists.push(list);
-                            self.catalog_cache.invalidate();
+                            self.page = Page::Qq;
+                            self.qq.select_list(self.lib.qq_lists.len());
+                            self.lib.qq_lists.push(library::QqList {
+                                name: list.name,
+                                songs,
+                            });
                             self.query.clear();
                             self.dirty = true;
-                        }
-                        Ok((_, n)) => {
-                            self.say(format!("{n} 首歌曲均未匹配，请先将对应音频加入曲库"))
                         }
                         Err(e) => self.say(e),
                     }
                 }
-                Msg::Art(p, linked, img, lines) => {
+                Msg::Art(p, linked, img, palette, lines) => {
                     if p == self.track().path {
                         if self.track().lyric_file == linked {
                             self.lines = lines;
                         }
                         self.karaoke = Default::default();
-                        if let Some(img) = img {
-                            self.palette = colors::extract(&img);
-                            self.cover = Some(texture(ctx, &img));
-                        }
+                        self.palette = palette;
+                        self.cover = img.as_ref().map(|cover| texture(ctx, cover));
                     }
                 }
                 Msg::Thumb(p, img) => {
@@ -512,6 +710,17 @@ impl App {
             }
         }
     }
+    fn paced(&self, ctx: &Context) -> bool {
+        (self.steady || self.steady_override)
+            && matches!(
+                self.page,
+                Page::Home | Page::Fav | Page::Recent | Page::List(_)
+            )
+            && !self.deep
+            && !self.reduced
+            && ctx.input(|i| i.viewport().minimized != Some(true) && i.focused)
+    }
+
     fn tick(&mut self, ctx: &Context) {
         self.events(ctx);
         let now = Instant::now();
@@ -566,20 +775,32 @@ impl App {
             }
         }
         if self.engine.is_playing() {
-            if !self.reduced {
+            let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
+            if !self.reduced && !minimized {
                 self.time += dt.min(0.12);
             }
-            ctx.request_repaint_after(Duration::from_millis(if self.deep && !self.reduced {
-                15
+            // Retain end-of-track and timer checks even out of view.
+            ctx.request_repaint_after(Duration::from_millis(if minimized {
+                200
+            } else if self.deep && !self.reduced {
+                16
             } else {
-                62
+                33
             }));
         }
+        // Fifo-paced redraw is opt-in. On panels with adaptive refresh, alternating
+        // short and very long intervals can change visible brightness even when
+        // the submitted pixels are stable. Do not keep minimized windows busy.
+        if self.paced(ctx) {
+            ctx.request_repaint();
+        }
         if self.dirty {
-            if self.last_save.elapsed().as_secs() > 8 {
+            if self.last_save.elapsed() >= Duration::from_secs(8) {
                 self.save_now()
             } else {
-                ctx.request_repaint_after(Duration::from_secs(1));
+                ctx.request_repaint_after(
+                    Duration::from_secs(8).saturating_sub(self.last_save.elapsed()),
+                );
             }
         }
         let dropped = ctx.input(|i| {
@@ -589,16 +810,56 @@ impl App {
                 .filter_map(|f| f.path.clone())
                 .collect::<Vec<_>>()
         });
-        if !dropped.is_empty() {
-            self.scan(dropped);
+        if !dropped.is_empty() && self.lyric_editor.is_none() && self.finder.is_none() {
+            let (lyrics, files): (Vec<_>, Vec<_>) = dropped.into_iter().partition(|p| {
+                p.extension().is_some_and(|e| {
+                    ["lrc", "qrc", "ttml"]
+                        .iter()
+                        .any(|ext| e.eq_ignore_ascii_case(ext))
+                })
+            });
+            if !files.is_empty() {
+                self.scan_with_lyrics(files, lyrics);
+            } else if let ([file], Some(i), None) =
+                (lyrics.as_slice(), self.current, self.remote.as_ref())
+            {
+                self.bind_lyrics(i, file.clone());
+            } else {
+                self.say("可拖入单个歌词文件关联当前歌曲，或在设置中批量匹配");
+            }
         }
     }
     fn snapshot(&mut self, ctx: &Context) {
+        if self.capture.is_none() {
+            return;
+        }
+        let paced = self.paced(ctx);
         let Some(c) = &mut self.capture else { return };
+        let now = Instant::now();
+        let elapsed = now.duration_since(*c.started.get_or_insert(now));
+        // Do not include startup time in natural frame timings. The warm-up timer
+        // is needed even for a truly idle window, which might not repaint at all.
+        if !c.observe.is_zero() {
+            let warmup = Duration::from_secs(1);
+            if elapsed < warmup {
+                ctx.request_repaint_after(warmup - elapsed);
+                return;
+            }
+            if elapsed < warmup + c.observe {
+                if c.ticks.len() < 24000 {
+                    let (focused, minimized) =
+                        ctx.input(|i| (i.focused, i.viewport().minimized == Some(true)));
+                    c.focused += usize::from(focused);
+                    c.minimized += usize::from(minimized);
+                    c.paced += usize::from(paced);
+                    c.ticks.push(now);
+                }
+                ctx.request_repaint_after(warmup + c.observe - elapsed);
+                return;
+            }
+        }
         ctx.request_repaint();
-        if !c.requested
-            && c.started.elapsed().as_secs_f32() > if self.page == Page::Qq { 6.0 } else { 1.55 }
-        {
+        if !c.requested && elapsed.as_secs_f32() > if self.page == Page::Qq { 6.0 } else { 1.55 } {
             ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
             c.requested = true;
         }
@@ -611,6 +872,10 @@ impl App {
                 }
             })
         }) {
+            if !c.probe.sample(&image) && elapsed.as_secs() < 45 {
+                ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
+                return;
+            }
             let bytes: Vec<u8> = image.pixels.iter().flat_map(|p| p.to_array()).collect();
             let _ = image::save_buffer(
                 &c.out,
@@ -622,25 +887,42 @@ impl App {
             let _ = fs::write(
                 c.out.with_extension("txt"),
                 format!(
-                    "{}x{}, position {:.2}, duration {:.2}, active {}, energy {:.4}, error {:?}",
+                    "{}x{}, position {:.2}, duration {:.2}, active {}, energy {:.4}, error {:?}\nrenderer={} {}\nupdates {:?} window={}s focused={} minimized={} paced={}",
                     image.width(),
                     image.height(),
                     self.engine.position(),
                     self.engine.duration(),
                     self.engine.is_playing(),
                     self.engine.analysis().energy,
-                    self.engine.error()
+                    self.engine.error(),
+                    self.fx.backend(),
+                    c.probe.stats(),
+                    crate::redraw_stats::summarize(
+                        !c.observe.is_zero(),
+                        Duration::from_micros(700),
+                        c.ticks.iter().copied()
+                    ),
+                    c.observe.as_secs(),
+                    c.focused,
+                    c.minimized,
+                    c.paced
                 ),
             );
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
-        if c.started.elapsed().as_secs() > 19 {
+        if elapsed.as_secs() > 46 {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
     }
 }
 impl eframe::App for App {
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        BASE.to_normalized_gamma_f32()
+    }
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        if self.page != Page::Server || self.deep {
+            self.sources.deactivate();
+        }
         self.tick(ctx);
         self.shortcuts(ctx);
         CentralPanel::default()
@@ -655,6 +937,8 @@ impl eframe::App for App {
                 self.edges(ui, r);
                 self.overlays(ui, r);
             });
+        self.lyric_dialog(ctx);
+        self.lyrics_window(ctx);
         self.snapshot(ctx);
     }
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {

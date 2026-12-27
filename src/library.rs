@@ -1,6 +1,6 @@
 //! Local music index and on-demand artwork and lyric readers.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
@@ -33,8 +33,25 @@ pub struct Track {
     pub added: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lyric_file: Option<PathBuf>,
+    /// Positive values display a line later.
+    pub lyric_delay_ms: i32,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QqSong {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub mid: String,
+    pub duration: f32,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QqList {
+    pub name: String,
+    pub songs: Vec<QqSong>,
+}
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Playlist {
@@ -55,6 +72,7 @@ pub struct History {
 pub struct Library {
     pub tracks: Vec<Track>,
     pub playlists: Vec<Playlist>,
+    pub qq_lists: Vec<QqList>,
     pub history: Vec<History>,
     pub settings: serde_json::Value,
     #[serde(skip)]
@@ -100,7 +118,21 @@ impl Library {
     fn read(path: &Path) -> Option<Self> {
         let file = File::open(path).ok()?;
         let meta = file.metadata().ok()?;
-        let library: Self = serde_json::from_reader(std::io::BufReader::new(file)).ok()?;
+        let mut library: Self = serde_json::from_reader(std::io::BufReader::new(file)).ok()?;
+        // Older imports could store a different Windows spelling in the M3U
+        // list than in the index. Keep unavailable entries and repeated rows.
+        if cfg!(windows) && !library.playlists.is_empty() {
+            let ids = library.track_ids();
+            for path in library
+                .playlists
+                .iter_mut()
+                .flat_map(|list| &mut list.paths)
+            {
+                if let Some(&i) = ids.get(&path_key(path)) {
+                    path.clone_from(&library.tracks[i].path);
+                }
+            }
+        }
         library
             .source_stamp
             .set(Some((meta.modified().ok()?, meta.len())));
@@ -166,18 +198,45 @@ impl Library {
 
     /// Keep existing track identities and favorites when folders overlap.
     pub fn merge(&mut self, tracks: Vec<Track>) -> usize {
-        let mut seen: HashSet<_> = self.tracks.iter().map(|t| path_key(&t.path)).collect();
+        self.merge_import(tracks, None).0
+    }
+
+    fn track_ids(&self) -> HashMap<String, usize> {
+        self.tracks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (path_key(&t.path), i))
+            .collect()
+    }
+
+    /// Build a playlist from the paths retained by the library, including
+    /// pre-existing tracks whose import paths differ only in case or prefix.
+    pub fn merge_import(
+        &mut self,
+        tracks: Vec<Track>,
+        name: Option<String>,
+    ) -> (usize, Option<Playlist>) {
+        let mut ids = self.track_ids();
         let old_len = self.tracks.len();
-        self.tracks.extend(
-            tracks
-                .into_iter()
-                .filter(|t| seen.insert(path_key(&t.path))),
-        );
-        self.tracks.len() - old_len
+        let mut list = name.map(|name| Playlist {
+            name,
+            paths: Vec::with_capacity(tracks.len()),
+        });
+        for track in tracks {
+            let i = *ids.entry(path_key(&track.path)).or_insert_with(|| {
+                let i = self.tracks.len();
+                self.tracks.push(track);
+                i
+            });
+            if let Some(list) = &mut list {
+                list.paths.push(self.tracks[i].path.clone());
+            }
+        }
+        (self.tracks.len() - old_len, list)
     }
 }
 
-fn path_key(path: &Path) -> String {
+pub(crate) fn path_key(path: &Path) -> String {
     let key = path.to_string_lossy();
     #[cfg(windows)]
     {
@@ -189,6 +248,36 @@ fn path_key(path: &Path) -> String {
     }
     #[cfg(not(windows))]
     key.into_owned()
+}
+
+/// Only exclude this player's transient files from indexing. The live decoder
+/// and lyric reader must still be able to open the same files for playback.
+pub(crate) fn is_stream_asset(path: &Path) -> bool {
+    is_stream_asset_in(path, &data_dir())
+}
+
+pub(crate) fn is_stream_asset_in(path: &Path, data: &Path) -> bool {
+    const PREFIX: &str = ".luma-stream-";
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !cfg!(windows)
+        || !name
+            .get(..PREFIX.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(PREFIX))
+        || path
+            .parent()
+            .is_none_or(|dir| path_key(dir) != path_key(data))
+    {
+        return false;
+    }
+    let mut candidate = data.join(name.to_ascii_lowercase());
+    // The cache reserves a same-stem .lrc alongside each audio file. Validate
+    // its ID with the same exact format check used by the audio decoder.
+    if candidate.extension().is_some_and(|ext| ext == "lrc") {
+        candidate.set_extension("wav");
+    }
+    crate::provider::StreamCache::is_stream(&candidate, data)
 }
 
 fn read_tags(path: &Path, properties: bool, art: bool) -> Option<TaggedFile> {
@@ -260,12 +349,17 @@ fn read_track(path: PathBuf, added: u64) -> Option<Track> {
         favorite: false,
         added,
         lyric_file: None,
+        lyric_delay_ms: 0,
         path,
     })
 }
 
 /// Imports files and directory trees in deterministic order without loading cover art.
 pub fn scan(paths: Vec<PathBuf>) -> Vec<Track> {
+    scan_in(paths, &data_dir())
+}
+
+fn scan_in(paths: Vec<PathBuf>, data: &Path) -> Vec<Track> {
     let mut seen = HashSet::new();
     let mut result = Vec::new();
     let added = now();
@@ -300,6 +394,7 @@ pub fn scan(paths: Vec<PathBuf>) -> Vec<Track> {
             };
             if EXTENSIONS.iter().any(|fmt| ext.eq_ignore_ascii_case(fmt))
                 && path.to_str().is_some()
+                && !is_stream_asset_in(&path, data)
                 && seen.insert(path_key(&path))
                 && let Some(track) = read_track(path, added)
             {
@@ -381,6 +476,17 @@ pub struct Line {
     pub text: String,
     /// Absolute syllable start times and their text, including internal spaces.
     pub words: Vec<(f32, String)>,
+    /// Absolute end in seconds, only when specified in the source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<f32>,
+    /// Indexed like `words`. Empty for formats with no syllable ends.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub word_ends: Vec<Option<f32>>,
+    /// Optional TTML companion lines. They never contribute to the sung text.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub translation: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub romanization: String,
 }
 
 const MAX_LYRICS: usize = 2 * 1024 * 1024;
@@ -463,7 +569,7 @@ fn split_words(body: &str, start: i64) -> (String, Vec<(i64, String)>) {
     (words.iter().map(|(_, word)| word.as_str()).collect(), words)
 }
 
-fn parse_lrc(source: &str) -> Vec<Line> {
+pub(crate) fn parse_lrc(source: &str) -> Vec<Line> {
     let source = source.trim_matches(['\u{feff}', '\0']);
     let lines = || {
         source
@@ -503,7 +609,7 @@ fn parse_lrc(source: &str) -> Vec<Line> {
             plain.push(Line {
                 time: -1.0,
                 text: body.into(),
-                words: Vec::new(),
+                ..Default::default()
             });
             continue;
         };
@@ -519,6 +625,7 @@ fn parse_lrc(source: &str) -> Vec<Line> {
                     .iter()
                     .map(|(ms, word)| (seconds(ms + start - first), word.clone()))
                     .collect(),
+                ..Default::default()
             });
         }
     }
@@ -623,6 +730,95 @@ pub fn lyrics(path: &Path) -> Vec<Line> {
 mod tests {
     use super::*;
 
+    fn scratch() -> tempfile::TempDir {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("checks/tmp");
+        fs::create_dir_all(&root).unwrap();
+        tempfile::tempdir_in(root).unwrap()
+    }
+
+    #[test]
+    fn old_library_import_keeps_original_paths_bindings_and_privacy() {
+        let dir = scratch();
+        let index = dir.path().join("library.json");
+        let original = PathBuf::from(r"E:\Music\One.flac");
+        let alias = if cfg!(windows) {
+            PathBuf::from(r"\\?\E:\MUSIC\one.FLAC")
+        } else {
+            original.clone()
+        };
+        let old = serde_json::json!({
+            "tracks": [{"path":original, "favorite":true, "lyric_file":"manual.lrc"}],
+            "playlists": [{"name":"旧歌单", "paths":[alias, "offline.flac", alias]}],
+            "history": [{"path":original, "started":123, "seconds":17.5}],
+            "settings":{"remember":false, "queue":[original]}
+        });
+        fs::write(&index, serde_json::to_vec(&old).unwrap()).unwrap();
+        let mut lib = Library::read(&index).unwrap();
+        assert_eq!(
+            lib.playlists[0].paths,
+            [original.clone(), "offline.flac".into(), original.clone()]
+        );
+        assert_eq!(lib.tracks[0].lyric_delay_ms, 0);
+        assert!(lib.qq_lists.is_empty());
+        let (count, list) = lib.merge_import(
+            vec![
+                Track {
+                    path: alias,
+                    ..Default::default()
+                },
+                Track {
+                    path: "two.wav".into(),
+                    ..Default::default()
+                },
+            ],
+            Some("M3U".into()),
+        );
+        assert_eq!(count, 1);
+        lib.playlists.push(list.unwrap());
+        lib.write(&index).unwrap();
+        let loaded = Library::read(&index).unwrap();
+        assert_eq!(loaded.playlists[1].paths, [original, "two.wav".into()]);
+        assert!(loaded.tracks[0].favorite);
+        assert_eq!(
+            loaded.tracks[0].lyric_file.as_deref(),
+            Some(Path::new("manual.lrc"))
+        );
+        assert_eq!(loaded.history[0].seconds, 17.5);
+        assert_eq!(loaded.settings, old["settings"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn scanning_omits_only_the_players_exact_stream_cache_files() {
+        let dir = scratch();
+        let data = dir.path().join("LumaData");
+        fs::create_dir(&data).unwrap();
+        let name = ".luma-stream-0123456789abcdef0123456789abcdef.wav";
+        let cached = data.join(name);
+        let outside = dir.path().join(name);
+        let ordinary = data.join(".luma-stream-my-song.wav");
+        let mut wav = b"RIFF\x64\x1f\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\
+            \x40\x1f\0\0\x01\0\x08\0data\x40\x1f\0\0"
+            .to_vec();
+        wav.resize(8044, 128);
+        for path in [&cached, &outside, &ordinary] {
+            fs::write(path, &wav).unwrap();
+        }
+        let rows = scan_in(vec![dir.path().into(), cached.clone()], &data);
+        let paths: HashSet<_> = rows.into_iter().map(|t| t.path).collect();
+        assert_eq!(paths, HashSet::from([outside, ordinary]));
+        assert_eq!(fs::read(&cached).unwrap(), wav);
+        assert!(is_stream_asset_in(
+            &dir.path().join("lumadata").join(name.to_uppercase()),
+            &data
+        ));
+        assert!(!is_stream_asset_in(&cached.with_extension("ttml"), &data));
+        assert!(!is_stream_asset_in(
+            &data.join(name.replace('f', "z")),
+            &data
+        ));
+    }
+
     #[test]
     fn decodes_chinese_sidecars_and_untimed_text() {
         let source = "[ti:测试]\r\n[00:02.5]第一句\r\n[00:04.025]第二句";
@@ -656,6 +852,21 @@ mod tests {
         assert_eq!(lines[0].words[1], (1.65, "乙".into()));
         assert_eq!(lines[1].text, "丙 / C");
         assert_eq!(lines[2].words[1].0, 6.55);
+        assert!(
+            lines
+                .iter()
+                .all(|l| l.end.is_none() && l.word_ends.is_empty())
+        );
+    }
+
+    #[test]
+    fn old_lyric_data_needs_no_end_timestamps() {
+        let json = serde_json::json!({"time":1.0, "text":"甲", "words":[[1.0,"甲"]]});
+        let line: Line = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(line.end, None);
+        assert!(line.word_ends.is_empty());
+        assert!(line.translation.is_empty() && line.romanization.is_empty());
+        assert_eq!(serde_json::to_value(line).unwrap(), json);
     }
 
     #[test]
