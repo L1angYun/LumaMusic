@@ -72,6 +72,7 @@ cargo test --release --locked
 
 ```powershell
 cargo test --release public_search -- --ignored
+cargo test --release muted_server_playback -- --ignored
 $env:LUMA_TEST_DIR = "E:\Music"
 cargo test --release muted_library_playback -- --ignored --nocapture
 ```

@@ -18,10 +18,11 @@ cargo fmt --package luma-music -- --check
 cargo clippy --release --locked --all-targets --no-deps -- -D warnings
 ```
 
-普通测试使用合成数据或本机模拟服务。下列两项默认跳过。第一项会访问 QQ 音乐公开搜索建议。第二项通过真实音频设备静音读取指定目录内的可播放文件，只对已获授权的音乐目录运行。
+普通测试使用合成数据或本机模拟服务。下列三项默认跳过。第一项访问 QQ 音乐公开搜索建议。第二项通过本机模拟服务器获取测试音，静音送到真实音频设备。第三项读取指定目录内的可播放文件，只对已获授权的音乐目录运行。
 
 ```powershell
 cargo test --release --locked public_search -- --ignored
+cargo test --release --locked muted_server_playback -- --ignored
 $env:LUMA_TEST_DIR = "E:\Music"
 cargo test --release --locked muted_library_playback -- --ignored --nocapture
 ```
@@ -57,4 +58,4 @@ $exe = ".\target\release\luma-music.exe"
 python -B tools/package.py checks/release
 ```
 
-脚本离线构建，使用 `tools/notices.py` 汇集本次 Windows 构建的依赖许可。Windows 压缩包只包含 `LumaMusic.exe`、`README.md`、`LICENSE` 和 `THIRD_PARTY_NOTICES.txt`。源码包读取当前 Git 提交及其固定的 miuix-rs 提交。脚本逐个验证压缩包内文件，然后生成 `SHA256SUMS.txt`。
+脚本离线构建，默认将 Rust 编译目录映射为相对路径。对不含空格的 Windows 项目路径，另会启用 MSVC 的路径映射。自定义编译选项时请自行设置对应的路径映射。使用 `tools/notices.py` 汇集本次 Windows 构建的依赖许可。Windows 压缩包只包含 `LumaMusic.exe`、`README.md`、`LICENSE` 和 `THIRD_PARTY_NOTICES.txt`。源码包读取当前 Git 提交及其固定的 miuix-rs 提交。脚本逐个验证压缩包内文件，然后生成 `SHA256SUMS.txt`。

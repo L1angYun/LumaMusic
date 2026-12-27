@@ -66,3 +66,30 @@ fn muted_library_playback() {
         measured
     );
 }
+
+#[test]
+#[ignore = "requires an audio device, uses an isolated loopback library"]
+fn muted_server_playback() {
+    let dir = crate::provider::tests::scratch();
+    let cache = crate::provider::tests::fetch_sample(dir.path());
+    let path = cache.path().to_owned();
+    let lyrics = library::lyrics(&path);
+    assert_eq!(lyrics.len(), 2);
+    let mut engine = Engine::new();
+    engine.set_volume(0.);
+    engine.play(&path).unwrap();
+    until(&engine, || engine.position() > lyrics[0].time);
+    assert!(engine.analysis().energy > 0.001);
+    engine.pause();
+    engine.seek(lyrics[1].time).unwrap();
+    engine.resume();
+    until(&engine, || {
+        engine.position() > lyrics[1].time + 0.06 || engine.ended()
+    });
+    until(&engine, || engine.ended());
+    engine.stop();
+    drop(cache);
+    until(&engine, || {
+        !path.exists() && !path.with_extension("lrc").exists()
+    });
+}

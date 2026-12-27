@@ -518,8 +518,8 @@ pub(crate) mod tests {
         assert_eq!(transfer.snapshot(), (0, None));
     }
 
-    #[test]
-    fn search_and_fetch_synthetic_wav() {
+    // Shared by the offline protocol test and the opt-in muted device test.
+    pub(crate) fn fetch_sample(dir: &Path) -> StreamCache {
         let json = serde_json::json!({"subsonic-response":{"status":"ok","searchResult3":{
             "song":[{"id":"sample-123","title":"自制样本","artist":"测试","duration":1},
                     {"id":"movie","isVideo":true}]
@@ -533,7 +533,10 @@ pub(crate) mod tests {
         assert_eq!(songs[0].title, "自制样本");
         let mut wav = b"RIFF\x64\x1f\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x40\x1f\0\0\x01\0\x08\0data\x40\x1f\0\0".to_vec();
         wav.resize(8044, 128);
-        let dir = scratch();
+        // A 400 Hz test tone at zero output gain exercises the device's FFT.
+        for (i, sample) in wav[44..].iter_mut().enumerate() {
+            *sample = (128. + 64. * (std::f32::consts::TAU * i as f32 / 20.).sin()) as u8;
+        }
         let (server, socket) = listener();
         let audio = wav.clone();
         let worker = thread::spawn(move || {
@@ -557,14 +560,14 @@ pub(crate) mod tests {
         let cache = server
             .clone()
             .for_transfer(transfer.clone())
-            .fetch(&songs[0], dir.path())
+            .fetch(&songs[0], dir)
             .unwrap();
         let path = cache.path().to_owned();
         assert_eq!(transfer.snapshot(), (8044, Some(8044)));
         assert!(server.transfer.is_none());
         assert_eq!(worker.join().unwrap()["id"], "sample-123");
-        assert_eq!(path.parent(), Some(dir.path()));
-        assert!(StreamCache::is_stream(&path, dir.path()));
+        assert_eq!(path.parent(), Some(dir));
+        assert!(StreamCache::is_stream(&path, dir));
         assert_eq!(path.extension().unwrap(), "wav");
         assert_eq!(std::fs::read(&path).unwrap(), wav);
         let lines = crate::library::lyrics(&path);
@@ -572,6 +575,14 @@ pub(crate) mod tests {
         assert_eq!(lines[0].text, "测试行甲");
         assert_eq!(lines[0].time, 0.125);
         assert_eq!(lines[1].time, 0.75);
+        cache
+    }
+
+    #[test]
+    fn search_and_fetch_synthetic_wav() {
+        let dir = scratch();
+        let cache = fetch_sample(dir.path());
+        let path = cache.path().to_owned();
         drop(cache);
         assert!(!path.exists() && !path.with_extension("lrc").exists());
     }

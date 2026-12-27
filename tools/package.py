@@ -6,6 +6,7 @@ A new output directory is required. The user's installation is never traversed.
 import argparse
 from hashlib import sha256
 from io import BytesIO
+import os
 from pathlib import Path, PurePosixPath
 import subprocess
 import sys
@@ -76,8 +77,18 @@ def main():
         raise SystemExit("The miuix submodule is at the wrong revision")
     timestamp = gmtime(int(git(ROOT, "log", "-1", "--format=%ct", head)))[:6]
     version = tomllib.loads(git(ROOT, "show", f"{head}:Cargo.toml").decode())["package"]["version"]
+    # Keep local checkout names out of diagnostic strings in shipped builds.
+    # A caller supplying their own toolchain flags controls remapping.
+    env = os.environ.copy()
+    if "CARGO_ENCODED_RUSTFLAGS" not in env and "RUSTFLAGS" not in env:
+        env["CARGO_ENCODED_RUSTFLAGS"] = f"--remap-path-prefix={ROOT}=."
+    if " " not in str(ROOT):
+        for option in ("CFLAGS", "CXXFLAGS"):
+            target_flags = f"{option}_x86_64_pc_windows_msvc"
+            if option not in env and target_flags not in env:
+                env[target_flags] = f"/experimental:deterministic /pathmap:{ROOT}=."
     subprocess.run(["cargo", "build", "--locked", "--offline", "--release",
-                    "--target-dir", str(ROOT / "target")], cwd=ROOT, check=True)
+                    "--target-dir", str(ROOT / "target")], cwd=ROOT, check=True, env=env)
     license_text, count, _, _, missing = notices.generate()
     if missing:
         raise SystemExit(f"Missing third-party notices: {missing}")
