@@ -1,6 +1,6 @@
 # Windows 构建与诊断
 
-项目采用 Rust 2024，0.3.0 发布验证使用 x86_64-pc-windows-msvc、Rust 1.100.0、egui 0.32.3 和 miuix-rs [d140d51](https://github.com/L1angYun/miuix-rs/commit/d140d51b5e39a11ada41cbf6d1928c60d5aab65b)。源码包已包含对应子模块。Git 检出则先运行 `git submodule update --init --recursive`。
+项目采用 Rust 2024，0.4.0 发布验证使用 x86_64-pc-windows-msvc、Rust 1.100.0、egui 0.32.3 和 miuix-rs [112dc0b](https://github.com/L1angYun/miuix-rs/commit/112dc0baef0a27385c7c8a2fd3ae7ecdf67734ee)。源码包已包含对应子模块。Git 检出则先运行 `git submodule update --init --recursive`。
 
 ## 在工作目录构建
 

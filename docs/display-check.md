@@ -1,6 +1,6 @@
 # Windows 前台整窗闪烁复测
 
-Windows 新用户默认开启「稳定刷新」。已保存的开关状态会保留。非沉浸页面在前台获得焦点时，即使暂停也跟随垂直同步刷新。失焦、最小化或开启「减少动态效果」时暂停这项策略。[0.2.0 验证记录](https://github.com/L1angYun/LumaMusic/blob/v0.2.0/docs/verification.md)中的三组曲库样本都没有焦点，新版[前台测试结果](verification.md)只统计有效样本。
+Windows 新用户默认开启「稳定刷新」。已保存的开关状态会保留。非沉浸页面在前台获得焦点时，即使暂停也跟随垂直同步刷新。失焦、最小化或开启「减少动态效果」时暂停这项策略。[0.2.0 验证记录](https://github.com/L1angYun/LumaMusic/blob/v0.2.0/docs/verification.md)中的三组曲库样本都没有焦点，新版[前台测试结果](verification-04.md)只统计有效样本。
 
 ## 先复现，再采样
 
@@ -27,6 +27,28 @@ $sample = @('--sample-window', '--observe', '10', '--frames', '120')
 ```powershell
 .\LumaMusic.exe --snapshot "$out\scroll.png" @sample --sample-scroll --steady
 ```
+
+### 从首页进入沉浸播放再返回
+
+在同一测试副本中把窗口保持在曲库首页，不要开启减少动态效果。下面两条命令分别从顶部唱片和底栏封面进出播放器。另加 `--gl` 可检查 OpenGL，请换用新的输出文件名。
+
+```powershell
+.\LumaMusic.exe --snapshot "$out\album.png" --sample-window --sample-player --compact --playing --audio .\sample.wav --frames 600
+.\LumaMusic.exe --snapshot "$out\dock.png" --sample-window --sample-player --from-dock --compact --playing --audio .\sample.wav --frames 600
+```
+
+仅当 `before`、`enter_frames`、`shown`、`exit_frames`、`returned` 均大于零时，才确认从选定封面出发，实际显示过沉浸页并完整返回。缺少封面所在的首页横幅、帧数不足、禁用动画或渲染回退，均可能收到 `player_transition_not_observed`。这些测试直接驱动进入与返回状态，没有模拟鼠标点击。
+
+### 连续切换沉浸场景
+
+在单独的测试目录运行以下两组。加上 `--mode 0` 进入沉浸播放，场景编号从 0 开始，和场景面板上的数字键顺序相差一位。请勿同时使用滚动或还原参数。
+
+```powershell
+.\LumaMusic.exe --snapshot "$out\scenes-dx.png" --sample-window --sample-scenes --compact --mode 0 --audio .\sample.wav --frames 1200
+.\LumaMusic.exe --snapshot "$out\scenes-gl.png" --sample-window --sample-scenes --compact --mode 0 --audio .\sample.wav --frames 1200 --gl
+```
+
+确认 `sample_scenes=true ready=true visited=10`。只有单独显示过的场景才计入 `visited`。未启用「减少动态效果」时，还应看到 `blended_frames` 大于零。程序在全部场景准备好后采样。高刷新率下如果采样过短，可能收到 `scenes_not_observed`，可将帧数提高到 1800，另存结果。超时、失焦和渲染降级都不能当作通过。
 
 ## 怎么读结果
 

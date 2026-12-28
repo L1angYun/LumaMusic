@@ -4,15 +4,18 @@ use std::sync::Arc;
 use eframe::glow::{self, HasContext};
 use egui::{Color32, Context, Mesh, PaintCallback, Painter, Rect};
 
-use crate::audio::Analysis;
+use crate::{
+    audio::Analysis,
+    scenes::{self, Frame},
+};
 
 type Palette = [[f32; 3]; 4];
 
 const VERTEX: &str = r#"
-out vec2 uv;
+out vec2 baseUV;
 void main() {
-    uv = vec2(gl_VertexID == 1 ? 2.0 : 0.0, gl_VertexID == 2 ? 2.0 : 0.0);
-    gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0);
+    baseUV = vec2(gl_VertexID == 1 ? 2.0 : 0.0, gl_VertexID == 2 ? 2.0 : 0.0);
+    gl_Position = vec4(baseUV * 2.0 - 1.0, 0.0, 1.0);
 }
 "#;
 
@@ -21,6 +24,7 @@ pub struct Visuals {
     pipeline: Option<Pipeline>,
     dx: Option<crate::dxvisuals::DxVisuals>,
     displayed: Option<Palette>,
+    palette_frame: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -29,9 +33,14 @@ struct Pipeline {
     vao: glow::VertexArray,
     mode: Option<glow::UniformLocation>,
     reactive: Option<glow::UniformLocation>,
+    opacity: Option<glow::UniformLocation>,
     frame: Option<glow::UniformLocation>,
     levels: Option<glow::UniformLocation>,
     palette: Option<glow::UniformLocation>,
+    glass: Option<glow::UniformLocation>,
+    lenses: Option<glow::UniformLocation>,
+    lens_count: Option<glow::UniformLocation>,
+    drops: Option<glow::UniformLocation>,
     bands: Option<glow::UniformLocation>,
     wave: Option<glow::UniformLocation>,
 }
@@ -52,9 +61,25 @@ impl Visuals {
     pub fn backend(&self) -> &'static str {
         if self.dx.is_some() {
             "Direct3D 12"
-        } else {
+        } else if self.pipeline.is_some() {
             "OpenGL"
+        } else {
+            "OpenGL (mesh fallback)"
         }
+    }
+
+    pub fn supports_lenses(&self) -> bool {
+        self.dx.is_some() || self.pipeline.is_some()
+    }
+
+    pub fn prepare(&self, ctx: &Context, mode: usize, all: bool, diagnostic: bool) {
+        if let Some(dx) = &self.dx {
+            dx.prepare(ctx, mode, all, diagnostic);
+        }
+    }
+
+    pub fn ready(&self, mode: usize) -> bool {
+        self.dx.as_ref().is_none_or(|dx| dx.ready(mode))
     }
 
     pub fn new(gl: &Arc<glow::Context>) -> Result<Self, String> {
@@ -84,14 +109,18 @@ impl Visuals {
     // Start each change at the color actually on screen, even on rapid skips.
     pub fn palette(&mut self, ctx: &Context, target: Palette, reduced: bool) -> Palette {
         let current = self.displayed.unwrap_or(target);
+        let frame = ctx.cumulative_frame_nr();
+        if self.palette_frame.replace(frame) == Some(frame) && !reduced {
+            return current;
+        }
         let next = if reduced || current == target {
             target
         } else {
-            approach_palette(current, target, ctx.input(|i| i.stable_dt))
+            approach_palette(current, target, ctx.input(|i| i.unstable_dt))
         };
         self.displayed = Some(next);
         if next != target && ctx.input(|i| i.focused) {
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            crate::pacing::after(ctx, std::time::Duration::from_millis(16));
         }
         next
     }
@@ -105,55 +134,40 @@ impl Visuals {
         palette: Palette,
         a: Option<&Analysis>,
     ) {
+        self.render(
+            painter,
+            rect,
+            Frame {
+                mode,
+                time,
+                palette,
+                analysis: a,
+                opacity: 1.,
+                lenses: Default::default(),
+            },
+        );
+    }
+
+    pub fn render(&self, painter: &Painter, rect: Rect, frame: Frame<'_>) {
         if !rect.is_positive() || !painter.is_visible() || !painter.clip_rect().intersects(rect) {
             return;
         }
         if let Some(dx) = &self.dx {
-            dx.paint(painter, rect, mode, time, palette, a);
+            dx.paint(painter, rect, frame);
             return;
         }
-        let energy = a.map_or(0., |a| a.energy);
         let Some(pipeline) = self.pipeline else {
-            fallback(painter, rect, time, palette, energy);
+            let energy = frame.analysis.map_or(0., |a| a.energy);
+            fallback(painter, rect, frame.time, frame.palette, energy);
             return;
         };
-        let levels = a.map_or([0.; 4], |a| [a.bass, a.mid, a.high, a.beat]);
-        let bands = a.filter(|_| mode != 0).map(|a| Box::new(a.bands));
-        let wave = a.filter(|_| mode == 1).map(|a| Box::new(a.wave));
-        painter.add(PaintCallback {
-            rect,
-            callback: Arc::new(egui_glow::CallbackFn::new(move |info, renderer| {
-                let vp = info.viewport_in_pixels();
-                if vp.width_px <= 0 || vp.height_px <= 0 {
-                    return;
-                }
-                let gl = renderer.gl();
-                // SAFETY: egui_glow calls this with the original context current,
-                // and restores its program, VAO, viewport and scissor afterwards.
-                unsafe {
-                    gl.use_program(Some(pipeline.program));
-                    gl.bind_vertex_array(Some(pipeline.vao));
-                    gl.uniform_1_i32(pipeline.mode.as_ref(), mode as i32);
-                    gl.uniform_1_i32(pipeline.reactive.as_ref(), i32::from(bands.is_some()));
-                    gl.uniform_4_f32(
-                        pipeline.frame.as_ref(),
-                        vp.width_px as f32,
-                        vp.height_px as f32,
-                        time,
-                        energy,
-                    );
-                    gl.uniform_4_f32_slice(pipeline.levels.as_ref(), &levels);
-                    gl.uniform_3_f32_slice(pipeline.palette.as_ref(), palette.as_flattened());
-                    if let Some(bands) = &bands {
-                        gl.uniform_4_f32_slice(pipeline.bands.as_ref(), bands.as_slice());
-                    }
-                    if let Some(wave) = &wave {
-                        gl.uniform_4_f32_slice(pipeline.wave.as_ref(), wave.as_slice());
-                    }
-                    gl.draw_arrays(glow::TRIANGLES, 0, 3);
-                }
-            })),
-        });
+        match frame.analysis.filter(|_| scenes::has_bands(frame.mode)) {
+            Some(a) if scenes::has_wave(frame.mode) => {
+                pipeline.paint(painter, rect, frame, a.bands, a.wave);
+            }
+            Some(a) => pipeline.paint(painter, rect, frame, a.bands, []),
+            None => pipeline.paint(painter, rect, frame, [], []),
+        }
     }
 
     pub fn destroy(&mut self, gl: &glow::Context) {
@@ -168,15 +182,84 @@ impl Visuals {
 }
 
 impl Pipeline {
+    // egui_glow already boxes the callback. Capture just the arrays this
+    // scene reads in that allocation, with zero-length arrays for the rest.
+    fn paint<const BANDS: usize, const WAVE: usize>(
+        self,
+        painter: &Painter,
+        rect: Rect,
+        frame: Frame<'_>,
+        bands: [f32; BANDS],
+        wave: [f32; WAVE],
+    ) {
+        let pipeline = self;
+        let Frame {
+            mode,
+            time,
+            palette,
+            analysis: a,
+            opacity,
+            lenses,
+        } = frame;
+        let energy = a.map_or(0., |a| a.energy);
+        let levels = a.map_or([0.; 4], |a| [a.bass, a.mid, a.high, a.beat]);
+        painter.add(PaintCallback {
+            rect,
+            callback: Arc::new(egui_glow::CallbackFn::new(move |info, renderer| {
+                let vp = info.viewport_in_pixels();
+                if vp.width_px <= 0 || vp.height_px <= 0 {
+                    return;
+                }
+                let gl = renderer.gl();
+                // SAFETY: egui_glow calls this with the original context current,
+                // and restores its program, VAO, viewport and scissor afterwards.
+                unsafe {
+                    gl.use_program(Some(pipeline.program));
+                    gl.bind_vertex_array(Some(pipeline.vao));
+                    gl.uniform_1_i32(pipeline.mode.as_ref(), mode as i32);
+                    gl.uniform_1_f32(pipeline.opacity.as_ref(), opacity);
+                    gl.uniform_1_i32(pipeline.reactive.as_ref(), i32::from(BANDS > 0));
+                    gl.uniform_4_f32(
+                        pipeline.frame.as_ref(),
+                        vp.width_px as f32,
+                        vp.height_px as f32,
+                        time,
+                        energy,
+                    );
+                    gl.uniform_4_f32_slice(pipeline.levels.as_ref(), &levels);
+                    gl.uniform_3_f32_slice(pipeline.palette.as_ref(), palette.as_flattened());
+                    gl.uniform_4_f32_slice(pipeline.glass.as_ref(), &lenses.screen);
+                    gl.uniform_1_i32(pipeline.lens_count.as_ref(), lenses.count as i32);
+                    if lenses.count > 0 {
+                        gl.uniform_4_f32_slice(
+                            pipeline.lenses.as_ref(),
+                            lenses.panes[..lenses.count * 2].as_flattened(),
+                        );
+                    }
+                    // The same GL program serves the player and all previews.
+                    gl.uniform_4_f32_slice(pipeline.drops.as_ref(), lenses.drops.as_flattened());
+                    if BANDS > 0 {
+                        gl.uniform_4_f32_slice(pipeline.bands.as_ref(), bands.as_slice());
+                    }
+                    if WAVE > 0 {
+                        gl.uniform_4_f32_slice(pipeline.wave.as_ref(), wave.as_slice());
+                    }
+                    gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                }
+            })),
+        });
+    }
+
     fn create(gl: &glow::Context, header: &str) -> Result<Self, String> {
         // SAFETY: called with eframe's GL context current. Deleting a shader
         // attached to a program defers freeing it until the program releases it.
         unsafe {
             let program = gl.create_program()?;
             let init = || {
+                let fragment = scenes::glsl();
                 for (kind, source) in [
                     (glow::VERTEX_SHADER, VERTEX),
-                    (glow::FRAGMENT_SHADER, include_str!("visuals.glsl")),
+                    (glow::FRAGMENT_SHADER, fragment.as_str()),
                 ] {
                     let shader = gl.create_shader(kind)?;
                     gl.shader_source(shader, &format!("{header}{source}"));
@@ -199,9 +282,14 @@ impl Pipeline {
                     vao: gl.create_vertex_array()?,
                     mode: uniform("mode"),
                     reactive: uniform("reactive"),
+                    opacity: uniform("layerOpacity"),
                     frame: uniform("frame"),
                     levels: uniform("levels"),
                     palette: uniform("palette[0]"),
+                    glass: uniform("glass"),
+                    lenses: uniform("lenses[0]"),
+                    lens_count: uniform("lensCount"),
+                    drops: uniform("drops[0]"),
                     bands: uniform("bands[0]"),
                     wave: uniform("wave[0]"),
                 })

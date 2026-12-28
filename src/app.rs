@@ -3,7 +3,7 @@ use crate::{
     design::*,
     karaoke,
     library::{self, History, Library, Line, Playlist, Track},
-    order, playlist, qq, qqview, report, sources, visuals,
+    order, pacing, playlist, qq, qqview, report, sources, visuals,
 };
 use chrono::{Datelike, Local};
 use egui::*;
@@ -14,6 +14,8 @@ use std::{
     sync::mpsc::{self, Receiver, Sender},
     time::{Duration, Instant},
 };
+#[path = "appearance.rs"]
+mod appearance;
 #[path = "catalog.rs"]
 mod catalog;
 #[path = "immersive.rs"]
@@ -22,10 +24,10 @@ mod immersive;
 mod lyric_editor;
 #[path = "lyric_finder.rs"]
 mod lyric_finder;
-#[path = "pacing.rs"]
-mod pacing;
 #[path = "playlist_update.rs"]
 mod playlist_update;
+#[path = "scene_picker.rs"]
+mod scene_picker;
 #[path = "session.rs"]
 mod session;
 use session::{QueueId, ServerQueue};
@@ -98,6 +100,15 @@ pub struct App {
     karaoke: karaoke::Karaoke,
     fx: visuals::Visuals,
     mode: usize,
+    glass: bool,
+    preview_picker: bool,
+    intensity: f32,
+    scene_fps: u16,
+    response: crate::reactive::Response,
+    transition: crate::scenes::Transition,
+    reveal: immersive::Reveal,
+    rain: crate::water::Rain,
+    pure: bool,
     reduced: bool,
     steady: bool,
     steady_override: bool,
@@ -162,7 +173,20 @@ impl App {
         let sample_scroll = sample_window && args.iter().any(|a| a == "--sample-scroll");
         let capture = arg("--snapshot").map(|s| {
             let restore = sample_window && args.iter().any(|a| a == "--sample-restore");
-            let default_frames = if sample_scroll || restore { 120 } else { 1 };
+            let scenes = sample_window
+                && !sample_scroll
+                && !restore
+                && args.iter().any(|a| a == "--sample-scenes");
+            let player = sample_window && args.iter().any(|a| a == "--sample-player");
+            let default_frames = if scenes {
+                1200
+            } else if sample_scroll || restore {
+                120
+            } else if player {
+                600
+            } else {
+                1
+            };
             Capture::new(
                 s.into(),
                 arg("--observe").and_then(|n| n.parse().ok()).unwrap_or(0),
@@ -171,7 +195,8 @@ impl App {
                     .unwrap_or(default_frames),
                 sample_window,
             )
-            .scenarios(sample_scroll, restore, cc)
+            .scenarios(sample_scroll, restore, scenes, cc)
+            .sample_player(player, !args.iter().any(|a| a == "--from-dock"))
         });
         // The explicit catalog scroll diagnostic exercises real local rows.
         let lib = if capture.is_some() && !sample_scroll && !args.iter().any(|s| s == "--local") {
@@ -284,7 +309,16 @@ impl App {
             lines: vec![],
             karaoke: Default::default(),
             fx,
-            mode: s["mode"].as_u64().unwrap_or(0).min(3) as usize,
+            mode: crate::scenes::selected(s["mode"].as_u64().unwrap_or_default()),
+            glass: s["glass"].as_bool().unwrap_or(true),
+            preview_picker: false,
+            intensity: crate::scenes::strength(s["intensity"].as_f64().unwrap_or(1.) as f32),
+            scene_fps: pacing::scene_rate(s["scene_fps"].as_u64()),
+            response: Default::default(),
+            transition: Default::default(),
+            reveal: Default::default(),
+            rain: Default::default(),
+            pure: false,
             steady: !no_steady && s["steady_desktop"].as_bool().unwrap_or(cfg!(windows)),
             steady_override: !no_steady && args.iter().any(|a| a == "--steady"),
             reduced: s["reduced"].as_bool().unwrap_or(false),
@@ -325,6 +359,9 @@ impl App {
         if a.capture.is_none() {
             a.back.slot = slot;
         }
+        if a.capture.as_ref().is_none_or(Capture::window_trial) {
+            a.fx.prepare(ctx, a.mode, false, false);
+        }
         if let Some(capture) = &a.capture
             && let Some(dir) = arg("--lyric-folder")
             && let Ok(b) = crate::lyric_store::scan(Path::new(dir), &a.lib.tracks)
@@ -347,6 +384,22 @@ impl App {
         }
         a.load_art(ctx);
         if a.capture.is_some() {
+            if a.capture
+                .as_ref()
+                .and_then(Capture::scene_request)
+                .is_some()
+            {
+                a.deep = true;
+            }
+            a.preview_picker = args.iter().any(|s| s == "--picker");
+            a.glass &= !args.iter().any(|s| s == "--no-glass");
+            a.reduced |= args.iter().any(|s| s == "--reduced");
+            if let Some(raw) = arg("--scene-fps") {
+                a.scene_fps = pacing::scene_rate(raw.parse().ok());
+            }
+            if let Some(level) = arg("--intensity").and_then(|v| v.parse().ok()) {
+                a.intensity = crate::scenes::strength(level);
+            }
             if args.iter().any(|s| s == "--playing")
                 && a.current.is_some()
                 && arg("--mode").is_none()
@@ -355,7 +408,8 @@ impl App {
             }
             if let Some(n) = arg("--mode") {
                 a.deep = true;
-                a.mode = n.parse::<usize>().unwrap_or(0).min(3);
+                a.mode = crate::scenes::selected(n.parse().unwrap_or_default());
+                a.pure = a.mode != 0 && !a.preview_picker && args.iter().any(|s| s == "--pure");
                 if a.current.is_some() {
                     a.toggle();
                     a.seek(10.);
@@ -404,6 +458,11 @@ impl App {
         }
         a
     }
+    fn open_player(&mut self, banner: bool) {
+        self.reveal.from_banner = banner;
+        self.deep = true;
+        self.ctx.request_repaint();
+    }
     fn say(&mut self, s: impl Into<String>) {
         self.notice = Some((Instant::now(), s.into()));
     }
@@ -425,6 +484,7 @@ impl App {
             "seconds": if self.remote.is_some() {0.} else {self.position()},
             "current":self.current.and_then(|i|self.lib.tracks.get(i)).map(|t|&t.path),
             "remember":self.remember, "mode":self.mode, "volume":self.volume,
+            "glass":self.glass, "intensity":self.intensity, "scene_fps":self.scene_fps,
             "cycle":self.cycle_mode, "reduced":self.reduced, "steady_desktop":self.steady
         })
     }
@@ -773,11 +833,25 @@ impl App {
                     || self.sources.song_pending()
                     || (self.loaded && (self.engine.ended() || self.engine.error().is_some())),
                 immersive: self.deep,
+                scene_fps: self.scene_fps,
                 reduced: self.reduced,
                 steady: self.steady || self.steady_override,
             }
             .cadence()
         })
+    }
+
+    fn visual_audio(&mut self, ui: &Ui) -> Option<audio::Analysis> {
+        if self.reduced || self.intensity == 0. || !self.engine.is_playing() {
+            self.response.clear();
+            return None;
+        }
+        Some(self.response.for_frame(
+            ui.ctx().cumulative_frame_nr(),
+            self.intensity,
+            ui.input(|i| i.unstable_dt),
+            || self.engine.analysis(),
+        ))
     }
 
     fn tick(&mut self, ctx: &Context) {
@@ -832,7 +906,7 @@ impl App {
         }
         match self.cadence(ctx) {
             pacing::Cadence::Idle => {}
-            pacing::Cadence::After(delay) => ctx.request_repaint_after(delay),
+            pacing::Cadence::After(delay) => pacing::after(ctx, delay),
             pacing::Cadence::Vsync => ctx.request_repaint(),
         }
         if self.dirty {
@@ -882,7 +956,7 @@ impl App {
         let report = format!(
             concat!(
                 "{}x{}, position {:.2}, duration {:.2}, active {}, energy {:.4}, error {:?}",
-                "\nrenderer={} {}\npage={:?} index={:?} reduced={} steady={} immersive={}"
+                "\nrenderer={} {}\npage={:?} index={:?} reduced={} steady={} immersive={} mode={} glass={} intensity={:.2} scene_fps={} pure={}"
             ),
             w,
             h,
@@ -898,6 +972,11 @@ impl App {
             self.reduced,
             self.steady || self.steady_override,
             self.deep,
+            self.mode,
+            self.glass,
+            self.intensity,
+            self.scene_fps,
+            self.pure,
         );
         if let Err(error) = fs::write(c.out.with_extension("txt"), report) {
             eprintln!("Could not save snapshot diagnostics: {error}");
@@ -906,6 +985,15 @@ impl App {
     }
 }
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, _: &Context, input: &mut RawInput) {
+        // Background snapshots should not depend on the system pointer
+        // resting above an unrelated window. Foreground trials use real input.
+        if self.capture.as_ref().is_some_and(|c| !c.window_trial()) {
+            input
+                .events
+                .retain(|event| !matches!(event, Event::PointerMoved(_) | Event::MouseMoved(_)));
+        }
+    }
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
         BASE.to_normalized_gamma_f32()
     }
@@ -915,14 +1003,41 @@ impl eframe::App for App {
         }
         self.tick(ctx);
         self.shortcuts(ctx);
+        if let Some((open, banner)) = self.capture.as_ref().and_then(Capture::player_request) {
+            self.deep = open;
+            self.reveal.from_banner = banner;
+        }
         CentralPanel::default()
             .frame(Frame::NONE.fill(BASE))
             .show(ctx, |ui| {
                 let r = ui.max_rect();
-                if self.deep {
-                    self.immersive(ui, r)
+                let amount = self.reveal.advance(
+                    self.deep,
+                    self.reduced || !self.fx.supports_lenses(),
+                    ui.input(|i| i.unstable_dt),
+                );
+                if self.reveal.lifting() && ui.input(|i| i.viewport().minimized != Some(true)) {
+                    ui.ctx().request_repaint();
+                }
+                if amount < 1. {
+                    let mut desk = ui.new_child(UiBuilder::new().id_salt("desktop").max_rect(r));
+                    if self.reveal.lifting() {
+                        // Disable hits without the instantaneous dimming of
+                        // egui's default disabled style. The scene covers it.
+                        desk.disable();
+                        desk.set_opacity(1.);
+                    }
+                    self.desktop(&mut desk, r);
+                }
+                if amount > 0. {
+                    self.immersive(ui, r, amount);
                 } else {
-                    self.desktop(ui, r)
+                    self.transition = Default::default();
+                    self.rain = Default::default();
+                    self.pure = false;
+                }
+                if let Some(c) = self.capture.as_mut() {
+                    c.player_applied(ctx.cumulative_frame_nr(), amount, self.reveal.lifted_banner);
                 }
                 self.edges(ui, r);
                 self.overlays(ui, r);

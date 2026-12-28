@@ -1,15 +1,19 @@
 // One full-screen triangle, with one uniform binding for each viewport.
-// The four scenes operate in display RGB. Only an sRGB target needs decoding.
+// All scenes operate in display RGB. Only an sRGB target needs decoding.
 struct Params {
     frame: vec4f,       // width, height, seconds, energy
     levels: vec4f,      // bass, mid, treble, beat
-    options: vec4f,     // mode, sRGB target, live samples, padding
+    options: vec4f,     // opacity, sRGB target, live samples, number of glass panes
     palette: array<vec4f, 4>,
+    glass: vec4f,  // logical width, height and local cursor position
+    lenses: array<vec4f, 12>,
+    drops: array<vec4f, 3>, // water plane xy, age, amplitude
     bands: array<vec4f, 16>,
     wave: array<vec4f, 64>,
 }
 
 @group(0) @binding(0) var<uniform> scene: Params;
+override scene_mode: u32 = 0u;
 
 struct VertexOut {
     @builtin(position) position: vec4f,
@@ -256,28 +260,49 @@ fn mountains(p: vec2f, u: f32) -> vec3f {
     return c;
 }
 
+// LUMA_SCENES
+
 @fragment
 fn fs_main(input: VertexOut) -> @location(0) vec4f {
-    let uv = input.uv;
+    let lens = lens_at(input.uv);
+    let uv = lens.st;
     let p = (uv - vec2f(0.5, 0.55)) * scene.frame.xy / min(scene.frame.x, scene.frame.y);
-    let mode = u32(scene.options.x);
+    let mode = scene_mode;
     var c: vec3f;
     switch mode {
         case 1u: { c = silk(p, uv.x); }
         case 2u: { c = orbit(p); }
         case 3u: { c = mountains(p, uv.x); }
+        case 4u: { c = aurora(p, uv); }
+        case 5u: { c = prism(p, uv); }
+        case 6u: { c = spectrum_city(p, uv); }
+        case 7u: { c = ink(p, uv); }
+        case 8u: { c = ripple(p, uv); }
+        case 9u: { c = kaleido(p, uv); }
+        case 10u: { c = cover_field(uv); }
         default: { c = flow(uv); }
     }
     let distance = uv - vec2f(0.5);
     let vignette = 1.0 - 0.52 * dot(distance, distance);
-    let footer = 0.42 + 0.58 * smoothstep(-0.018, 0.32, uv.y);
+    let floor_light = select(0.69, 0.42, mode == 0u);
+    let footer = mix(floor_light, 1.0, smoothstep(-0.018, 0.32, uv.y));
     let header = 1.0 - 0.17 * smoothstep(0.83, 1.02, uv.y);
     let grain = hash2(input.position.xy) - 0.5;
-    c = c * vignette * footer * header + vec3f(grain * select(0.014, 0.023, mode == 0u));
+    if mode == 10u {
+        let half_size = 0.5 * scene.glass.xy;
+        let d = lens_distance(abs(input.uv - 0.5) * scene.glass.xy - half_size, 19.0);
+        let pixel = scene.glass.x / max(scene.frame.x, 1.0);
+        let rim = 1.0 - smoothstep(0.0, 1.1 * pixel, abs(d + 0.6 * pixel));
+        c = c * lens.keep + lens.tint + vec3f(grain * 0.013 + 0.070 * rim);
+        c = mix(c, vec3f(21.0, 23.0, 28.0) / 255.0, smoothstep(-0.6 * pixel, 0.6 * pixel, d));
+    } else {
+        c = c * vignette * footer * header * lens.keep + lens.tint;
+        c += vec3f(grain * select(0.014, 0.023, mode == 0u));
+    }
     c = clamp(c, vec3f(0.0), vec3f(1.0));
     if scene.options.y > 0.5 {
         let high = pow((c + vec3f(0.055)) / 1.055, vec3f(2.4));
         c = select(high, c / 12.92, c <= vec3f(0.04045));
     }
-    return vec4f(c, 1.0);
+    return vec4f(c * scene.options.x, scene.options.x);
 }

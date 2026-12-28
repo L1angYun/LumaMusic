@@ -22,7 +22,7 @@ pub(crate) struct Probe {
 impl Probe {
     pub fn new(n: usize) -> Self {
         Self {
-            target: n.clamp(1, 600),
+            target: n.clamp(1, 1800),
             ..Default::default()
         }
     }

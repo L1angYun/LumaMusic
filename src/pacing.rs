@@ -2,6 +2,26 @@
 //! autosave and sleep timers can still wake an otherwise idle window.
 use std::time::Duration;
 
+/// A zero value follows display sync. Old preferences default to 60 fps.
+pub(crate) fn scene_rate(value: Option<u64>) -> u16 {
+    match value {
+        Some(rate @ (0 | 30 | 60 | 120)) => rate as u16,
+        _ => 60,
+    }
+}
+
+fn delayed(interval: Duration, prediction: f32) -> Duration {
+    // egui 0.32 subtracts predicted_dt before scheduling a delayed repaint.
+    // Without compensation a 16 ms timer becomes an immediate repaint on
+    // 144/240 Hz displays, even though predicted_dt defaults to 1/60.
+    interval.saturating_add(Duration::try_from_secs_f32(prediction).unwrap_or_default())
+}
+
+pub(crate) fn after(ctx: &egui::Context, interval: Duration) {
+    let delay = ctx.input(|i| delayed(interval, i.predicted_dt));
+    ctx.request_repaint_after(delay);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Cadence {
     Idle,
@@ -16,6 +36,7 @@ pub(crate) struct State {
     pub minimized: bool,
     pub playing: bool,
     pub immersive: bool,
+    pub scene_fps: u16,
     pub reduced: bool,
     pub steady: bool,
 }
@@ -32,16 +53,19 @@ impl State {
         }
 
         // Playback still needs end-of-track and error checks out of view.
-        let millis = if self.minimized {
-            200
-        } else if !self.focused || self.reduced {
-            100
-        } else if self.immersive {
-            16
-        } else {
-            33
-        };
-        Cadence::After(Duration::from_millis(millis))
+        if self.minimized {
+            return Cadence::After(Duration::from_millis(200));
+        }
+        if !self.focused || self.reduced {
+            return Cadence::After(Duration::from_millis(100));
+        }
+        if self.immersive {
+            return match self.scene_fps {
+                0 => Cadence::Vsync,
+                rate => Cadence::After(Duration::from_secs_f64(1. / f64::from(rate))),
+            };
+        }
+        Cadence::After(Duration::from_millis(33))
     }
 }
 
@@ -54,6 +78,7 @@ mod tests {
         minimized: false,
         playing: false,
         immersive: false,
+        scene_fps: 60,
         reduced: false,
         steady: true,
     };
@@ -98,8 +123,8 @@ mod tests {
 
     #[test]
     fn opt_out_and_immersive_views_only_tick_during_playback() {
-        let cases = [(false, false, 33), (true, true, 16), (false, true, 16)];
-        for (steady, immersive, millis) in cases {
+        let cases = [(false, false), (true, true), (false, true)];
+        for (steady, immersive) in cases {
             let mut window = State {
                 steady,
                 immersive,
@@ -107,8 +132,43 @@ mod tests {
             };
             assert_eq!(window.cadence(), Cadence::Idle);
             window.playing = true;
-            let expected = Cadence::After(Duration::from_millis(millis));
+            let expected = Cadence::After(if immersive {
+                Duration::from_secs_f64(1. / 60.)
+            } else {
+                Duration::from_millis(33)
+            });
             assert_eq!(window.cadence(), expected);
+        }
+    }
+
+    #[test]
+    fn display_sync_and_animation_timers_never_override_pause_or_background() {
+        for rate in [0, 30, 60, 120] {
+            let mut state = State {
+                immersive: true,
+                scene_fps: rate,
+                playing: true,
+                ..DESKTOP
+            };
+            if rate == 0 {
+                assert_eq!(state.cadence(), Cadence::Vsync);
+            } else {
+                let tick = Duration::from_secs_f64(1. / f64::from(rate));
+                assert_eq!(state.cadence(), Cadence::After(tick));
+                for predict in [1. / 24., 1. / 60., 1. / 240.] {
+                    assert_eq!(
+                        delayed(tick, predict) - Duration::from_secs_f32(predict),
+                        tick
+                    );
+                }
+            }
+            state.focused = false;
+            assert_eq!(state.cadence(), Cadence::After(Duration::from_millis(100)));
+            state.playing = false;
+            state.focused = true;
+            assert_eq!(state.cadence(), Cadence::Idle);
+            state.immersive = false;
+            assert_eq!(state.cadence(), Cadence::Vsync);
         }
     }
 }

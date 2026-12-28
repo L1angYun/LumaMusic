@@ -21,6 +21,17 @@ import notices
 ROOT = Path(__file__).resolve().parents[1]
 VENDOR = ROOT / "vendor/miuix"
 BINARY_FILES = {"LumaMusic.exe", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.txt"}
+# Keep the two backends paired even when a whole scene is absent from the ZIP.
+SCENE_SHADERS = (
+    "aurora", "cover_field", "ink", "kaleido", "lens", "prism", "ripple", "spectrum_city",
+)
+VISUAL_SOURCES = (
+    "src/app.rs", "src/catalog.rs", "src/immersive.rs", "src/player.rs", "src/shell.rs",
+    "src/scenes.rs", "src/visuals.rs", "src/dxvisuals.rs", "src/visuals.glsl", "src/visuals.wgsl",
+    "src/appearance.rs", "src/glass.rs", "src/reactive.rs", "src/scene_picker.rs", "src/vinyl.rs",
+    "src/water.rs",
+    *(f"src/scenes/{scene}.{ext}" for scene in SCENE_SHADERS for ext in ("glsl", "wgsl")),
+)
 
 
 def git(root, *args):
@@ -113,7 +124,7 @@ def main():
     source.extend(source_entries(VENDOR, vendor, f"{name}/vendor/miuix/"))
     files = dict(source)
     for required in ("Cargo.lock", *notices.FIRST_PARTY.values(), "LICENSE",
-                     "README.md", "src/main.rs", "crates/luma-core/src/lib.rs",
+                     "README.md", "src/main.rs", *VISUAL_SOURCES, "crates/luma-core/src/lib.rs",
                      "crates/luma-core/src/qm_catalog.rs", notices.QM_NOTICE, "tools/notices.py",
                      "tools/package.py", "tools/licenses/MPL-2.0.txt",
                      "vendor/miuix/Cargo.toml", "vendor/miuix/src/lib.rs",

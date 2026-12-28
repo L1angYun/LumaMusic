@@ -1,6 +1,6 @@
 # Luma Music 多端计划
 
-**0.3.0 提供 Windows x64 客户端。** 同一份 [luma-core](../crates/luma-core/src/lib.rs) 已在 Windows 上运行测试，并交叉编译到下表中的其他目标。其余平台完成的是 Rust 库编译，尚无可安装客户端。没有在手机或 Mac 上验证出声、界面、功耗或系统媒体控制。
+**0.4.0 提供 Windows x64 客户端。** 这次更新了 Windows 界面，沿用 0.3.0 的共享核心。同一份 [luma-core](../crates/luma-core/src/lib.rs) 已在 Windows 上运行测试，并交叉编译到下表中的其他目标。其余平台完成的是 Rust 库编译，尚无可安装客户端。没有在手机或 Mac 上验证出声、界面、功耗或系统媒体控制。
 
 | 目标 | 已核对的 Rust 目标 | 客户端交付前还要做什么 |
 | --- | --- | --- |

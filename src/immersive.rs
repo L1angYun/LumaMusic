@@ -1,40 +1,305 @@
 //! Landscape now playing. Lyrics, artwork, and controls share the album backdrop.
 use super::*;
 
-const SCENES: [&str; 4] = ["流光", "弦潮", "星环", "远山"];
+use crate::scenes::{Frame as SceneFrame, Lenses, NAMES};
+
+/// Links the cover actually clicked on the desktop to the full player.
+/// Geometry is read from layout on every pass so resizing stays continuous.
+#[derive(Default)]
+pub(super) struct Reveal {
+    progress: Option<f32>,
+    pub from_banner: bool,
+    source: Option<(Rect, f32)>,
+    pub lifted_banner: Option<bool>,
+}
+
+impl Reveal {
+    pub fn advance(&mut self, open: bool, instant: bool, dt: f32) -> f32 {
+        self.source = None;
+        self.lifted_banner = None;
+        let goal = f32::from(open);
+        let phase = self.progress.get_or_insert(goal);
+        // Clamp a late update after a window has been in the background.
+        let step = dt.clamp(0., 1. / 30.) / 0.38;
+        if instant {
+            *phase = goal;
+        } else if open {
+            *phase = (*phase + step).min(1.);
+        } else {
+            *phase = (*phase - step).max(0.);
+        }
+        smooth(*phase)
+    }
+
+    pub fn lifting(&self) -> bool {
+        self.progress.is_some_and(|p| p > 0. && p < 1.)
+    }
+
+    pub fn lift(&mut self, banner: bool, r: Rect, radius: f32) -> bool {
+        // The banner is laid out first. Fall back to the dock if it no longer
+        // exists (search, another page, or the last local track was removed).
+        if self.lifting() && self.source.is_none() && (!banner || self.from_banner) {
+            self.source = Some((r, radius));
+            self.lifted_banner = Some(banner);
+            return true;
+        }
+        false
+    }
+}
+
+// Compose two scene passes over the desktop. Their total coverage is always
+// 'reveal', even when Esc reverses the entrance during a scene dissolve.
+fn scene_weights(reveal: f32, mix: f32) -> (f32, f32) {
+    let front = reveal * mix;
+    let back = if front < 1. {
+        (reveal - front) / (1. - front)
+    } else {
+        0.
+    };
+    (back, front)
+}
+
+struct AlbumGeometry {
+    art: Rect,
+    artwork: Rect,
+    split: bool,
+    show_words: bool,
+    x: f32,
+    side: f32,
+    full_side: f32,
+    a: f32,
+    pulse: f32,
+}
+
+fn scene_cover(r: Rect, s: f32) -> Rect {
+    rect(r.left() + 43. * s, r.bottom() - 106. * s, 60. * s, 60. * s)
+}
+
+fn moving_cover(small: Rect, large: Rect, amount: f32) -> Rect {
+    // A shallow arc clears the title as the cover descends into the dock.
+    let mut center = small.center().lerp(large.center(), amount);
+    center.y -= 0.08 * large.height() * (4. * amount * (1. - amount));
+    Rect::from_center_size(
+        center,
+        small.size() + (large.size() - small.size()) * amount,
+    )
+}
+
+fn scene_bar(r: Rect, s: f32) -> Rect {
+    let gap = 18. * s;
+    rect(
+        r.left() + gap,
+        r.bottom() - 138. * s,
+        r.width() - 2. * gap,
+        121. * s,
+    )
+}
+
+fn scene_button(r: Rect) -> Rect {
+    center(r.right() - 110., r.top() + 31., 92., 35.)
+}
 
 fn player_scale(size: Vec2) -> f32 {
     (size.y / 790.).min(size.x / 1140.).clamp(0.66, 1.42)
 }
 
+pub(super) fn toast_y(r: Rect, mode: usize) -> f32 {
+    if mode == 0 {
+        r.top() + 34.
+    } else {
+        scene_bar(r, player_scale(r.size())).top() - 33.
+    }
+}
+
 impl App {
-    pub(super) fn immersive(&mut self, ui: &mut Ui, r: Rect) {
-        // The player clock still ticks while minimized. Don't lock the audio
-        // snapshot, queue a fullscreen pass or advance lyric animations then.
+    // The click restoring the controls must not also activate a transport
+    // button. Only one surface is interactive while controls are hidden.
+    fn stage_visibility(&mut self, ui: &mut Ui, r: Rect) -> f32 {
+        if self.mode == 0
+            || self.queue_open
+            || self.dialog_open()
+            || self.finder.is_some()
+            || self.lyric_editor.is_some()
+        {
+            self.pure = false;
+        }
+        if self.pure {
+            let wake = ui.interact(r.shrink(5.), ui.id().with("restore-controls"), Sense::CLICK);
+            if wake.clicked() {
+                self.pure = false;
+                ui.ctx().request_repaint();
+                return 0.;
+            }
+        }
+        if self.reduced {
+            f32::from(!self.pure)
+        } else {
+            ui.ctx().animate_bool_with_time_and_easing(
+                ui.id().with("stage-visibility"),
+                !self.pure,
+                0.22,
+                smooth,
+            )
+        }
+    }
+
+    fn water_input(&mut self, ui: &mut Ui, r: Rect, s: f32, lenses: &mut Lenses, visible: bool) {
+        if self.reduced || !self.fx.supports_lenses() {
+            self.rain = Default::default();
+            return;
+        }
+        let now = ui.input(|i| i.time);
+        if visible
+            && !self.pure
+            && !self.queue_open
+            && !self.dialog_open()
+            && !Popup::is_any_open(ui.ctx())
+            && self.lyric_editor.is_none()
+            && self.finder.is_none()
+        {
+            // The scene shader puts the horizon at 73.5% from the bottom.
+            let lake = Rect::from_min_max(
+                pos2(
+                    r.left() + 6.,
+                    r.top() + crate::water::WATERLINE * r.height(),
+                ),
+                pos2(r.right() - 6., scene_bar(r, s).top() - 4.),
+            );
+            let tap = ui
+                .interact(lake, ui.id().with("water-tap"), Sense::CLICK)
+                .on_hover_cursor(CursorIcon::PointingHand);
+            if tap.clicked()
+                && let Some(p) = tap.interact_pointer_pos()
+            {
+                self.rain.strike(r, p, now);
+            }
+        }
+        lenses.drops = self.rain.sample(r, now);
+        if lenses.drops.iter().any(|d| d[3] > 0.)
+            && !self.engine.is_playing()
+            && ui.input(|i| i.focused)
+        {
+            if self.scene_fps == 0 {
+                ui.ctx().request_repaint();
+            } else {
+                pacing::after(
+                    ui.ctx(),
+                    Duration::from_secs_f64(1. / f64::from(self.scene_fps)),
+                );
+            }
+        }
+    }
+
+    pub(super) fn immersive(&mut self, ui: &mut Ui, r: Rect, reveal: f32) {
+        // Never lock the audio snapshot or advance the viewport while minimized.
         if !ui.is_rect_visible(r) || ui.input(|i| i.viewport().minimized == Some(true)) {
             return;
         }
-        let analysis = (!self.reduced && self.engine.is_playing()).then(|| self.engine.analysis());
+        let analysis = self.visual_audio(ui);
+        let sweep = self.capture.as_ref().and_then(Capture::scene_request);
+        if let Some(mode) = sweep {
+            self.mode = mode;
+        }
+        let diagnostic = self.capture.as_ref().is_some_and(|c| !c.window_trial());
+        let gallery = !diagnostic || self.preview_picker || super::scene_picker::is_open(ui.ctx());
+        self.fx.prepare(ui.ctx(), self.mode, gallery, diagnostic);
         let palette = self.fx.palette(ui.ctx(), self.palette, self.reduced);
-        self.fx.paint(
-            ui.painter(),
-            r,
-            self.mode,
-            self.time,
-            palette,
-            analysis.as_ref(),
-        );
         let scale = player_scale(r.size());
+        let chrome = self.stage_visibility(ui, r);
+        let mut lenses = Lenses::new(ui, r, self.glass, self.reduced);
+        for x in [r.left() + 37., r.right() - 37.] {
+            lenses.add(center(x, r.top() + 31., 38., 38.), 19., 0.18);
+        }
+        lenses.add(scene_button(r), 18., 0.18);
+        let ready = self.fx.ready(self.mode);
+        let layers = self.transition.tick(
+            self.mode,
+            ready,
+            self.reduced || !self.fx.supports_lenses(),
+            ui.input(|i| i.unstable_dt),
+        );
+        if sweep.is_some()
+            && let Some(c) = self.capture.as_mut()
+        {
+            let all_ready =
+                self.fx.supports_lenses() && (0..NAMES.len()).all(|mode| self.fx.ready(mode));
+            c.scene_applied(ui.ctx().cumulative_frame_nr(), all_ready, &layers);
+        }
+        if layers.mode == crate::scenes::WATER || layers.previous == Some(crate::scenes::WATER) {
+            self.water_input(
+                ui,
+                r,
+                scale,
+                &mut lenses,
+                reveal >= 1.
+                    && self.mode == layers.mode
+                    && layers.previous.is_none()
+                    && chrome >= 0.99,
+            );
+        } else {
+            self.rain = Default::default();
+        }
+        let paint = |mode, opacity| {
+            let mut lenses = lenses;
+            if mode != 0 {
+                lenses.add(scene_bar(r, scale), 31. * scale, 0.22);
+                lenses.add(center(r.right() - 185., r.top() + 31., 38., 38.), 19., 0.18);
+            }
+            lenses.visibility(chrome);
+            self.fx.render(
+                ui.painter(),
+                r,
+                SceneFrame {
+                    mode,
+                    opacity,
+                    time: self.time,
+                    palette,
+                    analysis: analysis.as_ref(),
+                    lenses,
+                },
+            )
+        };
+        let (back, front) = scene_weights(reveal, layers.opacity);
+        if let Some(previous) = layers.previous {
+            paint(previous, back);
+            ui.ctx().request_repaint();
+        } else if ready && layers.mode != self.mode {
+            // A third selection arrived during the previous dissolve.
+            ui.ctx().request_repaint();
+        }
+        paint(layers.mode, front);
+        if chrome <= 0. {
+            return;
+        }
+        let mut controls = ui.new_child(UiBuilder::new().id_salt("immersive-controls").max_rect(r));
+        if self.pure || self.reveal.lifting() {
+            controls.disable();
+        }
+        controls.set_opacity(chrome * reveal * reveal);
+        let ui = &mut controls;
         let mut track = self.track();
         if track.title.is_empty() {
             track.title = "尚未选择歌曲".into();
         }
-        if self.mode == 0 {
-            self.album_page(ui, r, scale, &track);
+        let amount = if layers.mode == 0 {
+            layers.opacity
+        } else if layers.previous == Some(0) {
+            1. - layers.opacity
+        } else {
+            0.
+        };
+        let geom = self.album_geometry(ui, r, scale);
+        let opacity = ui.opacity();
+        ui.multiply_opacity((2. * amount - 1.).abs());
+        if amount >= 0.5 {
+            self.album_page(ui, r, scale, &track, &geom);
         } else {
             self.scene_player(ui, r, scale, &track);
         }
-        self.immersive_header(ui, r, palette, analysis.as_ref());
+        ui.set_opacity(chrome);
+        self.moving_art(ui, r, scale, &geom, amount, reveal);
+        ui.set_opacity(opacity);
+        self.immersive_header(ui, r, palette, analysis.as_ref(), amount < 0.5);
     }
 
     fn immersive_header(
@@ -43,12 +308,18 @@ impl App {
         r: Rect,
         palette: [[f32; 3]; 4],
         analysis: Option<&audio::Analysis>,
+        can_hide: bool,
     ) {
         let y = r.top() + 31.;
         // Keep the invisible drag target above the cover's play/pause target.
         let drag_height = (50. * player_scale(r.size())).min(48.);
         let drag = ui.interact(
-            rect(r.left() + 68., r.top() + 5., r.width() - 250., drag_height),
+            rect(
+                r.left() + 68.,
+                r.top() + 5.,
+                r.width() - if can_hide { 278. } else { 230. },
+                drag_height,
+            ),
             ui.make_persistent_id("immersive-drag"),
             Sense::click_and_drag(),
         );
@@ -72,7 +343,7 @@ impl App {
             ui,
             r.left() + 37.,
             y,
-            34.,
+            24.,
             S::ExpandList,
             pale(222),
             "收起播放器",
@@ -85,81 +356,57 @@ impl App {
         } else {
             (S::ZoomInFullScreen, "全屏")
         };
-        if icon(ui, r.right() - 37., y, 31., glyph, pale(232), tip) {
+        if icon(ui, r.right() - 37., y, 23., glyph, pale(232), tip) {
             self.fullscreen(ui.ctx());
         }
 
-        let button = center(r.right() - 110., y, 92., 33.);
+        if can_hide
+            && icon(
+                ui,
+                r.right() - 185.,
+                y,
+                21.,
+                S::Hide,
+                pale(232),
+                "纯净视图    H · 单击画面恢复",
+            )
+        {
+            self.queue_open = false;
+            self.pure = true;
+            ui.memory_mut(|m| m.stop_text_input());
+            ui.ctx().request_repaint();
+        }
+        let button = scene_button(r);
         let resp = hit(ui, button, "immersive-scenes");
         let highlighted = resp.hovered() || resp.has_focus();
-        ui.painter()
-            .rect_filled(button, 17., pale(if highlighted { 39 } else { 20 }));
+        ui.painter().rect_filled(
+            button,
+            18.,
+            pale(
+                match (self.glass && self.fx.supports_lenses(), highlighted) {
+                    (true, false) => 0,
+                    (true, true) => 22,
+                    (false, false) => 24,
+                    (false, true) => 47,
+                },
+            ),
+        );
         draw(ui, button.left() + 18., y, 19., S::SoundWave, pale(233));
         label(
             ui,
             button.left() + 33.,
             y,
-            SCENES[self.mode],
+            NAMES[self.mode],
             14.,
             1,
             FG,
             36.,
         );
         draw(ui, button.right() - 15., y, 18., S::ExpandList, pale(197));
-        // Small live previews use the exact program, palette and audio snapshot
-        // of the main viewport. They cost nothing while the picker is closed.
-        Popup::menu(&resp)
-            .align(RectAlign::BOTTOM_END)
-            .gap(8.)
-            .width(187.)
-            .frame(
-                Frame::NONE
-                    .fill(Color32::from_rgba_unmultiplied(32, 33, 40, 249))
-                    .stroke(Stroke::new(1_f32, pale(32)))
-                    .inner_margin(6)
-                    .corner_radius(15)
-                    .shadow(Shadow {
-                        offset: [0, 8],
-                        blur: 28,
-                        spread: 0,
-                        color: Color32::from_black_alpha(79),
-                    }),
-            )
-            .show(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.;
-                for (i, name) in SCENES.iter().enumerate() {
-                    let (row, item) = ui.allocate_exact_size(vec2(187., 49.), Sense::click());
-                    let item = item.on_hover_cursor(CursorIcon::PointingHand);
-                    if item.hovered() || item.has_focus() || self.mode == i {
-                        ui.painter().rect_filled(
-                            row,
-                            10.,
-                            pale(if item.hovered() { 29 } else { 16 }),
-                        );
-                    }
-                    let mid = row.center().y;
-                    let preview = center(row.left() + 38., mid, 56., 32.);
-                    self.fx
-                        .paint(ui.painter(), preview, i, self.time, palette, analysis);
-                    label(ui, row.left() + 80., mid, *name, 15., 1, FG, 65.);
-                    if i == self.mode {
-                        let c = pos2(row.right() - 21., mid);
-                        ui.painter().add(Shape::line(
-                            vec![c + vec2(-6., 0.), c + vec2(-2., 4.), c + vec2(6., -5.)],
-                            Stroke::new(2_f32, WHITE),
-                        ));
-                    }
-                    if item.clicked() {
-                        self.mode = i;
-                        self.dirty = true;
-                        self.queue_open = false;
-                        ui.close();
-                    }
-                }
-            });
+        self.scene_picker(ui, &resp, palette, analysis);
     }
 
-    fn album_page(&mut self, ui: &mut Ui, r: Rect, s: f32, track: &Track) {
+    fn album_geometry(&self, ui: &Ui, r: Rect, s: f32) -> AlbumGeometry {
         let show_words = self.lyric_open && !self.lines.is_empty() && !self.queue_open;
         let split = show_words || self.queue_open;
         let x = r.left() + r.width() * 0.266;
@@ -197,14 +444,50 @@ impl App {
         };
         let art =
             Rect::from_center_size(artwork.center(), artwork.size() * (0.913 + 0.087 * pulse));
-        let corner = (art.width() * 0.037).clamp(9., 26.);
-        let shadow = Shadow {
-            offset: [0, (7. * s + pulse * 6.) as i8],
-            blur: (24. * s + pulse * 26.) as u8,
-            spread: 0,
-            color: Color32::from_black_alpha(93),
+        AlbumGeometry {
+            art,
+            artwork,
+            split,
+            show_words,
+            x,
+            side,
+            full_side,
+            a,
+            pulse,
+        }
+    }
+
+    // Artwork is a single, independent layer. During a change of player
+    // layout it travels between the two destinations instead of disappearing
+    // into a cut. Text and hit targets stay in their own coordinate system.
+    fn moving_art(
+        &mut self,
+        ui: &mut Ui,
+        r: Rect,
+        s: f32,
+        album: &AlbumGeometry,
+        amount: f32,
+        reveal: f32,
+    ) {
+        let target = moving_cover(scene_cover(r, s), album.art, amount);
+        let radius = egui::lerp(8. * s..=(album.art.width() * 0.037).clamp(9., 26.), amount);
+        let (art, corner) = if let Some((source, rounding)) = self.reveal.source {
+            (
+                moving_cover(source, target, reveal),
+                egui::lerp(rounding..=radius, reveal),
+            )
+        } else {
+            (target, radius)
         };
-        ui.painter().add(shadow.as_shape(art, corner));
+        if amount > 0. {
+            let shadow = Shadow {
+                offset: [0, ((7. * s + album.pulse * 6.) * amount) as i8],
+                blur: ((24. * s + album.pulse * 26.) * amount) as u8,
+                spread: 0,
+                color: Color32::from_black_alpha((93. * amount) as u8),
+            };
+            ui.painter().add(shadow.as_shape(art, corner));
+        }
         self.artwork(ui, art, corner);
         ui.painter().rect_stroke(
             art,
@@ -212,13 +495,42 @@ impl App {
             Stroke::new(1_f32, pale(24)),
             StrokeKind::Inside,
         );
-        if hit(ui, art, "album-toggle")
-            .on_hover_text(if playing { "暂停" } else { "播放" })
-            .clicked()
-        {
-            self.toggle();
+        if self.reveal.lifting() {
+            return;
         }
+        if amount == 1. && self.mode == 0 {
+            if hit(ui, art, "album-toggle")
+                .on_hover_text(if self.engine.is_playing() {
+                    "暂停"
+                } else {
+                    "播放"
+                })
+                .clicked()
+            {
+                self.toggle();
+            }
+        } else if amount == 0.
+            && self.mode != 0
+            && hit(ui, art, "scene-cover")
+                .on_hover_text("返回专辑视图")
+                .clicked()
+        {
+            self.mode = 0;
+            self.dirty = true;
+        }
+    }
 
+    fn album_page(&mut self, ui: &mut Ui, r: Rect, s: f32, track: &Track, album: &AlbumGeometry) {
+        let AlbumGeometry {
+            show_words,
+            split,
+            x,
+            side,
+            artwork,
+            full_side,
+            a,
+            ..
+        } = *album;
         // Header buttons are fixed-size even in a compact high-DPI window.
         let inset = (57. * s).max(60.);
         let right = rect(
@@ -470,20 +782,19 @@ impl App {
         );
     }
 
-    /// Leave the central image clear in the three visualizer scenes.
+    /// Leave the central image clear in every visualization.
     fn scene_player(&mut self, ui: &mut Ui, r: Rect, s: f32, track: &Track) {
         let bottom = r.bottom();
         let margin = 43. * s;
         let y = bottom - 76. * s;
-        gradient(
-            ui,
-            rect(r.left(), bottom - 195. * s, r.width(), 195. * s),
-            Color32::TRANSPARENT,
-            Color32::from_black_alpha(125),
-            true,
-        );
-        let art = rect(r.left() + margin, y - 30. * s, 60. * s, 60. * s);
-        self.artwork(ui, art, 8. * s);
+        if !self.glass || !self.fx.supports_lenses() {
+            ui.painter().rect_filled(
+                scene_bar(r, s),
+                31. * s,
+                Color32::from_rgba_unmultiplied(17, 18, 24, 215),
+            );
+        }
+        let art = scene_cover(r, s);
         let x = art.right() + 16. * s;
         let meta_w = r.width() * 0.292 - (x - r.left());
         label(
@@ -506,13 +817,6 @@ impl App {
             pale(175),
             meta_w,
         );
-        if hit(ui, art, "scene-cover")
-            .on_hover_text("返回专辑视图")
-            .clicked()
-        {
-            self.mode = 0;
-            self.dirty = true;
-        }
         let cx = r.center().x;
         self.album_transport(ui, pos2(cx, bottom - 98. * s), 0.87 * s);
         let _ = self.album_progress(
@@ -541,7 +845,7 @@ impl App {
                 r.right() - margin - panel_w,
                 r.top() + inset,
                 panel_w,
-                r.height() - inset - 138. * s,
+                r.height() - inset - 151. * s,
             );
             ui.painter()
                 .rect_filled(panel, 19., Color32::from_rgba_unmultiplied(22, 23, 32, 235));
@@ -599,4 +903,80 @@ fn triangle(ui: &Ui, c: Pos2, size: Vec2) {
     }
     ui.painter()
         .add(Shape::convex_polygon(points, WHITE, Stroke::NONE));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reveal_reverses_and_lifts_only_the_clicked_sleeve() {
+        let mut fx = Reveal::default();
+        let big = rect(830., 80., 145., 145.);
+        let dock = rect(25., 700., 54., 54.);
+        assert_eq!(fx.advance(false, false, 1.), 0.);
+        assert!(!fx.lift(false, dock, 9.));
+        fx.from_banner = true;
+        let t = fx.advance(true, false, 0.02);
+        assert!(t > 0. && t < 0.05);
+        assert!(fx.lift(true, big, 12.));
+        assert!(!fx.lift(false, dock, 9.));
+        assert_eq!(fx.source, Some((big, 12.)));
+        assert!(fx.advance(true, false, 0.02) > t);
+        assert!(fx.lift(false, dock, 9.));
+        assert_eq!(fx.source, Some((dock, 9.)));
+        assert!((fx.advance(false, false, 0.02) - t).abs() < 1e-5);
+        assert_eq!(fx.advance(false, false, 0.02), 0.);
+        assert_eq!(fx.advance(true, true, 0.), 1.);
+        assert!(!fx.lifting() && fx.source.is_none());
+        assert_eq!(Reveal::default().advance(true, false, 0.), 1.);
+        fx.from_banner = false;
+        fx.advance(false, false, 0.01);
+        assert!(!fx.lift(true, big, 12.));
+        assert!(fx.lift(false, dock, 9.));
+    }
+
+    #[test]
+    fn scene_and_page_dissolves_preserve_total_coverage() {
+        for i in 0..=100 {
+            for j in 0..=100 {
+                let reveal = i as f32 / 100.;
+                let mix = j as f32 / 100.;
+                let (behind, front) = scene_weights(reveal, mix);
+                assert!((0.0..=1.).contains(&behind));
+                assert!((0.0..=1.).contains(&front));
+                assert!((front + behind * (1. - front) - reveal).abs() < 1e-6);
+                assert!((behind * (1. - front) - reveal * (1. - mix)).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn album_and_dock_share_one_square_inside_the_viewport() {
+        for (w, h) in [(884., 600.), (1230., 790.), (1920., 1080.)] {
+            let view = rect(10., 30., w, h);
+            let s = player_scale(view.size());
+            let small = scene_cover(view, s);
+            let bar = scene_bar(view, s);
+            assert!(bar.contains_rect(small));
+            assert!(toast_y(view, 1) + 20. < bar.top());
+            for side in [
+                (w * 0.389).min(h * 0.72).min(760.),
+                (w * 0.345).min(h - 404. * s).min(622.),
+            ] {
+                let large = center(view.left() + w * 0.266, view.center().y, side, side);
+                for i in 0..=100 {
+                    let amount = smooth(i as f32 / 100.);
+                    let cover = moving_cover(small, large, amount);
+                    assert!(view.contains_rect(cover));
+                    assert!((cover.width() - cover.height()).abs() < 0.001);
+                }
+                for (a, destination) in [(0., small), (1., large)] {
+                    let cover = moving_cover(small, large, a);
+                    assert!(cover.min.distance(destination.min) < 0.001);
+                    assert!(cover.max.distance(destination.max) < 0.001);
+                }
+            }
+        }
+    }
 }

@@ -2,7 +2,7 @@
 
 Luma Music 是面向 QQ 音乐听众的第三方 Windows 播放器。可以从 QQ 音乐的曲目和歌单找到自己收藏的录音，单独校准歌词，并在同一队列里播放本地文件和个人服务器曲目。**当前支持 QQ 音乐目录与个人查询，尚未接入 QQ / 微信独立登录或 QQ 音乐整曲音源。**
 
-界面用 Rust、[miuix-rs](https://github.com/L1angYun/miuix-rs) 和 egui 实现，默认进入曲库。点底栏的封面进入沉浸播放，在右上角切换流光、弦潮、星环和远山。
+界面用 Rust、[miuix-rs](https://github.com/L1angYun/miuix-rs) 和 egui 实现，默认进入曲库。播放后，点曲库唱片或底栏封面进入沉浸播放。在右上角打开[十种场景的实时预览](https://github.com/L1angYun/LumaMusic/blob/main/docs/visuals.md)，选「流光」看同步歌词，或选「琉璃」「涟漪」体验随音乐变化的光影。
 
 [下载 Windows x64 便携版](https://github.com/L1angYun/LumaMusic/releases/latest) · [多端计划](https://github.com/L1angYun/LumaMusic/blob/main/docs/platforms.md) · [问题反馈](https://github.com/L1angYun/LumaMusic/issues)
 
@@ -18,7 +18,7 @@ Luma Music 是面向 QQ 音乐听众的第三方 Windows 播放器。可以从 Q
 - 在「我的歌单」点「导出歌单」，将 JSON 带到另一台设备，再通过「导入歌单」读取。保留重复行和歌曲版本，不包含音频、账号授权或文件绑定。原来手动选择的行会先停用自动匹配，点击「已停用」可重新选择录音。
 - 音乐移动后，打开「设置 → 找回文件」，选择新文件夹并检查候选。只更新勾选项目的库内路径，保留收藏、歌词校时、队列和记录。
 - 点歌曲行的更多菜单，选择「在线查找歌词…」「编辑歌词与校时…」或「关联歌词文件…」。播放器也会读取内嵌歌词和同名 LRC、TTML、明文 QRC。可单独拖入一份歌词，或在设置中批量匹配。
-- 点底栏封面进入沉浸页。支持逐字高亮、翻译、音译、点击跳转和手动滚动。四种场景根据封面配色和播放音频变化。减少动态效果会停止背景流动并简化歌词动画。
+- 点底栏封面进入沉浸页。支持逐字高亮、翻译、音译、点击跳转和手动滚动。在「设置 → 外观与动态」切换液态玻璃、选择沉浸帧率、调节音频响应强度（0%–150%），也可以开启「减少动态效果」，停下背景与唱片并简化歌词动画。
 - 播放队列可以定时停止。退出后保留本地队列、当前行和播放位置，下次启动保持暂停。顺序播放保留重复歌曲，随机播放每轮按不同曲目抽取。
 
 ## QQ 音乐
@@ -61,6 +61,9 @@ Windows 默认使用 Direct3D 12 和垂直同步。0.3.0 起，前台桌面默�
 | 音量和静音 | 上下键、M |
 | 添加音频或聚焦搜索 | Ctrl+O、Ctrl+K |
 | 打开或收起队列 | Ctrl+J |
+| 曲库列表翻页、到首尾、打开当前行菜单 | PageUp / PageDown、Home / End、Shift+F10 |
+| 场景面板切换画面、切换到强度调节 | 1–9、0 或方向键加回车，Tab |
+| 隐藏或恢复可视化场景的控件 | H，单击画面也可恢复 |
 | 切换全屏或返回 | F11、Esc |
 | 歌词标记当前行并前进、另存 | Ctrl+Enter、Ctrl+S |
 
@@ -92,8 +95,8 @@ cargo test --release muted_library_playback -- --ignored --nocapture
 
 图形渲染、逐字歌词及桌面交互为本项目的 Rust、WGSL 和 GLSL 实现。界面设计参考 VoxelightLauncher 和 iPad 横屏音乐播放体验。未打包字体、专辑图或音乐。
 
-源码包 `LumaMusic-0.3.0-source.zip` 包含固定版本的 miuix-rs。GitHub 自动生成的源码压缩包不含子模块。请参阅[验证记录](https://github.com/L1angYun/LumaMusic/blob/main/docs/verification.md)和[构建说明](https://github.com/L1angYun/LumaMusic/blob/main/docs/build.md)。
+源码包 `LumaMusic-0.4.0-source.zip` 包含固定版本的 miuix-rs。GitHub 自动生成的源码压缩包不含子模块。请参阅[验证记录](https://github.com/L1angYun/LumaMusic/blob/main/docs/verification-04.md)和[构建说明](https://github.com/L1angYun/LumaMusic/blob/main/docs/build.md)。
 
 ## 许可
 
-[GNU GPL v3.0 only](LICENSE)。QQ 音乐目录解析改编自 [YAQMC/qm-api-rs](https://github.com/YAQMC/qm-api-rs)，见[修改与许可声明](https://github.com/L1angYun/LumaMusic/blob/main/docs/qm-api-notices.md)。miuix-rs 的来源及第三方许可见 [NOTICE](https://github.com/L1angYun/miuix-rs/blob/d140d51b5e39a11ada41cbf6d1928c60d5aab65b/NOTICE) 和 [Apache License 2.0](https://github.com/L1angYun/miuix-rs/blob/d140d51b5e39a11ada41cbf6d1928c60d5aab65b/licenses/Apache-2.0.txt)。
+[GNU GPL v3.0 only](LICENSE)。QQ 音乐目录解析改编自 [YAQMC/qm-api-rs](https://github.com/YAQMC/qm-api-rs)，见[修改与许可声明](https://github.com/L1angYun/LumaMusic/blob/main/docs/qm-api-notices.md)。miuix-rs 的来源及第三方许可见 [NOTICE](https://github.com/L1angYun/miuix-rs/blob/112dc0baef0a27385c7c8a2fd3ae7ecdf67734ee/NOTICE) 和 [Apache License 2.0](https://github.com/L1angYun/miuix-rs/blob/112dc0baef0a27385c7c8a2fd3ae7ecdf67734ee/licenses/Apache-2.0.txt)。

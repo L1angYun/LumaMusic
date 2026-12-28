@@ -340,6 +340,8 @@ impl QqView {
         r: Rect,
         tracks: &[Track],
         lists: &[QqList],
+        glass: bool,
+        reduced: bool,
     ) -> Option<Action> {
         self.poll(ui.ctx());
         ui.scope_builder(
@@ -388,6 +390,7 @@ impl QqView {
                 }
                 let sections = ["搜索", "我的歌单", "个人助手", "听歌报告"];
                 let mut left = x;
+                let mut underline = None;
                 for (i, name) in sections.iter().enumerate() {
                     let w = if i == 0 { 44. } else { 74. };
                     let area = rect(left, tabs_y, w, tabs_height);
@@ -413,11 +416,7 @@ impl QqView {
                         w,
                     );
                     if on {
-                        ui.painter().rect_filled(
-                            rect(left + 2., area.bottom() - 4., w - 10., 3.),
-                            1.5,
-                            ACC,
-                        );
+                        underline = Some((left + 2., w - 10.));
                     }
                     left += w + if compact_width { 9. } else { 18. };
                 }
@@ -426,6 +425,20 @@ impl QqView {
                     tabs_y + tabs_height,
                     Stroke::new(1_f32, pale(18)),
                 );
+                if let Some((left, width)) = underline {
+                    let slide = |id, value| {
+                        if reduced {
+                            value
+                        } else {
+                            ui.ctx()
+                                .animate_value_with_time(ui.id().with(id), value, 0.18)
+                        }
+                    };
+                    let x = slide("qq-tab-x", left - r.left()) + r.left();
+                    let w = slide("qq-tab-width", width);
+                    ui.painter()
+                        .rect_filled(rect(x, tabs_y + tabs_height - 4., w, 3.), 1.5, ACC);
+                }
                 let gap = if compact { 10. } else { 16. };
                 let top = tabs_y + tabs_height + gap;
                 let content = rect(x, top, r.width(), r.bottom() - top);
@@ -436,14 +449,14 @@ impl QqView {
                     return self.personal.show(ui, content, tracks, self.section == 3);
                 }
                 let bar = rect(x, top, r.width(), if compact { 42. } else { 46. });
-                self.search_bar(ui, bar);
+                self.search_bar(ui, bar, glass, reduced);
                 let top = bar.bottom() + gap;
                 let body = rect(x, top, r.width(), r.bottom() - top);
                 if let SearchState::Link(share) = &self.state {
                     return self.share_panel(ui, body, share.clone(), tracks, lists);
                 }
                 if self.hits.iter().all(Vec::is_empty) {
-                    return self.empty(ui, body, !lists.is_empty());
+                    return self.empty(ui, body, !lists.is_empty(), glass);
                 }
                 self.index_songs(tracks);
                 self.results(ui, body, lists)
@@ -562,7 +575,7 @@ impl QqView {
         })
     }
 
-    fn search_bar(&mut self, ui: &mut Ui, r: Rect) {
+    fn search_bar(&mut self, ui: &mut Ui, r: Rect, glass: bool, reduced: bool) {
         let button_width = if r.width() < 420. { 74. } else { 100. };
         let field = rect(
             r.left(),
@@ -590,7 +603,11 @@ impl QqView {
             self.state = SearchState::Invalid(KEY_WARNING);
         }
         let cy = field.center().y;
-        ui.painter().rect_filled(field, 23., PANEL);
+        if glass {
+            crate::glass::surface(ui, field, 23., PANEL, if reduced { 0. } else { 0.38 });
+        } else {
+            ui.painter().rect_filled(field, 23., PANEL);
+        }
         draw(ui, field.left() + 24., cy, 21., S::Search, DIM);
         let edit = rect(
             field.left() + 44.,
@@ -654,17 +671,18 @@ impl QqView {
         let hover = response
             .as_ref()
             .is_some_and(|r| r.hovered() || r.has_focus());
-        ui.painter().rect_filled(
-            button,
-            23.,
-            if hover {
-                Color32::from_rgb(170, 202, 255)
-            } else if enabled {
-                ACC
-            } else {
-                Color32::from_rgb(44, 58, 80)
-            },
-        );
+        let fill = if hover {
+            Color32::from_rgb(170, 202, 255)
+        } else if enabled {
+            ACC
+        } else {
+            Color32::from_rgb(44, 58, 80)
+        };
+        if glass {
+            crate::glass::capsule(ui, button, fill);
+        } else {
+            ui.painter().rect_filled(button, 23., fill);
+        }
         txt(
             ui,
             button.center(),
@@ -694,7 +712,7 @@ impl QqView {
         }
     }
 
-    fn empty(&mut self, ui: &mut Ui, r: Rect, has_lists: bool) -> Option<Action> {
+    fn empty(&mut self, ui: &mut Ui, r: Rect, has_lists: bool, glass: bool) -> Option<Action> {
         use Shortcut::*;
         let loading = matches!(self.state, SearchState::Pending);
         let (heading, detail, actions): (&str, &str, &[Shortcut]) = match &self.state {
@@ -738,14 +756,38 @@ impl QqView {
         if art {
             let c = pos2(x - 4., top + 38.);
             let p = ui.painter();
-            p.circle_filled(c, 38., PANEL);
-            for radius in [24., 29., 34.] {
-                p.circle_stroke(c, radius, Stroke::new(1_f32, pale(18)));
+            if glass {
+                crate::vinyl::draw_disc(
+                    ui,
+                    c,
+                    40.,
+                    0.,
+                    [
+                        [0.13, 0.75, 0.48],
+                        [0.10, 0.62, 0.74],
+                        [0.17, 0.28, 0.46],
+                        [0.10, 0.26, 0.41],
+                    ],
+                );
+                p.circle_stroke(c, 40., Stroke::new(1_f32, pale(25)));
+            } else {
+                p.circle_filled(c, 38., PANEL);
+                for radius in [24., 29., 34.] {
+                    p.circle_stroke(c, radius, Stroke::new(1_f32, pale(18)));
+                }
+                p.circle_filled(c, 18., Color32::from_rgb(48, 68, 100));
+                draw(ui, c.x, c.y, 21., S::Music2, ACC);
             }
-            p.circle_filled(c, 18., Color32::from_rgb(48, 68, 100));
-            draw(ui, c.x, c.y, 21., S::Music2, ACC);
             let lens = c + vec2(25., 22.);
-            p.circle_filled(lens, 19., BASE);
+            if glass {
+                crate::glass::capsule(
+                    ui,
+                    Rect::from_center_size(lens, Vec2::splat(38.)),
+                    Color32::from_rgba_unmultiplied(43, 57, 76, 222),
+                );
+            } else {
+                p.circle_filled(lens, 19., BASE);
+            }
             if loading {
                 ui.place(
                     Rect::from_center_size(lens, Vec2::splat(26.)),
@@ -1472,7 +1514,7 @@ mod tests {
             },
             |ctx| {
                 CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
-                    if let Some(value) = page.show(ui, area, tracks, lists) {
+                    if let Some(value) = page.show(ui, area, tracks, lists, true, false) {
                         action = Some(value);
                     }
                 });

@@ -1,5 +1,5 @@
-use super::Page;
-use crate::library::Library;
+use super::{Page, QueueId};
+use crate::{library::Library, order};
 use std::{cmp::Reverse, collections::HashMap, sync::Arc};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -76,6 +76,14 @@ impl View {
     }
 }
 
+struct PlayingRow {
+    rows: Arc<Vec<usize>>,
+    track: usize,
+    slot: Option<usize>,
+    queue_len: usize,
+    position: Option<usize>,
+}
+
 /// One active page and one search result. Neither scroll position nor playback
 /// progress changes the ordering, so rendering only takes a shared reference.
 #[derive(Default)]
@@ -84,6 +92,7 @@ pub(crate) struct Cache {
     ordered: Arc<Vec<usize>>,
     search_text: Vec<Option<String>>,
     filtered: Option<(String, Arc<Vec<usize>>)>,
+    playing: Option<PlayingRow>,
 }
 
 impl Cache {
@@ -92,7 +101,45 @@ impl Cache {
     pub(crate) fn invalidate(&mut self) {
         self.view = None;
         self.filtered = None;
+        self.playing = None;
         self.search_text.clear();
+    }
+
+    pub(super) fn queue_replaced(&mut self) {
+        self.playing = None;
+    }
+
+    // Stable sorting/filtering preserves the ordinal of identical tracks,
+    // but their absolute slots can change. Scan only on a new view or song.
+    pub(super) fn playing_row(
+        &mut self,
+        rows: &Arc<Vec<usize>>,
+        track: usize,
+        queue: &[QueueId],
+        slot: Option<usize>,
+    ) -> Option<usize> {
+        let current = QueueId::Local(track);
+        let slot = slot.filter(|&n| queue.get(n) == Some(&current));
+        if let Some(old) = &self.playing
+            && Arc::ptr_eq(rows, &old.rows)
+            && old.track == track
+            && old.slot == slot
+            && old.queue_len == queue.len()
+        {
+            return old.position;
+        }
+        let occurrence = slot.map_or(0, |n| {
+            queue[..n].iter().filter(|&&id| id == current).count()
+        });
+        let position = order::locate(rows, Some(track), occurrence);
+        self.playing = Some(PlayingRow {
+            rows: Arc::clone(rows),
+            track,
+            slot,
+            queue_len: queue.len(),
+            position,
+        });
+        position
     }
 
     pub(super) fn rows(
@@ -110,6 +157,7 @@ impl Cache {
             self.ordered = Arc::new(view.ordered(lib));
             self.view = Some(view);
             self.filtered = None;
+            self.playing = None;
         }
         let query = query.trim();
         if query.is_empty() {
@@ -179,6 +227,22 @@ mod tests {
         assert!(cache.rows(&lib, Page::Home, 5, "9999test").is_empty());
         assert!(Arc::ptr_eq(&order, &cache.rows(&lib, Page::Home, 5, "")));
         assert_eq!(cache.rows(&lib, Page::Home, 0, "")[0], 0);
+    }
+
+    #[test]
+    fn playing_marker_follows_the_same_copy_through_sort_filter_and_replay() {
+        let mut cache = Cache::default();
+        let queue = [1, 0, 0].map(QueueId::Local);
+        let sorted = Arc::new(vec![0, 0, 1]);
+        let filtered = Arc::new(vec![0, 0]);
+        assert_eq!(cache.playing_row(&sorted, 0, &queue, Some(1)), Some(0));
+        assert_eq!(cache.playing_row(&sorted, 0, &queue, Some(2)), Some(1));
+        assert_eq!(cache.playing_row(&filtered, 0, &queue, Some(2)), Some(1));
+        assert_eq!(cache.playing_row(&sorted, 0, &queue, Some(1)), Some(0));
+        cache.queue_replaced();
+        let replay = [0, 0, 1].map(QueueId::Local);
+        assert_eq!(cache.playing_row(&sorted, 0, &replay, Some(1)), Some(1));
+        assert_eq!(cache.playing_row(&filtered, 1, &replay, Some(2)), None);
     }
 
     #[test]

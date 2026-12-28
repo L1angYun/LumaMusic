@@ -1,11 +1,17 @@
 // A single pass in display RGB. GLSL version and precision come from visuals.rs.
-in vec2 uv;
+in vec2 baseUV;
+vec2 uv;
 out vec4 frag;
 uniform int mode;
+uniform float layerOpacity;
 uniform bool reactive;
 uniform vec4 frame;   // viewport px, time in seconds, overall energy
 uniform vec4 levels;  // bass, mids, treble, beat
 uniform vec3 palette[4];
+uniform vec4 glass;
+uniform vec4 lenses[12];
+uniform vec4 drops[3]; // water plane xy, age, amplitude
+uniform int lensCount;
 uniform vec4 bands[16];
 uniform vec4 wave[64];
 
@@ -240,19 +246,42 @@ vec3 mountains(vec2 p) {
     return c;
 }
 
+// LUMA_SCENES
+
 void main() {
+    LensSample lens = lens_at(baseUV);
+    uv = lens.st;
     vec2 p = (uv - vec2(0.5, 0.55)) * frame.xy / min(frame.x, frame.y);
     vec3 c;
     if (mode == 1) c = silk(p);
     else if (mode == 2) c = orbit(p);
     else if (mode == 3) c = mountains(p);
+    else if (mode == 4) c = aurora(p, uv);
+    else if (mode == 5) c = prism(p, uv);
+    else if (mode == 6) c = spectrum_city(p, uv);
+    else if (mode == 7) c = ink(p, uv);
+    else if (mode == 8) c = ripple(p, uv);
+    else if (mode == 9) c = kaleido(p, uv);
+    else if (mode == 10) c = cover_field(uv);
     else c = flow();
 
     // Keep the text and transport legible in every mode. Static dither
     // mitigates dark-gradient banding without adding temporal shimmer.
     float vignette = 1.0 - 0.52 * dot(uv - 0.5, uv - 0.5);
-    float footer = 0.42 + 0.58 * smoothstep(-0.018, 0.32, uv.y);
+    float floorLight = mode == 0 ? 0.42 : 0.69;
+    float footer = mix(floorLight, 1.0, smoothstep(-0.018, 0.32, uv.y));
     float header = 1.0 - 0.17 * smoothstep(0.83, 1.02, uv.y);
     float grain = hash(gl_FragCoord.xy) - 0.5;
-    frag = vec4(c * vignette * footer * header + grain * (mode == 0 ? 0.023 : 0.014), 1.0);
+    if (mode == 10) {
+        vec2 half_size = 0.5 * glass.xy;
+        float d = lens_distance(abs(baseUV - 0.5) * glass.xy - half_size, 19.0);
+        float pixel = glass.x / max(frame.x, 1.0);
+        float rim = 1.0 - smoothstep(0.0, 1.1 * pixel, abs(d + 0.6 * pixel));
+        c = c * lens.keep + lens.tint + vec3(grain * 0.013 + 0.070 * rim);
+        c = mix(c, vec3(21.0, 23.0, 28.0) / 255.0, smoothstep(-0.6 * pixel, 0.6 * pixel, d));
+    } else {
+        c = c * vignette * footer * header * lens.keep + lens.tint;
+        c += vec3(grain * (mode == 0 ? 0.023 : 0.014));
+    }
+    frag = vec4(clamp(c, 0.0, 1.0) * layerOpacity, layerOpacity);
 }

@@ -84,7 +84,9 @@ impl Karaoke {
         let (now, dt, focused, minimized) = ui.input(|i| {
             (
                 i.time,
-                i.stable_dt.min(0.065),
+                // Timed frames may arrive at 30, 60, or 120 Hz. stable_dt is
+                // the fixed prediction after a delayed egui repaint.
+                i.unstable_dt.clamp(0., 0.065),
                 i.focused,
                 i.viewport().minimized == Some(true),
             )
@@ -247,7 +249,6 @@ impl Karaoke {
                 let b = self.velocity + omega * error;
                 self.offset = target + (error + b * dt) * decay;
                 self.velocity = (self.velocity - omega * b * dt) * decay;
-                ui.ctx().request_repaint();
             }
         }
         self.anchor = Some(anchor);
@@ -370,8 +371,7 @@ impl Karaoke {
         if !response.is_pointer_button_down_on() {
             self.pressed_time = None;
         }
-        // The playback clock in App::tick schedules frames for the sweep.
-        // Only a moving foreground spring needs to ask for another frame here.
+        // App::tick schedules both the word sweep and the spring while playing.
         None
     }
 }

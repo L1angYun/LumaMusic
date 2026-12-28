@@ -270,10 +270,39 @@ enum Action {
 }
 
 #[derive(Default)]
+struct SceneTrial {
+    ready: bool,
+    seen: u16,
+    blends: usize,
+    frame: Option<u64>,
+}
+
+impl SceneTrial {
+    fn complete(&self) -> bool {
+        self.ready && self.seen.count_ones() as usize == crate::scenes::NAMES.len()
+    }
+}
+
+#[derive(Default)]
+struct PlayerTrial {
+    banner: bool,
+    frames: [usize; 5],
+    last: Option<u64>,
+}
+
+impl PlayerTrial {
+    fn complete(&self) -> bool {
+        self.frames.iter().all(|&n| n > 0)
+    }
+}
+
+#[derive(Default)]
 pub(super) struct Capture {
     pub(super) out: PathBuf,
     strict: bool,
     scroll: Option<ScrollTrial>,
+    scenes: Option<SceneTrial>,
+    player: Option<PlayerTrial>,
     restore: Option<RestoreTrial>,
     observe: Duration,
     probe: Probe,
@@ -313,10 +342,12 @@ impl Capture {
         mut self,
         scroll: bool,
         restore: bool,
+        scenes: bool,
         _cc: &eframe::CreationContext<'_>,
     ) -> Self {
         if self.strict {
             self.scroll = scroll.then(ScrollTrial::default);
+            self.scenes = (scenes && !scroll && !restore).then(SceneTrial::default);
             self.restore = restore.then(|| RestoreTrial {
                 began: None,
                 restored: None,
@@ -326,6 +357,92 @@ impl Capture {
             });
         }
         self
+    }
+
+    pub(super) fn window_trial(&self) -> bool {
+        self.strict
+    }
+
+    pub(super) fn sample_player(mut self, enabled: bool, banner: bool) -> Self {
+        if self.strict
+            && enabled
+            && self.scenes.is_none()
+            && self.scroll.is_none()
+            && self.restore.is_none()
+        {
+            self.player = Some(PlayerTrial {
+                banner,
+                ..Default::default()
+            });
+        }
+        self
+    }
+
+    pub(super) fn player_request(&self) -> Option<(bool, bool)> {
+        let trial = self.player.as_ref()?;
+        let index = self.requested.saturating_sub(1);
+        let target = self.probe.target;
+        Some(((target / 6..target * 2 / 3).contains(&index), trial.banner))
+    }
+
+    pub(super) fn player_applied(&mut self, frame: u64, amount: f32, lifted: Option<bool>) {
+        let Some((open, banner)) = self.player_request() else {
+            return;
+        };
+        let Some((first, _)) = self.first_request else {
+            return;
+        };
+        let Some(trial) = self.player.as_mut() else {
+            return;
+        };
+        if frame <= first
+            || frame > first + self.probe.target as u64
+            || trial.last.replace(frame) == Some(frame)
+        {
+            return;
+        }
+        let slot = if amount == 0. && !open {
+            if trial.frames[2] > 0 { 4 } else { 0 }
+        } else if amount == 1. && open {
+            2
+        } else if amount > 0. && amount < 1. && lifted == Some(banner) {
+            if open { 1 } else { 3 }
+        } else {
+            return;
+        };
+        trial.frames[slot] += 1;
+    }
+
+    // Screenshot tickets correspond to the paint *after* a request.
+    pub(super) fn scene_request(&self) -> Option<usize> {
+        self.scenes.as_ref()?;
+        let total = self.probe.target.max(1);
+        Some(self.requested.saturating_sub(1).min(total - 1) * crate::scenes::NAMES.len() / total)
+    }
+
+    pub(super) fn scene_applied(
+        &mut self,
+        frame: u64,
+        ready: bool,
+        layers: &crate::scenes::Layers,
+    ) {
+        let Some(trial) = self.scenes.as_mut() else {
+            return;
+        };
+        trial.ready = ready;
+        if trial.frame.replace(frame) == Some(frame)
+            || self.requested == 0
+            || self
+                .first_request
+                .is_some_and(|(first, _)| frame > first + self.probe.target as u64)
+        {
+            return;
+        }
+        if layers.previous.is_some() {
+            trial.blends += 1;
+        } else {
+            trial.seen |= 1 << layers.mode;
+        }
     }
 
     pub(super) fn scroll_request(&self, ctx: &Context) -> Option<(u64, f32)> {
@@ -485,6 +602,14 @@ impl Capture {
         if self.strict && *self.size.get_or_insert(tick.size) != tick.size {
             return Err("resized");
         }
+        if let Some(scenes) = &self.scenes {
+            if self.probe.target < crate::scenes::NAMES.len() {
+                return Err("scene_needs_more_frames");
+            }
+            if !scenes.ready {
+                return Ok(Action::Wait(POLL));
+            }
+        }
         if !self.observe.is_zero() && self.observed.is_none() {
             let span = tick
                 .now
@@ -561,6 +686,12 @@ impl Capture {
                 {
                     return Err("scroll_not_observed");
                 }
+                if self.scenes.as_ref().is_some_and(|s| !s.complete()) {
+                    return Err("scenes_not_observed");
+                }
+                if self.player.as_ref().is_some_and(|p| !p.complete()) {
+                    return Err("player_transition_not_observed");
+                }
                 return Ok(Action::Complete(image));
             }
         }
@@ -603,6 +734,8 @@ impl Capture {
         });
         let valid = reason == "ok"
             && self.probe.frames == self.probe.target
+            && self.scenes.as_ref().is_none_or(SceneTrial::complete)
+            && self.player.as_ref().is_none_or(PlayerTrial::complete)
             && (!self.strict || self.foreground_samples == self.probe.target)
             && self
                 .scroll
@@ -640,6 +773,18 @@ impl Capture {
                 .map_or(0, |r| now.duration_since(r.1).as_millis()),
             self.max_latency.as_secs_f64() * 1000.0,
         );
+        if let Some(s) = &self.scenes {
+            report.push_str(&format!(
+                "\nsample_scenes=true ready={} visited={} blended_frames={}",
+                s.ready,
+                s.seen.count_ones(),
+                s.blends
+            ));
+        }
+        if let Some(p) = &self.player {
+            let [before, enter, during, exit, after] = p.frames;
+            report.push_str(&format!("\nsample_player=true banner={} before={before} enter_frames={enter} shown={during} exit_frames={exit} returned={after}",p.banner));
+        }
         if let Some(s) = &self.scroll {
             report.push_str(&format!(
                 concat!(
@@ -715,13 +860,92 @@ mod tests {
 
     fn scenario(strict: bool, scroll: bool, restore: bool, frames: usize) -> Capture {
         let cc = eframe::CreationContext::_new_kittest(Context::default());
-        Capture::new(PathBuf::new(), 0, frames, strict).scenarios(scroll, restore, &cc)
+        Capture::new(PathBuf::new(), 0, frames, strict).scenarios(scroll, restore, false, &cc)
     }
 
     #[test]
     fn scenarios_require_explicit_foreground_sampling() {
         let c = scenario(false, true, true, 3);
         assert!(c.scroll.is_none() && c.restore.is_none());
+    }
+
+    #[test]
+    fn player_evidence_requires_both_directions_and_the_selected_source() {
+        for banner in [false, true] {
+            let mut c = scenario(true, false, false, 60).sample_player(true, banner);
+            c.first_request = Some((80, Instant::now()));
+            for (i, a, source) in [
+                (1, 0., None),
+                (11, 0.4, Some(banner)),
+                (19, 1., None),
+                (41, 0.3, Some(!banner)),
+                (52, 0., None),
+            ] {
+                c.requested = i;
+                c.player_applied(80 + i as u64, a, source);
+            }
+            let trial = c.player.as_mut().unwrap();
+            assert!(!trial.complete());
+            assert_eq!(trial.frames, [1, 1, 1, 0, 1]);
+            c.requested = 53;
+            c.player_applied(133, 0.1, Some(banner));
+            c.player_applied(133, 0.1, Some(banner));
+            let trial = c.player.as_ref().unwrap();
+            assert_eq!(trial.frames, [1; 5]);
+            assert!(trial.complete());
+        }
+        for (strict, scroll, restore) in [
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            assert!(
+                scenario(strict, scroll, restore, 60)
+                    .sample_player(true, true)
+                    .player
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn scene_evidence_requires_ready_fully_drawn_choices_and_unique_frames() {
+        let mut c = scenario(true, false, false, 600);
+        assert_eq!(c.scene_request(), None);
+        c.scenes = Some(SceneTrial::default());
+        c.first_request = Some((100, Instant::now()));
+        let mut fx = crate::scenes::Transition::default();
+        for requested in 1..=600 {
+            c.requested = requested;
+            let mode = c.scene_request().unwrap();
+            assert_eq!(mode, (requested - 1) / 60);
+            let layers = fx.tick(mode, true, false, 1. / 60.);
+            let frame = 100 + requested as u64;
+            c.scene_applied(frame, true, &layers);
+            c.scene_applied(frame, true, &layers);
+        }
+        let trial = c.scenes.as_mut().unwrap();
+        assert!(trial.complete());
+        assert_eq!(trial.blends, 19 * 9);
+        trial.ready = false;
+        assert!(!trial.complete());
+        trial.ready = true;
+        trial.seen &= !(1 << 4);
+        assert!(!trial.complete());
+    }
+
+    #[test]
+    fn scene_sweep_is_exclusive_and_off_by_default() {
+        let cc = eframe::CreationContext::_new_kittest(Context::default());
+        for (strict, scroll, restore) in [
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let c =
+                Capture::new(PathBuf::new(), 0, 600, strict).scenarios(scroll, restore, true, &cc);
+            assert!(c.scene_request().is_none());
+        }
     }
 
     #[test]

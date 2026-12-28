@@ -1,5 +1,6 @@
 use super::*;
 use crate::provider::tests::{listener, respond};
+use serde_json::json;
 use std::thread;
 
 fn song() -> Song {
@@ -13,13 +14,150 @@ fn song() -> Song {
 }
 
 fn isolated(lib: Library) -> App {
+    isolated_with_args(lib, &[])
+}
+
+fn isolated_with_args(lib: Library, args: &[String]) -> App {
     App::with_state(
         &Context::default(),
         visuals::Visuals::default(),
         lib,
-        &[],
+        args,
         Some(Capture::new(PathBuf::new(), 0, 1, false)),
     )
+}
+
+#[test]
+fn scene_rate_is_portable_and_diagnostic_choices_are_transient() {
+    let mut app = isolated(Library::default());
+    assert_eq!(app.scene_fps, 60);
+    for rate in [0, 30, 60, 120, 73] {
+        app.scene_fps = rate;
+        app.pure = true;
+        let settings = app.preferences();
+        app = isolated(Library {
+            settings,
+            ..Default::default()
+        });
+        assert_eq!(app.scene_fps, if rate == 73 { 60 } else { rate });
+        assert!(!app.pure);
+    }
+    let diag = isolated_with_args(
+        Library::default(),
+        &["--mode", "8", "--pure", "--scene-fps", "120"].map(str::to_owned),
+    );
+    assert!(diag.pure && diag.deep);
+    assert_eq!(diag.scene_fps, 120);
+}
+
+#[test]
+fn hidden_controls_give_escape_priority_and_leave_queue_and_album_usable() {
+    fn press(app: &mut App, key: Key, modifiers: Modifiers) {
+        let events = [true, false]
+            .map(|pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            })
+            .to_vec();
+        let _ = app.ctx.clone().run(
+            RawInput {
+                events,
+                modifiers,
+                ..Default::default()
+            },
+            |ctx| app.shortcuts(ctx),
+        );
+    }
+    let mut app = isolated(Library::default());
+    app.mode = 8;
+    press(&mut app, Key::H, Modifiers::NONE);
+    assert!(!app.pure);
+    app.deep = true;
+    app.full = true;
+    press(&mut app, Key::H, Modifiers::SHIFT);
+    assert!(!app.pure);
+    press(&mut app, Key::H, Modifiers::NONE);
+    assert!(app.pure);
+    press(&mut app, Key::Escape, Modifiers::NONE);
+    assert!(app.deep && app.full && !app.pure);
+    press(&mut app, Key::H, Modifiers::NONE);
+    press(&mut app, Key::J, Modifiers::COMMAND);
+    assert!(app.queue_open && !app.pure);
+    press(&mut app, Key::H, Modifiers::NONE);
+    assert!(app.queue_open && !app.pure);
+    press(&mut app, Key::Escape, Modifiers::NONE);
+    app.mode = 0;
+    press(&mut app, Key::H, Modifiers::NONE);
+    assert!(app.full && app.deep && !app.pure && !app.queue_open);
+}
+
+#[test]
+fn legacy_scene_ids_keep_their_defaults_and_all_ten_scenes_round_trip() {
+    for mode in 0..=3 {
+        let app = isolated(Library {
+            settings: json!({"mode": mode}),
+            ..Default::default()
+        });
+        assert_eq!((app.mode, app.glass, app.intensity), (mode, true, 1.));
+    }
+    let mut app = isolated(Library::default());
+    for mode in 0_usize..=9 {
+        let expected = (mode, mode.is_multiple_of(2), mode as f32 / 8.);
+        (app.mode, app.glass, app.intensity) = expected;
+        app.lib.settings = app.preferences();
+        app = isolated(app.lib);
+        assert_eq!((app.mode, app.glass, app.intensity), expected);
+    }
+}
+
+#[test]
+fn invalid_saved_scenes_reset_and_intensity_stays_in_range() {
+    for (settings, expected) in [
+        (json!({"mode": 10, "intensity": -1}), 0.),
+        (json!({"mode": u64::MAX, "intensity": 2}), 1.5),
+        (json!({"mode": -1, "intensity": f64::MAX}), 1.),
+        (json!({"mode": "9", "intensity": "0", "glass": "false"}), 1.),
+    ] {
+        let app = isolated(Library {
+            settings,
+            ..Default::default()
+        });
+        assert_eq!((app.mode, app.glass, app.intensity), (0, true, expected));
+    }
+}
+
+#[test]
+fn snapshot_scene_overrides_leave_the_saved_session_untouched() {
+    let settings = json!({"mode": 2, "glass": true, "intensity": 0.5});
+    for (mode, level, expected) in [("9", "1.25", (9, 1.25)), ("10", "NaN", (0, 1.))] {
+        let args = [
+            "--snapshot",
+            "unused",
+            "--mode",
+            mode,
+            "--no-glass",
+            "--intensity",
+            level,
+        ];
+        let mut app = isolated_with_args(
+            Library {
+                settings: settings.clone(),
+                ..Default::default()
+            },
+            &args.map(str::to_owned),
+        );
+        assert!(app.deep && !app.glass);
+        assert_eq!((app.mode, app.intensity), expected);
+        app.dirty = true;
+        let last_save = app.last_save;
+        app.save_now();
+        assert_eq!(app.lib.settings, settings);
+        assert_eq!(app.last_save, last_save);
+        assert!(app.dirty);
+    }
 }
 
 fn sample_library() -> Library {

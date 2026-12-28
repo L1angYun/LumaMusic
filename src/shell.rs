@@ -2,7 +2,7 @@ use super::*;
 impl App {
     pub(super) fn desktop(&mut self, ui: &mut Ui, r: Rect) {
         let side = (r.width() * 0.174).clamp(174., 228.);
-        let h = r.height() - 86.;
+        let h = r.height() - 96.;
         self.sidebar(ui, rect(0., 0., side, h));
         let pad = (r.width() * 0.029).clamp(24., 52.);
         let body = rect(side + pad, 78., r.width() - side - pad * 2., h - 90.);
@@ -12,7 +12,14 @@ impl App {
         let w = body.width();
         match self.page {
             Page::Qq => {
-                if let Some(a) = self.qq.show(ui, body, &self.lib.tracks, &self.lib.qq_lists) {
+                if let Some(a) = self.qq.show(
+                    ui,
+                    body,
+                    &self.lib.tracks,
+                    &self.lib.qq_lists,
+                    self.glass,
+                    self.reduced,
+                ) {
                     match a {
                         qqview::Action::Play(i) => {
                             self.start_at(i, (0..self.lib.tracks.len()).collect())
@@ -123,14 +130,12 @@ impl App {
                 self.catalog(ui, list);
             }
         }
-        self.dock(ui, rect(0., h, r.width(), 86.));
-        if self.queue_open {
-            let q = rect(
-                r.right() - 380.,
-                h - 470f32.min(h - 50.) - 10.,
-                366.,
-                470f32.min(h - 50.),
-            );
+        self.dock(ui, rect(0., h, r.width(), 96.));
+        if self.queue_open && ui.is_enabled() {
+            // A compact window still needs room above the queue for the
+            // title-bar actions, including Close and Maximize.
+            let height = (h - 86.).min(470.);
+            let q = rect(r.right() - 380., h - height - 10., 366., height);
             Area::new(Id::new("queue-overlay"))
                 .order(Order::Foreground)
                 .fixed_pos(q.min)
@@ -138,13 +143,23 @@ impl App {
                 .show(ui.ctx(), |ui| {
                     ui.set_min_size(q.size());
                     let frame = Rect::from_min_size(ui.min_rect().min, q.size());
-                    ui.painter().rect(
-                        frame,
-                        18.,
-                        PANEL,
-                        Stroke::new(1_f32, pale(20)),
-                        StrokeKind::Inside,
-                    );
+                    if self.glass {
+                        crate::glass::surface(
+                            ui,
+                            frame,
+                            19.,
+                            Color32::from_rgba_unmultiplied(27, 31, 41, 253),
+                            if self.reduced { 0. } else { 0.5 },
+                        );
+                    } else {
+                        ui.painter().rect(
+                            frame,
+                            18.,
+                            PANEL,
+                            Stroke::new(1_f32, pale(20)),
+                            StrokeKind::Inside,
+                        );
+                    }
                     self.queue_view(ui, frame.shrink(15.));
                 });
             if ui.input(|i| {
@@ -161,7 +176,15 @@ impl App {
         let active = page == self.page;
         let response = hit(ui, r, ("nav", page));
         let y = r.center().y;
-        if active || response.hovered() {
+        if active && self.glass {
+            crate::glass::surface(
+                ui,
+                r,
+                12.,
+                Color32::from_rgba_unmultiplied(65, 92, 134, 121),
+                if self.reduced { 0. } else { 0.40 },
+            );
+        } else if active || response.hovered() || response.has_focus() {
             ui.painter().rect_filled(
                 r,
                 11.,
@@ -310,7 +333,17 @@ impl App {
         ) {
             let wide = (b.width() - 360.).clamp(236., 400.);
             let field = rect(x, y - 18., wide, 36.);
-            ui.painter().rect_filled(field, 18., pale(17));
+            if self.glass {
+                crate::glass::surface(
+                    ui,
+                    field,
+                    18.,
+                    pale(10),
+                    if self.reduced { 0. } else { 0.32 },
+                );
+            } else {
+                ui.painter().rect_filled(field, 18., pale(17));
+            }
             draw(ui, x + 20., y, 18., S::Search, DIM);
             let rejected = qqview::reject_key_paste(ui, Id::new("search"));
             let resp = ui.put(
@@ -409,65 +442,78 @@ impl App {
     }
 
     fn hero(&mut self, ui: &mut Ui, r: Rect) {
+        if !ui.is_rect_visible(r) || ui.input(|i| i.viewport().minimized == Some(true)) {
+            return;
+        }
         let t = self.track();
         let h = r.height();
         let x = r.left() + h * 0.16;
         let y = r.top();
-        let tint = self
-            .palette
-            .iter()
-            .take(3)
-            .max_by(|a, b| {
-                let spread = |v: &&[f32; 3]| {
-                    v.iter().copied().fold(0., f32::max) - v.iter().copied().fold(1., f32::min)
-                };
-                spread(a).total_cmp(&spread(b))
-            })
-            .unwrap();
-        let tone = |k: f32| {
-            Color32::from_rgb(
-                (24. + tint[0] * k) as u8,
-                (26. + tint[1] * k) as u8,
-                (33. + tint[2] * k) as u8,
+        let by = y + h * 0.80;
+        let enter = center(x + 176., by, 124., 37.);
+        let mut lenses = crate::scenes::Lenses::new(ui, r, self.glass, self.reduced);
+        lenses.add(enter, 19., 0.06);
+        let palette = self.fx.palette(ui.ctx(), self.palette, self.reduced);
+        let audio = self.visual_audio(ui);
+        self.fx.render(
+            ui.painter(),
+            r,
+            crate::scenes::Frame {
+                mode: crate::scenes::HERO,
+                opacity: 1.,
+                time: self.time * 0.55,
+                palette,
+                analysis: audio.as_ref(),
+                lenses,
+            },
+        );
+
+        // Both pieces move as a sleeve with an exposed record. The click
+        // target stays still so hovering cannot make its own hit area drift.
+        let side = (h * 0.80).min(r.width() * 0.28);
+        let cx = r.right() - h * 0.14 - 0.91 * side;
+        let cy = r.center().y;
+        let cover = center(cx, cy, side, side);
+        let target = Rect::from_min_max(cover.min, cover.max + vec2(0.41 * side, 0.));
+        let response = hit(ui, target, "hero-cover");
+        let hover = if self.reduced {
+            0.
+        } else {
+            ui.ctx().animate_bool_with_time(
+                response.id,
+                response.hovered() || response.has_focus(),
+                0.2,
             )
         };
-        let mut m = Mesh::default();
-        let radius = 19.;
-        let mut n = 0;
-        for j in 0..=36 {
-            let a = (j as f32 / 36. - 0.5) * std::f32::consts::PI;
-            let x = r.center().x + 0.5 * r.width() * a.sin();
-            let d = (x - r.left()).min(r.right() - x);
-            let dy = if d >= radius {
-                0.
-            } else {
-                radius - (radius * radius - (radius - d).powi(2)).max(0.).sqrt()
-            };
-            let u = (x - r.left()) / r.width();
-            m.colored_vertex(pos2(x, r.top() + dy), tone(35. + 115. * u * u));
-            m.colored_vertex(pos2(x, r.bottom() - dy), tone(15. + 80. * u * u));
-            if n > 0 {
-                m.add_triangle(n - 2, n - 1, n);
-                m.add_triangle(n, n - 1, n + 1);
-            }
-            n += 2;
-        }
-        ui.painter().add(m);
-        let width = h * 0.80;
-        let art = center(r.right() - h * 0.56, r.center().y, width, width);
-        ui.painter().add(
-            Shadow {
-                offset: [0, 5],
-                blur: 21,
-                spread: 0,
-                color: Color32::from_black_alpha(92),
-            }
-            .as_shape(art, 12.),
+        crate::vinyl::draw_disc(
+            ui,
+            pos2(cx + side * 0.41, cy),
+            side * 0.493,
+            self.time * 0.72,
+            palette,
         );
-        self.artwork(ui, art, 12.);
-        let enter = hit(ui, r, "hero");
-        if enter.clicked() {
-            self.deep = true;
+        let art = cover.translate(vec2(-hover * side * 0.055, 0.));
+        let radius = (side * 0.065).clamp(7., 14.);
+        if !self.reveal.lift(true, art, radius) {
+            ui.painter().add(
+                Shadow {
+                    offset: [0, 6],
+                    blur: 21,
+                    spread: 1,
+                    color: Color32::from_black_alpha(105),
+                }
+                .as_shape(art, radius),
+            );
+            self.artwork(ui, art, radius);
+            ui.painter().rect_stroke(
+                art,
+                radius,
+                Stroke::new(1_f32, pale(44)),
+                StrokeKind::Inside,
+            );
+        }
+        if response.on_hover_text("打开沉浸播放").clicked() {
+            self.open_player(true);
         }
         let playing = self.engine.is_playing();
         let sub = if playing {
@@ -477,6 +523,7 @@ impl App {
         };
         draw(ui, x + 8., y + h * 0.17, 16., S::SoundWave, pale(208));
         label(ui, x + 24., y + h * 0.17, sub, 13., 1, pale(215), 172.);
+        let text_width = (cover.left() - x - 0.20 * side).min(r.width() * 0.60);
         label(
             ui,
             x,
@@ -485,165 +532,38 @@ impl App {
             (h * 0.174).clamp(28., 44.),
             2,
             WHITE,
-            r.width() * 0.53,
+            text_width,
         );
-        label(
-            ui,
-            x,
-            y + h * 0.56,
-            format!("{}   ·   {}", t.artist, t.album),
-            15.,
-            1,
-            pale(216),
-            r.width() * 0.52,
-        );
-        let by = y + h * 0.80;
+        let artist = if t.album.trim().is_empty() {
+            t.artist
+        } else {
+            format!("{}   ·   {}", t.artist, t.album)
+        };
+        label(ui, x, y + h * 0.56, artist, 15., 1, pale(216), text_width);
         if pill(
             ui,
-            center(x + 51., by, 102., 36.),
+            center(x + 51., by, 102., 37.),
             Some(if playing { S::PauseFill } else { S::PlayFill }),
             if playing { "暂停" } else { "播放" },
             true,
         ) {
-            self.toggle()
+            self.toggle();
         }
-        if pill(
-            ui,
-            center(x + 174., by, 122., 36.),
-            Some(S::ZoomInFullScreen),
-            "沉浸播放",
-            false,
+        let action = hit(ui, enter, "hero-immersive");
+        let tint = match (
+            self.glass && self.fx.supports_lenses(),
+            action.hovered() || action.has_focus(),
         ) {
-            self.deep = true;
-        }
-    }
-    fn settings(&mut self, ui: &mut Ui, r: Rect) {
-        let x = r.left();
-        let y = r.top();
-        label(ui, x, y + 20., "设置", 28., 2, FG, r.width());
-        let mut steady = self.steady || self.steady_override;
-        for (i, (name, desc)) in [
-            ("减少动态效果", "暂停背景流动，关闭歌词弹性动画"),
-            ("记录播放历史", "本地和个人服务器的播放记录仅用于本机统计"),
-            (
-                "稳定刷新",
-                "前台跟随屏幕刷新，减少亮度闪烁。开启减少动态效果后暂停",
-            ),
-            ("播放记录", "清除最近播放和本机年报数据，保留曲库与歌单"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let b = rect(x, y + 56. + i as f32 * 68., r.width(), 62.);
-            ui.painter().rect_filled(b, 13., PANEL);
-            label(
-                ui,
-                x + 22.,
-                b.top() + 20.,
-                name,
-                16.,
-                1,
-                FG,
-                r.width() - 160.,
-            );
-            label(
-                ui,
-                x + 22.,
-                b.top() + 43.,
-                desc,
-                13.,
-                0,
-                DIM,
-                r.width() - 160.,
-            );
-            if i == 3 {
-                if pill(
-                    ui,
-                    center(r.right() - 65., b.center().y, 90., 32.),
-                    None,
-                    "清除记录",
-                    false,
-                ) {
-                    self.clear_history = true
-                }
-            } else if ui
-                .put(
-                    center(r.right() - 51., b.center().y, 52., 32.),
-                    miuix::Switch::new(match i {
-                        0 => &mut self.reduced,
-                        1 => &mut self.remember,
-                        _ => &mut steady,
-                    }),
-                )
-                .changed()
-            {
-                self.dirty = true;
-                if i == 2 {
-                    self.steady_override = false;
-                    self.steady = steady;
-                }
-                if i == 1 {
-                    self.history_index = None;
-                }
-            }
-        }
-        label(
-            ui,
-            x + 3.,
-            y + 343.,
-            "空格 播放或暂停    ·    左右键 快进或快退    ·    M 静音    ·    F11 全屏    ·    Esc 返回",
-            13.,
-            0,
-            DIM,
-            r.width(),
-        );
-        label(
-            ui,
-            x + 3.,
-            y + 368.,
-            format!("数据目录    {}", library::data_dir().display()),
-            13.,
-            0,
-            QUIET,
-            r.width(),
-        );
-        if pill(
-            ui,
-            rect(r.right() - 292., y + 1., 136., 36.),
-            Some(S::Link),
-            "找回文件",
-            false,
-        ) {
-            self.find_moved();
-        }
-        if pill(
-            ui,
-            rect(r.right() - 148., y + 1., 148., 36.),
-            Some(S::Import),
-            "批量匹配歌词",
-            false,
-        ) {
-            self.scan_lyrics()
-        }
-        label(
-            ui,
-            x + 206.,
-            y + 405.,
-            format!("图形后端    {}", self.fx.backend()),
-            13.,
-            0,
-            DIM,
-            r.width() - 212.,
-        );
-        if pill(
-            ui,
-            rect(x, y + 389., 184., 32.),
-            Some(S::Link),
-            concat!("Luma Music  ", env!("CARGO_PKG_VERSION")),
-            false,
-        ) {
-            ui.ctx()
-                .open_url(OpenUrl::new_tab("https://github.com/L1angYun/LumaMusic"))
+            (true, false) => 12,
+            (true, true) => 34,
+            (false, false) => 29,
+            (false, true) => 45,
+        };
+        ui.painter().rect_filled(enter, 19., pale(tint));
+        draw(ui, enter.left() + 29., by, 17., S::ZoomInFullScreen, FG);
+        label(ui, enter.left() + 44., by, "沉浸播放", 14., 1, FG, 78.);
+        if action.clicked() {
+            self.open_player(true);
         }
     }
     pub(super) fn edges(&self, ui: &mut Ui, r: Rect) {
@@ -747,7 +667,16 @@ impl App {
                 .x
                 + 44.)
                 .min(r.width() - 64.);
-            let t = center(r.center().x, r.bottom() - 126., w, 42.);
+            let (y, w) = if self.deep {
+                (
+                    super::immersive::toast_y(r, self.mode),
+                    w.min(r.width() - 360.),
+                )
+            } else {
+                (r.bottom() - 126., w)
+            };
+            let t = center(r.center().x, y, w, 42.);
+            ui.interact(t, ui.id().with("notice-guard"), Sense::click());
             ui.painter().rect(
                 t,
                 18.,
