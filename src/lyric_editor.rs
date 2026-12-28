@@ -2,6 +2,10 @@ use super::*;
 use crate::{lyric_clock, lyric_store};
 use egui::text::{CCursor, CCursorRange};
 
+#[path = "lyric_alignment.rs"]
+mod alignment;
+use alignment::{Action, Alignment};
+
 const LIMIT_MS: i32 = 30_000;
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 
@@ -17,6 +21,7 @@ pub(super) struct Editor {
     confirm: bool,
     focus: bool,
     reveal: bool,
+    alignment: Option<Alignment>,
 }
 
 enum Edit {
@@ -81,11 +86,11 @@ fn clock(seconds: f32) -> String {
     )
 }
 
-fn lrc_mark(text: &str, position: f32, delay: i32) -> Result<String, String> {
+fn lrc_offset(text: &str) -> Result<i32, String> {
     let text = text.trim_start_matches('\u{feff}').trim_start();
     let mut offset = None;
     if text.starts_with('<') {
-        return Err("XML 歌词请直接编辑原文，时间戳按钮仅适用于 LRC".into());
+        return Err("XML 歌词请直接编辑原文或调整整首歌的时间".into());
     }
     for line in text.split(['\r', '\n']) {
         let Some((head, _)) = line
@@ -99,7 +104,7 @@ fn lrc_mark(text: &str, position: f32, delay: i32) -> Result<String, String> {
             && a.trim().parse::<u32>().is_ok()
             && b.trim().parse::<u32>().is_ok()
         {
-            return Err("逐字 QRC 请直接编辑原文，时间戳按钮仅适用于 LRC".into());
+            return Err("逐字 QRC 请直接编辑原文或调整整首歌的时间".into());
         }
         if offset.is_none()
             && let Some((key, value)) = line
@@ -112,8 +117,12 @@ fn lrc_mark(text: &str, position: f32, delay: i32) -> Result<String, String> {
             offset = value.trim().parse::<i32>().ok();
         }
     }
+    Ok(offset.unwrap_or(0))
+}
+
+fn lrc_mark(text: &str, position: f32, delay: i32) -> Result<String, String> {
     // The LRC parser subtracts its offset, then playback adds the per-track delay.
-    let raw = lyric_clock::display(position, delay) + offset.unwrap_or(0) as f32 / 1000.;
+    let raw = lyric_clock::display(position, delay) + lrc_offset(text)? as f32 / 1000.;
     Ok(format!("[{}]", clock(raw)))
 }
 
@@ -190,6 +199,7 @@ impl Editor {
             confirm: false,
             focus: true,
             reveal: true,
+            alignment: None,
         }
     }
 
@@ -204,6 +214,29 @@ impl Editor {
     fn adjust(&mut self, step: i32) {
         self.delay = self.delay.saturating_add(step).clamp(-LIMIT_MS, LIMIT_MS);
         self.confirm = false;
+    }
+
+    fn start_alignment(&mut self, ctx: &Context) {
+        match Alignment::new(&self.text, self.delay) {
+            Ok(alignment) => {
+                ctx.memory_mut(|m| m.surrender_focus(text_id()));
+                self.alignment = Some(alignment);
+                self.error = None;
+                self.confirm = false;
+            }
+            Err(e) => self.error = Some(e),
+        }
+    }
+
+    fn finish_alignment(&mut self, ctx: &Context, apply: bool) {
+        let Some(alignment) = self.alignment.take() else {
+            return;
+        };
+        if apply && let Some(text) = alignment.into_preview() {
+            self.change(ctx, Edit::Load(text));
+        }
+        self.focus = true;
+        self.error = None;
     }
 
     // Programmatic edits share the TextEdit undo stack with keyboard/IME edits.
@@ -398,9 +431,12 @@ impl App {
             if playing { S::PauseFill } else { S::PlayFill },
             BASE,
         );
+        let calibrating = ed.alignment.is_some();
+        let space = calibrating && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space));
         if button
             .on_hover_text(if playing { "暂停" } else { "播放这首歌" })
             .clicked()
+            || space
         {
             if active {
                 self.toggle();
@@ -418,8 +454,10 @@ impl App {
             self.lib.tracks[i].duration
         };
         label(ui, r.left() + 48., y, clock(position), 15., 1, FG, 92.);
-        let stamp = rect(r.right() - 148., y - 17., 148., 34.);
-        let seek = rect(r.left() + 143., y - 14., r.width() - 367., 28.);
+        let width = if calibrating { 84. } else { 104. };
+        let right = rect(r.right() - width, y - 17., width, 34.);
+        let left = right.translate(vec2(-width - 8., 0.));
+        let seek = rect(r.left() + 136., y - 14., left.left() - r.left() - 210., 28.);
         if duration > 0. {
             if let Some(t) = slider(ui, seek, "lyrics-seek", position / duration, ACC, 4., true) {
                 if !active {
@@ -433,7 +471,7 @@ impl App {
         }
         txt(
             ui,
-            pos2(stamp.left() - 16., y),
+            pos2(left.left() - 14., y),
             Align2::RIGHT_CENTER,
             clock_text(duration),
             13.,
@@ -441,8 +479,20 @@ impl App {
             DIM,
             55.,
         );
+        if calibrating {
+            for (bounds, name, delta) in [(left, "−0.1 秒", -0.1), (right, "+0.1 秒", 0.1)] {
+                if pill(ui, bounds, None, name, false) {
+                    if active && self.loaded {
+                        self.seek(position + delta);
+                    } else {
+                        ed.error = Some("请先播放这首歌，暂停后也可微调位置".into());
+                    }
+                }
+            }
+            return;
+        }
         let hotkey = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter));
-        if pill(ui, stamp, Some(S::Timer), "逐行打轴", false) || hotkey {
+        if pill(ui, left, Some(S::Timer), "逐行打轴", false) || hotkey {
             if !active {
                 ed.error = Some("请先播放这首歌，再插入当前时间".into());
             } else {
@@ -451,6 +501,48 @@ impl App {
                     Err(e) => ed.error = Some(e),
                 }
             }
+        }
+        if pill(ui, right, None, "两点校准", false) {
+            ed.start_alignment(ui.ctx());
+        }
+    }
+
+    fn alignment_panel(&mut self, ui: &mut Ui, bounds: Rect, ed: &mut Editor) {
+        let Some(alignment) = ed.alignment.as_mut() else {
+            return;
+        };
+        let valid = self
+            .lib
+            .tracks
+            .get(ed.index)
+            .is_some_and(|t| t.path == ed.audio);
+        let active = valid && self.remote.is_none() && self.current == Some(ed.index);
+        let position = (active && self.loaded).then(|| self.position());
+        match alignment.show(ui, bounds, &ed.text, position, ed.error.as_deref()) {
+            Some(Action::Listen(t)) if valid => {
+                if !active {
+                    self.select(ed.index);
+                }
+                self.seek(t);
+                if self.loaded {
+                    self.engine.resume();
+                } else {
+                    ed.error = Some("无法试听，请检查音频文件".into());
+                }
+            }
+            Some(Action::Mark(which, row)) => {
+                ed.error = match position {
+                    Some(t) => alignment.mark(&ed.text, which, row, t).err(),
+                    None => Some("请先点歌词试听，再标记这一句的开始时间".into()),
+                };
+            }
+            Some(Action::Clear) => {
+                alignment.clear();
+                ed.error = None;
+            }
+            Some(Action::Back) => ed.finish_alignment(ui.ctx(), false),
+            Some(Action::Apply) => ed.finish_alignment(ui.ctx(), true),
+            _ => {}
         }
     }
 
@@ -476,7 +568,7 @@ impl App {
             .unwrap_or_else(|| "已移出曲库".into());
         let screen = ctx.screen_rect().size();
         let size = vec2(
-            (screen.x - 96.).clamp(600., 736.),
+            (screen.x - 96.).clamp(520., 736.),
             (screen.y - 92.).clamp(410., 650.),
         );
         let mut close = false;
@@ -495,6 +587,23 @@ impl App {
                 let (_, r) = ui.allocate_space(size);
                 let x = r.left();
                 let y = r.top();
+                if ed.alignment.is_some() {
+                    label(ui, x, y + 12., "两点校准", 21., 2, FG, 110.);
+                    label(ui, x, y + 40., &caption, 14., 0, DIM, r.width());
+                    label(
+                        ui,
+                        x + 114.,
+                        y + 12.,
+                        "点歌词提前 2 秒试听，起唱时点 A 或 B。",
+                        14.,
+                        0,
+                        DIM,
+                        r.width() - 220.,
+                    );
+                    self.editor_player(ui, rect(x, y + 61., r.width(), 42.), &mut ed);
+                    self.alignment_panel(ui, r, &mut ed);
+                    return;
+                }
                 label(ui, x, y + 12., "编辑歌词", 21., 2, FG, 128.);
                 label(ui, x, y + 40., &caption, 14., 0, DIM, r.width() - 255.);
                 if pill(
@@ -517,6 +626,10 @@ impl App {
                     ctx.send_viewport_cmd(ViewportCommand::RequestPaste);
                 }
                 self.editor_player(ui, rect(x, y + 61., r.width(), 42.), &mut ed);
+                if ed.alignment.is_some() {
+                    ctx.request_discard("show lyric alignment");
+                    return;
+                }
                 let controls_y = r.bottom() - 78.;
                 label(ui, x, controls_y, "歌词时间", 14., 1, DIM, 76.);
                 if pill(
@@ -602,7 +715,7 @@ impl App {
                     close = pill(ui, primary, None, "放弃修改", true);
                 } else {
                     let hint = ed.error.as_deref().unwrap_or(if ed.text_changed() {
-                        "Ctrl+Enter 标记后跳至下一行，重打可替换。保存将另存。"
+                        "Ctrl+Z 撤销修改。保存时另存副本，保留原文件。"
                     } else if ed.delay != ed.original_delay {
                         "只调整这首歌的歌词时间，不修改文件。"
                     } else {
@@ -632,7 +745,7 @@ impl App {
                             if ed.text == ed.original {
                                 "保存调整"
                             } else {
-                                "保存并关联"
+                                "另存并关联"
                             },
                             true,
                         ) || ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S));
@@ -655,7 +768,9 @@ impl App {
         let escape = modal.is_top_modal
             && !modal.any_popup_open
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
-        if cancel || escape {
+        if escape && ed.alignment.is_some() {
+            ed.finish_alignment(ctx, false);
+        } else if cancel || escape {
             if ed.dirty() {
                 ed.confirm = !ed.confirm;
                 ed.focus = !ed.confirm;
@@ -693,6 +808,7 @@ mod tests {
             confirm: false,
             focus: false,
             reveal: false,
+            alignment: None,
         }
     }
 
@@ -796,6 +912,33 @@ mod tests {
         ed.adjust(-ed.delay);
         assert!(!ed.dirty());
         assert_eq!(ed.text, ed.original);
+    }
+
+    #[test]
+    fn calibration_is_a_single_undoable_edit_and_cancel_is_lossless() {
+        let ctx = Context::default();
+        let mut ed = draft();
+        reset_input(&ctx);
+        ed.original = "[00:10]甲\n[00:40]乙".into();
+        ed.text = ed.original.clone();
+        ed.original_delay = 300;
+        ed.delay = 300;
+        for apply in [false, true] {
+            ed.start_alignment(&ctx);
+            let picker = ed.alignment.as_mut().unwrap();
+            picker.mark(&ed.text, 0, 0, 11.3).unwrap();
+            picker.mark(&ed.text, 1, 1, 42.3).unwrap();
+            assert!(!ed.dirty());
+            ed.finish_alignment(&ctx, apply);
+            assert_eq!(ed.dirty(), apply);
+        }
+        assert_eq!(ed.text, "[00:11.000]甲\n[00:42.000]乙");
+        assert_eq!(ed.delay, 300);
+        ed.change(&ctx, Edit::Undo);
+        assert!(!ed.dirty());
+        ed.change(&ctx, Edit::Redo);
+        assert_eq!(ed.text, "[00:11.000]甲\n[00:42.000]乙");
+        assert_eq!(ed.original, "[00:10]甲\n[00:40]乙");
     }
 
     #[test]

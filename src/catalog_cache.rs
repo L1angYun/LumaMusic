@@ -224,6 +224,7 @@ mod tests {
                 path: lib.tracks[i].path.clone(),
                 started: 10,
                 seconds: 1.,
+                continuation: false,
             });
         }
         assert_eq!(cache.rows(&lib, Page::Recent, 0, "").as_slice(), &[1, 0]);

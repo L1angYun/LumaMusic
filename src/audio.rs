@@ -1,9 +1,11 @@
-//! Local playback. The worker owns the file, decoder, output device and FFT.
+//! Local and progressive playback. Workers own all I/O, seeking, decoding and FFT.
 //! The audio callback only consumes buffered PCM and publishes mono samples.
+use crate::progressive::Reader;
 use rodio::{Decoder, OutputStream, OutputStreamBuilder, Source};
 use rustfft::{Fft, FftPlanner, num_complex::Complex32};
 use std::{
     fs::File,
+    io::Seek,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
@@ -42,13 +44,44 @@ impl Default for Analysis {
     }
 }
 
+#[derive(Clone)]
+enum Input {
+    File(PathBuf),
+    Stream {
+        reader: Reader,
+        extension: Option<String>,
+    },
+}
+
+// Seeks keep the same output controls. A concurrent device loss must also
+// pause the replacement cursor, even if the UI has already queued the seek.
+#[derive(Default)]
+struct OutputControl {
+    paused: AtomicBool,
+    warning: Mutex<Option<String>>,
+}
+
+impl OutputControl {
+    fn failed(&self, message: String) {
+        let mut warning = self.warning.lock().unwrap_or_else(|e| e.into_inner());
+        *warning = Some(message);
+        self.paused.store(true, Release);
+    }
+
+    fn resume(&self) {
+        let mut warning = self.warning.lock().unwrap_or_else(|e| e.into_inner());
+        *warning = None;
+        self.paused.store(false, Release);
+    }
+}
+
 // A fresh state per seek/track prevents late callbacks from updating a new song.
 struct Playback {
-    path: PathBuf,
+    input: Input,
     start: f32,
     volume: AtomicU32,
-    paused: AtomicBool,
-    cancelled: AtomicBool,
+    output: Arc<OutputControl>,
+    cancelled: Arc<AtomicBool>,
     // A seek retires this render request but keeps the source preparation alive.
     // A new play, stop or shutdown cancels both, including any running subprocess.
     source_cancel: Arc<AtomicBool>,
@@ -61,20 +94,39 @@ struct Playback {
 }
 
 impl Playback {
-    fn new(path: PathBuf, start: f32, duration: f32, volume: f32, paused: bool) -> Self {
+    fn new(
+        input: Input,
+        start: f32,
+        duration: f32,
+        volume: f32,
+        output: Arc<OutputControl>,
+    ) -> Self {
         Self {
-            path,
+            input,
             start,
             volume: AtomicU32::new(volume.to_bits()),
-            paused: AtomicBool::new(paused),
+            output,
             duration: AtomicU32::new(duration.to_bits()),
-            cancelled: AtomicBool::new(false),
+            cancelled: Arc::new(AtomicBool::new(false)),
             source_cancel: Arc::new(AtomicBool::new(false)),
             ended: AtomicBool::new(false),
             rate: OnceLock::new(),
             played: AtomicU64::new(0),
             analysis: Mutex::default(),
             error: OnceLock::new(),
+        }
+    }
+
+    fn cancel(&self, keep_source: bool) {
+        self.cancelled.store(true, Release);
+        if !keep_source {
+            self.source_cancel.store(true, Release);
+        }
+        if let Input::Stream { reader, .. } = &self.input {
+            if !keep_source {
+                reader.cancel();
+            }
+            reader.wake();
         }
     }
 
@@ -119,36 +171,69 @@ impl Engine {
     fn submit(&mut self, playback: Playback) -> Result<(), String> {
         self.retire(Some(&playback.source_cancel));
         let next = Arc::new(playback);
-        self.tx
-            .send(Some(next.clone()))
-            .map_err(|_| "音频线程无法启动".to_string())?;
+        if self.tx.send(Some(next.clone())).is_err() {
+            next.cancel(false);
+            return Err("音频线程无法启动".into());
+        }
         self.current = Some(next);
         Ok(())
     }
 
-    /// Accepted requests load asynchronously. Check error() for device or decoder failures.
+    /// Accepted requests load asynchronously. Output failures are recoverable
+    /// via resume(). Only source and playback failures are reported by error().
     pub fn play(&mut self, path: &Path) -> Result<(), String> {
-        self.submit(Playback::new(path.into(), 0., 0., self.volume, false))
+        self.submit(Playback::new(
+            Input::File(path.into()),
+            0.,
+            0.,
+            self.volume,
+            Arc::default(),
+        ))
+    }
+
+    /// Queue an independent cursor at the start of a progressive transfer.
+    /// The optional extension accepts a leading dot. Duration is a hint in seconds.
+    pub fn play_stream(
+        &mut self,
+        reader: Reader,
+        extension: Option<&str>,
+        duration: f32,
+    ) -> Result<(), String> {
+        let extension = extension
+            .map(|ext| ext.trim().trim_start_matches('.'))
+            .filter(|ext| !ext.is_empty())
+            .map(str::to_ascii_lowercase);
+        let duration = if duration.is_finite() {
+            duration.max(0.)
+        } else {
+            0.
+        };
+        let reuse = self.current.as_ref().filter(|current| {
+            matches!(&current.input, Input::Stream { reader: previous, .. } if previous.same_stream(&reader))
+        });
+        let input = Input::Stream { reader, extension };
+        let mut next = Playback::new(input, 0., duration, self.volume, Arc::default());
+        if let Some(current) = reuse {
+            next.source_cancel = current.source_cancel.clone();
+        }
+        self.submit(next)
     }
 
     pub fn pause(&mut self) {
         if let Some(track) = &self.current {
-            track.paused.store(true, Release);
+            track.output.paused.store(true, Release);
         }
     }
 
     pub fn resume(&mut self) {
         if let Some(track) = &self.current {
-            track.paused.store(false, Release);
+            track.output.resume();
         }
     }
 
     fn retire(&mut self, replacement: Option<&Arc<AtomicBool>>) {
         if let Some(old) = self.current.take() {
-            old.cancelled.store(true, Release);
-            if replacement.is_none_or(|next| !Arc::ptr_eq(next, &old.source_cancel)) {
-                old.source_cancel.store(true, Release);
-            }
+            old.cancel(replacement.is_some_and(|next| Arc::ptr_eq(next, &old.source_cancel)));
         }
     }
 
@@ -169,11 +254,11 @@ impl Engine {
             seconds
         };
         let mut next = Playback::new(
-            current.path.clone(),
+            current.input.clone(),
             target.max(0.),
             duration,
             self.volume,
-            current.paused.load(Acquire),
+            current.output.clone(),
         );
         next.source_cancel = current.source_cancel.clone();
         self.submit(next)
@@ -200,7 +285,7 @@ impl Engine {
 
     pub fn is_playing(&self) -> bool {
         self.current.as_ref().is_some_and(|p| {
-            !p.paused.load(Acquire) && !p.ended.load(Acquire) && p.error.get().is_none()
+            !p.output.paused.load(Acquire) && !p.ended.load(Acquire) && p.error.get().is_none()
         })
     }
 
@@ -208,7 +293,7 @@ impl Engine {
         // Seeking to the end while paused must not start the next song.
         self.current
             .as_ref()
-            .is_some_and(|p| p.ended.load(Acquire) && !p.paused.load(Acquire))
+            .is_some_and(|p| p.ended.load(Acquire) && !p.output.paused.load(Acquire))
     }
 
     pub fn analysis(&mut self) -> Analysis {
@@ -222,6 +307,18 @@ impl Engine {
 
     pub fn error(&self) -> Option<String> {
         self.current.as_ref()?.error.get().cloned()
+    }
+
+    /// A failed output pauses the current source. Consuming the warning
+    /// never reopens a device or changes the playback position.
+    pub fn take_output_warning(&mut self) -> Option<String> {
+        self.current
+            .as_ref()?
+            .output
+            .warning
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 }
 
@@ -237,26 +334,38 @@ impl Drop for Engine {
     }
 }
 
-struct Device {
-    stream: OutputStream,
-    failure: Arc<OnceLock<String>>,
+trait OutputDevice: Sized {
+    fn open() -> Result<Self, String>;
+    fn failed(&self) -> bool;
+    fn attach(&mut self, render: Render);
 }
 
-impl Device {
+struct Device {
+    stream: OutputStream,
+    failure: Arc<AtomicBool>,
+}
+
+impl OutputDevice for Device {
     fn open() -> Result<Self, String> {
-        let failure = Arc::new(OnceLock::new());
+        let failure = Arc::new(AtomicBool::new(false));
         let errors = failure.clone();
         let mut stream = OutputStreamBuilder::from_default_device()
             .and_then(|builder| {
                 builder
-                    .with_error_callback(move |e| {
-                        let _ = errors.set(format!("音频设备已断开，请检查设备后重试 ({e})"));
-                    })
+                    .with_error_callback(move |_| errors.store(true, Release))
                     .open_stream_or_fallback()
             })
-            .map_err(|e| format!("无法打开默认音频输出设备 ({e})"))?;
+            .map_err(|_| "无法打开默认音频输出设备，请检查设备后点击播放重试")?;
         stream.log_on_drop(false);
         Ok(Self { stream, failure })
+    }
+
+    fn failed(&self) -> bool {
+        self.failure.load(Acquire)
+    }
+
+    fn attach(&mut self, render: Render) {
+        self.stream.mixer().add(render);
     }
 }
 
@@ -326,6 +435,105 @@ fn open_file(path: &Path) -> Result<Decoder<File>, String> {
         .map_err(|e| format!("音频格式不受支持或文件已损坏 ({e})"))
 }
 
+const TRANSFER_ERROR: &str = "音频传输中断，请检查网络后重试";
+
+fn open_stream(reader: &Reader, extension: Option<&str>) -> Result<Decoder<Reader>, String> {
+    let build = |length: Option<u64>| {
+        let mut builder = Decoder::builder()
+            .with_data(reader.clone())
+            .with_gapless(true)
+            .with_coarse_seek(false);
+        if let Some(length) = length {
+            builder = builder.with_byte_len(length);
+        }
+        if let Some(ext) = extension {
+            builder = builder.with_hint(ext);
+        }
+        builder.build()
+    };
+    // Enabling random access makes Symphonia probe the tail of Ogg/MP4
+    // before returning any samples. Only advertise it for a complete source
+    // or a PCM container that supports direct offsets without a tail probe.
+    let length = reader
+        .len_hint()
+        .filter(|&len| reader.ready_bytes() >= len || matches!(extension, Some("wav" | "aiff")));
+    let mut result = build(length);
+    if result.is_err() && length.is_none() && matches!(extension, Some("m4a" | "mp4") | None) {
+        // A non-fast-start MP4 stores its index after the audio. Reopen the
+        // same bytes once complete. This wait is interruptible like read().
+        let len = reader.wait_finished().map_err(|_| TRANSFER_ERROR)?;
+        result = build(Some(len));
+    }
+    result.map_err(|_| {
+        if reader.error().is_some() {
+            TRANSFER_ERROR.into()
+        } else {
+            "曲库返回的音频已损坏或编码不受支持".into()
+        }
+    })
+}
+
+fn prepare_stream(
+    track: &Playback,
+    reader: &Reader,
+    extension: Option<&str>,
+) -> Result<Option<Decoder<Reader>>, String> {
+    let mut decoder = open_stream(reader, extension)?;
+    if reached_end(track, decoder.total_duration()) || track.cancelled.load(Acquire) {
+        return Ok(None);
+    }
+    if track.start > 0. {
+        let pos = Duration::try_from_secs_f32(track.start).map_err(|_| "播放位置越界")?;
+        if decoder.try_seek(pos).is_err() {
+            if track.cancelled.load(Acquire) {
+                return Ok(None);
+            }
+            // Some forward-only demuxers reject seeks within the first
+            // packet or lack a time base. Start from a fresh unconsumed
+            // cursor and discard complete frames without allocating a song.
+            decoder = open_stream(reader, extension)?;
+            let (rate, channels) = audio_format(&decoder)?;
+            let frames = (pos.as_secs_f64() * rate as f64).round() as u64;
+            let mut remaining = frames.saturating_mul(u64::from(channels));
+            while remaining > 0 {
+                if track.cancelled.load(Acquire) {
+                    return Ok(None);
+                }
+                let count = remaining.min(4096) as usize;
+                if decoder.nth(count - 1).is_none() {
+                    return Err(if reader.error().is_some() {
+                        TRANSFER_ERROR.into()
+                    } else {
+                        "无法跳转至指定位置".into()
+                    });
+                }
+                remaining -= count as u64;
+            }
+        }
+    }
+    Ok(Some(decoder))
+}
+
+fn reached_end(track: &Playback, total: Option<Duration>) -> bool {
+    if let Some(total) = total.filter(|d| !d.is_zero()) {
+        track.duration.store(total.as_secs_f32().to_bits(), Relaxed);
+    }
+    if track.duration() > 0. && track.start >= track.duration() {
+        track.ended.store(true, Release);
+        return true;
+    }
+    false
+}
+
+fn audio_format(decoder: &impl Source) -> Result<(u32, u16), String> {
+    let rate = decoder.sample_rate();
+    let channels = decoder.channels();
+    if !(1_000..=768_000).contains(&rate) || !(1..=32).contains(&channels) {
+        return Err("无效的采样率或声道数".into());
+    }
+    Ok((rate, channels))
+}
+
 struct CachedDecoder {
     session: Arc<AtomicBool>,
     decoder: Decoder<File>,
@@ -338,6 +546,18 @@ fn stream_track(
     device: &mut Option<Device>,
     cache: &mut Option<CachedDecoder>,
 ) -> Result<(), String> {
+    let path = match &track.input {
+        Input::File(path) => path,
+        Input::Stream { reader, extension } => {
+            *cache = None;
+            let mut cursor = reader.clone().with_interrupt(track.cancelled.clone());
+            cursor.rewind().map_err(|_| TRANSFER_ERROR)?;
+            let Some(mut decoder) = prepare_stream(track, &cursor, extension.as_deref())? else {
+                return Ok(());
+            };
+            return play_progressive(track, device, &mut decoder, &cursor);
+        }
+    };
     let reuse = cache
         .as_ref()
         .is_some_and(|c| Arc::ptr_eq(&c.session, &track.source_cancel));
@@ -345,16 +565,14 @@ fn stream_track(
         // The previous file can be up to 256 MiB. Free it before creating its successor.
         *cache = None;
         let temp = crate::transcode::prepare_cancellable(
-            &track.path,
+            path,
             &crate::library::data_dir(),
             &track.source_cancel,
         )?;
         if track.source_cancel.load(Acquire) {
             return Ok(());
         }
-        let source = temp
-            .as_ref()
-            .map_or(track.path.as_path(), |(_, p)| p.as_path());
+        let source = temp.as_ref().map_or(path.as_path(), |(_, p)| p.as_path());
         *cache = Some(CachedDecoder {
             session: track.source_cancel.clone(),
             decoder: open_file(source)?,
@@ -367,63 +585,160 @@ fn stream_track(
     }
     let cached = cache.as_mut().unwrap();
     let decoder = &mut cached.decoder;
-    if let Some(total) = decoder.total_duration() {
-        track.duration.store(total.as_secs_f32().to_bits(), Relaxed);
-    }
-    if track.duration() > 0. && track.start >= track.duration() {
-        track.ended.store(true, Release);
+    if reached_end(track, decoder.total_duration()) {
         return Ok(());
     }
     if reuse && track.start == 0. && cached.temporary.is_none() {
         // Re-open normal files on rewind, including formats without accurate seeking.
-        *decoder = open_file(&track.path)?;
+        *decoder = open_file(path)?;
     } else if track.start > 0. || reuse {
         let pos = Duration::try_from_secs_f32(track.start).map_err(|_| "播放位置越界")?;
         decoder
             .try_seek(pos)
             .map_err(|e| format!("无法跳转至指定位置 ({e})"))?;
     }
-    let rate = decoder.sample_rate();
-    let channels = decoder.channels();
-    if !(1_000..=768_000).contains(&rate) || !(1..=32).contains(&channels) {
-        return Err("无效的采样率或声道数".into());
+    let (rate, channels) = audio_format(decoder)?;
+    let pcm = Arc::new(Buffer::new(rate, channels));
+    pcm.fill(decoder, 0);
+    play_buffer(track, device, &pcm, |played| {
+        pcm.fill(decoder, played);
+        Ok(())
+    })
+}
+
+fn play_progressive<D: OutputDevice>(
+    track: &Arc<Playback>,
+    device: &mut Option<D>,
+    decoder: &mut Decoder<Reader>,
+    reader: &Reader,
+) -> Result<(), String> {
+    let (rate, channels) = audio_format(decoder)?;
+    let pcm = Arc::new(Buffer::new(rate, channels));
+    // Prime just 40 ms. The producer fills the rest while playback starts.
+    pcm.fill_stream(decoder, pcm.frames.min(u64::from(rate) / 25), reader)?;
+    if track.cancelled.load(Acquire) {
+        return Ok(());
     }
+    // Unlike a local file, a stream can stall on any packet. Give it a
+    // separate producer so device errors and FFT still follow rendered PCM.
+    // A single pending refill suffices, even across a long network stall.
+    thread::scope(|scope| {
+        let (fill, requests) = mpsc::sync_channel(1);
+        let buffer = &pcm;
+        let mut producer = Some(
+            thread::Builder::new()
+                .name("Luma stream decoder".into())
+                .spawn_scoped(scope, move || -> Result<(), String> {
+                    while requests.recv().is_ok() && !track.cancelled.load(Acquire) {
+                        let played = track.played.load(Acquire);
+                        buffer.fill_stream(decoder, played + buffer.frames, reader)?;
+                        if buffer.eof.load(Acquire) {
+                            break;
+                        }
+                    }
+                    Ok(())
+                })
+                .map_err(|_| "无法启动音频解码线程")?,
+        );
+        // Fill the remaining read-ahead while the output device initializes.
+        let _ = fill.try_send(());
+        let mut previous = 0;
+        let result = play_buffer(track, device, &pcm, |played| {
+            if reader.error().is_some() {
+                return Err(TRANSFER_ERROR.into());
+            }
+            if let Some(done) = producer.take_if(|p| p.is_finished()) {
+                done.join().map_err(|_| "无法解码这首歌曲")??;
+            }
+            if producer.is_some() && previous != played {
+                let _ = fill.try_send(());
+                previous = played;
+            }
+            Ok(())
+        });
+        drop(fill);
+        if result.is_err() && !track.cancelled.load(Acquire) {
+            reader.cancel();
+        }
+        result
+    })
+}
+
+// Output loss is independent of the decoder and transfer. Keep both alive
+// under the usual bounded read-ahead while waiting for an explicit resume.
+fn update_output<D: OutputDevice>(
+    track: &Arc<Playback>,
+    device: &mut Option<D>,
+    pcm: &Arc<Buffer>,
+    attached: &mut bool,
+) {
+    if device.is_none() && !track.output.paused.load(Acquire) {
+        match D::open() {
+            Ok(output) => *device = Some(output),
+            Err(message) => {
+                track.output.failed(message);
+                return;
+            }
+        }
+    }
+    let Some(output) = device.as_mut() else {
+        return;
+    };
+    if output.failed() {
+        // Retire the old callback before exposing recovery. No other consumer
+        // may advance played when a replacement reads the absolute frame.
+        *device = None;
+        *attached = false;
+        if !track.ended.load(Acquire) {
+            track
+                .output
+                .failed("音频输出中断，已暂停。请确认输出设备后点击播放继续".into());
+        }
+    } else if !*attached && !track.cancelled.load(Acquire) && !track.output.paused.load(Acquire) {
+        output.attach(Render::new(track.clone(), pcm.clone()));
+        *attached = true;
+    }
+}
+
+fn play_buffer<D: OutputDevice>(
+    track: &Arc<Playback>,
+    device: &mut Option<D>,
+    pcm: &Arc<Buffer>,
+    mut refill: impl FnMut(u64) -> Result<(), String>,
+) -> Result<(), String> {
+    let rate = pcm.rate;
     let _ = track.rate.set(rate);
     if track.cancelled.load(Acquire) {
         return Ok(());
     }
-    if device.as_ref().is_none_or(|d| d.failure.get().is_some()) {
-        *device = Some(Device::open()?);
-    }
-    if track.cancelled.load(Acquire) {
-        return Ok(());
-    }
-    let device = device.as_ref().unwrap();
-    let pcm = Arc::new(Buffer::new(rate, channels));
-    let mut analyzer = Analyzer::new(rate);
-    pcm.fill(decoder, 0);
     if pcm.written.load(Acquire) == 0 {
         return Err("未找到可播放的音频数据".into());
     }
-    device
-        .stream
-        .mixer()
-        .add(Render::new(track.clone(), pcm.clone()));
+    let mut attached = false;
+    let mut analyzer = Analyzer::new(rate);
+    let mut starved = false;
     while !track.cancelled.load(Acquire) && !track.ended.load(Acquire) {
-        if let Some(error) = device.failure.get() {
-            return Err(error.clone());
-        }
+        update_output(track, device, pcm, &mut attached);
         let played = track.played.load(Acquire);
-        pcm.fill(decoder, played);
-        if played - analyzer.last_frame >= u64::from(rate) / 90 {
-            let snapshot = analyzer.update(&pcm, played);
+        refill(played)?;
+        let empty = played == pcm.written.load(Acquire);
+        if empty {
+            // Silence during an underrun must not hold a beat indefinitely.
+            if !starved {
+                *track.analysis.lock().unwrap_or_else(|e| e.into_inner()) = Analysis::default();
+            }
+        } else if played - analyzer.last_frame >= u64::from(rate) / 90 {
+            let snapshot = analyzer.update(pcm, played);
             *track.analysis.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
         }
-        thread::sleep(Duration::from_millis(if track.paused.load(Acquire) {
-            25
-        } else {
-            8
-        }));
+        starved = empty;
+        thread::sleep(Duration::from_millis(
+            if track.output.paused.load(Acquire) {
+                25
+            } else {
+                8
+            },
+        ));
     }
     Ok(())
 }
@@ -461,18 +776,41 @@ impl Buffer {
     }
 
     fn fill(&self, decoder: &mut impl Iterator<Item = f32>, played: u64) {
-        if self.eof.load(Relaxed) {
-            return;
+        if !self.eof.load(Relaxed) && self.write_frames(decoder, played + self.frames) {
+            self.eof.store(true, Release);
         }
+    }
+
+    fn fill_stream(
+        &self,
+        decoder: &mut impl Iterator<Item = f32>,
+        limit: u64,
+        reader: &Reader,
+    ) -> Result<(), String> {
+        let mut end = self.written.load(Relaxed);
+        while end < limit && !self.eof.load(Relaxed) {
+            // Publish 10 ms groups before a packet read can block.
+            end = limit.min(end + u64::from(self.rate) / 100);
+            if self.write_frames(decoder, end) {
+                // Rodio maps both transport errors and EOF to None.
+                // Never advance the queue after a truncated transfer.
+                reader.wait_finished().map_err(|_| TRANSFER_ERROR)?;
+                self.eof.store(true, Release);
+            }
+        }
+        Ok(())
+    }
+
+    /// Publish only whole frames. Returns true when decoding stops.
+    fn write_frames(&self, decoder: &mut impl Iterator<Item = f32>, limit: u64) -> bool {
         let mut end = self.written.load(Relaxed);
         let channels = self.channels as usize;
-        while end < played + self.frames {
+        while end < limit {
             let offset = (end % self.frames) as usize * channels;
             for sample in &self.data[offset..offset + channels] {
                 let Some(value) = decoder.next() else {
                     self.written.store(end, Release);
-                    self.eof.store(true, Release);
-                    return;
+                    return true;
                 };
                 sample.store(
                     if value.is_finite() {
@@ -486,6 +824,7 @@ impl Buffer {
             end += 1;
         }
         self.written.store(end, Release);
+        false
     }
 }
 
@@ -503,10 +842,11 @@ struct Render {
 impl Render {
     fn new(track: Arc<Playback>, pcm: Arc<Buffer>) -> Self {
         let gain_step = 1. / (pcm.rate as f32 * 0.005);
+        let frame = track.played.load(Acquire);
         Self {
             track,
             pcm,
-            frame: 0,
+            frame,
             channel: 0,
             silent: false,
             mono: 0.,
@@ -534,7 +874,7 @@ impl Iterator for Render {
                 return None;
             }
             // Pause and underrun output whole silent frames without advancing the clock.
-            self.silent = empty || self.track.paused.load(Acquire);
+            self.silent = empty || self.track.output.paused.load(Acquire);
             let target = f32::from_bits(self.track.volume.load(Relaxed));
             self.gain += (target - self.gain).clamp(-self.gain_step, self.gain_step);
             self.mono = 0.;
@@ -702,10 +1042,139 @@ impl Analyzer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::f32::consts::TAU;
+    use std::{f32::consts::TAU, io::Write};
+
+    fn queued_engine(volume: f32) -> (Engine, Receiver<Option<Arc<Playback>>>) {
+        let (tx, rx) = mpsc::channel();
+        (
+            Engine {
+                tx,
+                thread: None,
+                current: None,
+                volume,
+            },
+            rx,
+        )
+    }
+
+    // Exercise the same attach, loss and retry path as a real endpoint without
+    // opening an OS device. Can also simulate an unavailable default device.
+    #[derive(Default)]
+    struct TestOutput<const AVAILABLE: bool> {
+        render: Option<Render>,
+        failed: bool,
+        disconnect_after: Option<usize>,
+    }
+
+    impl<const AVAILABLE: bool> OutputDevice for TestOutput<AVAILABLE> {
+        fn open() -> Result<Self, String> {
+            if AVAILABLE {
+                Ok(Self::default())
+            } else {
+                Err("设备不可用".into())
+            }
+        }
+
+        fn failed(&self) -> bool {
+            self.failed
+        }
+
+        fn attach(&mut self, mut render: Render) {
+            if let Some(samples) = self.disconnect_after {
+                assert_eq!(render.by_ref().take(samples).count(), samples);
+                self.failed = true;
+            }
+            assert!(self.render.replace(render).is_none());
+        }
+    }
+
+    #[test]
+    fn output_loss_resumes_the_absolute_frame_after_ring_wrap_and_finishes_once() {
+        let (mut engine, requests) = queued_engine(1.);
+        engine.play(Path::new("example.wav")).unwrap();
+        engine.seek(8.).unwrap();
+        let _ = requests.recv().unwrap();
+        let track = requests.recv().unwrap().unwrap();
+        track.rate.set(1000).unwrap();
+        let pcm = Arc::new(Buffer::new(1000, 2));
+        let mut samples = (1..=435).flat_map(|i| {
+            let value = i as f32 / 512.;
+            [value, -value]
+        });
+        pcm.fill(&mut samples, 0);
+        let mut device: Option<TestOutput<true>> = None;
+        let mut attached = false;
+        update_output(&track, &mut device, &pcm, &mut attached);
+        let active = device.as_mut().unwrap();
+        let render = active.render.as_mut().unwrap();
+        for frame in [180, 360] {
+            assert_eq!(render.by_ref().take(360).count(), 360);
+            pcm.fill(&mut samples, frame);
+        }
+        assert!(pcm.eof.load(Acquire) && !engine.ended());
+        // Lose the endpoint halfway through a stereo frame. Only complete
+        // frames count, so recovery must begin with the left channel again.
+        assert_eq!(render.next(), Some(361. / 512.));
+        active.failed = true;
+        update_output(&track, &mut device, &pcm, &mut attached);
+        assert!(!attached && device.is_none());
+        assert_eq!(track.played.load(Acquire), 360);
+        assert_eq!(engine.position(), 8. + 0.36);
+        assert!(!engine.is_playing() && !engine.ended() && engine.error().is_none());
+        assert!(engine.take_output_warning().is_some());
+        assert!(engine.take_output_warning().is_none());
+        update_output(&track, &mut device, &pcm, &mut attached);
+        assert!(
+            device.is_none(),
+            "no automatic fallback to another endpoint"
+        );
+
+        engine.resume();
+        update_output(&track, &mut device, &pcm, &mut attached);
+        assert!(attached && engine.is_playing());
+        let resumed = device.as_mut().unwrap().render.as_mut().unwrap();
+        assert_eq!(resumed.frame, 360);
+        resumed.gain = 1.;
+        assert_eq!(resumed.next(), Some(361. / 512.));
+        assert_eq!(resumed.next(), Some(-361. / 512.));
+        assert_eq!(resumed.by_ref().take(200).count(), (435 - 361) * 2);
+        assert!(engine.ended());
+        assert_eq!(track.played.load(Acquire), 435);
+        assert_eq!(engine.position(), 8. + 0.435);
+    }
+
+    #[test]
+    fn failed_output_open_stays_paused_across_seek_and_requires_explicit_retry() {
+        let (mut engine, requests) = queued_engine(1.);
+        engine.play(Path::new("example.wav")).unwrap();
+        let first = requests.recv().unwrap().unwrap();
+        let pcm = Arc::new(Buffer::new(8000, 1));
+        let mut device: Option<TestOutput<false>> = None;
+        let mut attached = false;
+        update_output(&first, &mut device, &pcm, &mut attached);
+        engine.seek(3.).unwrap();
+        let next = requests.recv().unwrap().unwrap();
+        assert_eq!(engine.position(), 3.);
+        assert_eq!(engine.take_output_warning().as_deref(), Some("设备不可用"));
+        update_output(&next, &mut device, &pcm, &mut attached);
+        assert!(engine.take_output_warning().is_none());
+        assert!(!engine.is_playing() && engine.error().is_none());
+        engine.resume();
+        update_output(&next, &mut device, &pcm, &mut attached);
+        assert!(!engine.is_playing() && engine.error().is_none());
+        assert_eq!(engine.take_output_warning().as_deref(), Some("设备不可用"));
+        engine.play(Path::new("replacement.wav")).unwrap();
+        assert!(engine.is_playing() && engine.take_output_warning().is_none());
+    }
 
     fn setup(channels: u16) -> (Arc<Playback>, Arc<Buffer>, Render) {
-        let track = Arc::new(Playback::new(PathBuf::new(), 0., 0., 1., false));
+        let track = Arc::new(Playback::new(
+            Input::File(PathBuf::new()),
+            0.,
+            0.,
+            1.,
+            Arc::default(),
+        ));
         track.rate.set(48_000).unwrap();
         let pcm = Arc::new(Buffer::new(48_000, channels));
         let mut render = Render::new(track.clone(), pcm.clone());
@@ -716,13 +1185,7 @@ mod tests {
     #[test]
     fn rapid_seeks_share_preparation_but_never_share_errors_or_completion() {
         // Drive the request queue directly, without opening the output device.
-        let (tx, rx) = mpsc::channel();
-        let mut engine = Engine {
-            tx,
-            thread: None,
-            current: None,
-            volume: 0.,
-        };
+        let (mut engine, rx) = queued_engine(0.);
         let path = Path::new("example.m4a");
         engine.play(path).unwrap();
         let first = rx.recv().unwrap().unwrap();
@@ -733,7 +1196,7 @@ mod tests {
             let request = rx.recv().unwrap().unwrap();
             assert!(Arc::ptr_eq(&first.source_cancel, &request.source_cancel));
             assert!(!request.source_cancel.load(Acquire));
-            assert!(request.paused.load(Acquire));
+            assert!(request.output.paused.load(Acquire));
             assert_eq!(engine.position(), seconds);
         }
         assert!(first.cancelled.load(Acquire));
@@ -755,13 +1218,7 @@ mod tests {
 
     #[test]
     fn paused_end_does_not_advance_queue_before_resume() {
-        let (tx, rx) = mpsc::channel();
-        let mut engine = Engine {
-            tx,
-            thread: None,
-            current: None,
-            volume: 1.,
-        };
+        let (mut engine, rx) = queued_engine(1.);
         engine.play(Path::new("example.wav")).unwrap();
         let track = rx.recv().unwrap().unwrap();
         track.duration.store(60f32.to_bits(), Relaxed);
@@ -782,12 +1239,12 @@ mod tests {
         pcm.fill(&mut [0.8, -0.2, -0.125, 0.125].into_iter(), 0);
         assert_eq!(render.next(), Some(0.)); // complete the silent frame
         assert_eq!(render.next(), Some(0.8));
-        track.paused.store(true, Release);
+        track.output.paused.store(true, Release);
         assert_eq!(render.next(), Some(-0.2));
         assert_eq!(render.by_ref().take(100).sum::<f32>(), 0.);
         assert_eq!(track.played.load(Acquire), 1);
         assert_eq!(f32::from_bits(pcm.mono[0].load(Relaxed)), 0.3);
-        track.paused.store(false, Release);
+        track.output.paused.store(false, Release);
         assert_eq!(render.collect::<Vec<_>>(), [-0.125, 0.125]);
         assert!(track.ended.load(Acquire));
         assert_eq!(track.position(), 2. / 48_000.);
@@ -839,11 +1296,16 @@ mod tests {
         }
     }
 
-    fn pulse_file() -> (tempfile::TempDir, PathBuf) {
+    fn pulse_bytes() -> Vec<u8> {
         let mut wav = b"RIFF\x64\x1f\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x40\x1f\0\0\x01\0\x08\0data\x40\x1f\0\0".to_vec();
         wav.resize(8044, 128);
         wav[44 + 2_000] = 64;
         wav[44 + 6_000] = 192;
+        wav
+    }
+
+    fn pulse_file() -> (tempfile::TempDir, PathBuf) {
+        let wav = pulse_bytes();
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("checks/tmp");
         std::fs::create_dir_all(&root).unwrap();
         let dir = tempfile::tempdir_in(root).unwrap();
@@ -853,10 +1315,218 @@ mod tests {
     }
 
     #[test]
+    fn streaming_output_loss_does_not_cancel_a_blocked_decoder_or_download() {
+        let (mut engine, requests) = queued_engine(0.);
+        let wav = pulse_bytes();
+        let (mut writer, reader) = crate::progressive::channel(Some(wav.len() as u64));
+        writer.write_all(&wav[..1500]).unwrap();
+        engine.play_stream(reader.clone(), Some("wav"), 1.).unwrap();
+        let track = requests.recv().unwrap().unwrap();
+        let cursor = reader.clone().with_interrupt(track.cancelled.clone());
+        let (entered, waiting) = mpsc::channel();
+        reader.notify_before_wait(entered);
+        let audio = thread::spawn(move || {
+            let mut decoder = open_stream(&cursor, Some("wav"))?;
+            let mut device = Some(TestOutput::<false> {
+                disconnect_after: Some(160),
+                ..Default::default()
+            });
+            play_progressive(&track, &mut device, &mut decoder, &cursor)
+        });
+        let timeout = Duration::from_secs(3);
+        waiting
+            .recv_timeout(timeout)
+            .expect("producer should wait on the second packet");
+        let wait_for_warning = |engine: &mut Engine| {
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                if let Some(message) = engine.take_output_warning() {
+                    break message;
+                }
+                assert!(!audio.is_finished() && std::time::Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        assert!(wait_for_warning(&mut engine).contains("已暂停"));
+        assert_eq!(engine.position(), 0.02);
+        assert!(!engine.is_playing() && !engine.ended() && engine.error().is_none());
+        assert!(reader.error().is_none());
+        writer.write_all(&wav[1500..4096]).unwrap();
+        engine.resume();
+        assert_eq!(wait_for_warning(&mut engine), "设备不可用");
+        assert_eq!(engine.position(), 0.02);
+        writer.write_all(&wav[4096..]).unwrap();
+        writer.finish().unwrap();
+        assert_eq!(reader.ready_bytes(), wav.len() as u64);
+        assert!(!audio.is_finished() && !engine.ended());
+        engine.stop();
+        audio.join().unwrap().unwrap();
+        assert!(reader.error().is_none() && engine.take_output_warning().is_none());
+    }
+
+    #[test]
+    fn stream_replay_and_seeks_retain_bytes_but_switching_cancels_the_writer() {
+        let (mut engine, rx) = queued_engine(0.5);
+        let (mut writer, reader) = crate::progressive::channel(None);
+        engine
+            .play_stream(reader.clone(), Some(".WAV"), 8.)
+            .unwrap();
+        let first = rx.recv().unwrap().unwrap();
+        assert!(matches!(&first.input, Input::Stream { extension: Some(ext), .. } if ext == "wav"));
+        assert_eq!(engine.duration(), 8.);
+        let mut stale = Render::new(first.clone(), Arc::new(Buffer::new(8_000, 1)));
+        engine.pause();
+        engine.seek(3.).unwrap();
+        let seek = rx.recv().unwrap().unwrap();
+        assert_eq!(stale.next(), None);
+        assert_eq!(engine.position(), 3.);
+        assert!(seek.output.paused.load(Acquire) && !seek.source_cancel.load(Acquire));
+        writer.write_all(b"RIFF").unwrap();
+        engine.play_stream(reader.clone(), None, f32::NAN).unwrap();
+        let again = rx.recv().unwrap().unwrap();
+        assert!(Arc::ptr_eq(&again.source_cancel, &first.source_cancel));
+        assert_eq!(engine.duration(), 0.);
+        assert!(engine.is_playing());
+        writer.write_all(b"test").unwrap();
+        engine.play(Path::new("other.wav")).unwrap();
+        assert!(again.cancelled.load(Acquire));
+        assert!(writer.write_all(b"stale").is_err());
+        assert!(reader.error().is_some());
+    }
+
+    #[test]
+    fn stream_decodes_a_partial_wav_and_seeks_in_the_completed_bytes() {
+        let wav = pulse_bytes();
+        let (mut writer, reader) = crate::progressive::channel(None);
+        writer.write_all(&wav[..4096]).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let prefix = reader.clone();
+        let worker = thread::spawn(move || {
+            let mut decoder = open_stream(&prefix, Some("wav")).unwrap();
+            let pcm = Buffer::new(decoder.sample_rate(), decoder.channels());
+            pcm.fill_stream(&mut decoder, pcm.frames, &prefix).unwrap();
+            tx.send((pcm.written.load(Acquire), pcm.eof.load(Acquire)))
+                .unwrap();
+        });
+        // Only the first half exists. Opening a device is unnecessary.
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            (1600, false)
+        );
+        worker.join().unwrap();
+        writer.write_all(&wav[4096..]).unwrap();
+        writer.finish().unwrap();
+        let input = Input::Stream {
+            reader: reader.clone(),
+            extension: Some("wav".into()),
+        };
+        for (target, expected) in [(0.75, 0.5), (0.25, -0.5)] {
+            let track = Playback::new(input.clone(), target, 12., 1., Arc::default());
+            let mut decoder = prepare_stream(&track, &reader, Some("wav"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(track.duration(), 1.);
+            assert_eq!(decoder.next(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn partial_refill_publishes_pcm_before_a_stall_and_interrupts_without_eof() {
+        let wav = pulse_bytes();
+        let (mut writer, reader) = crate::progressive::channel(Some(wav.len() as u64));
+        writer.write_all(&wav[..1500]).unwrap();
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let cursor = reader.clone().with_interrupt(interrupted.clone());
+        let pcm = Arc::new(Buffer::new(8_000, 1));
+        let buffer = pcm.clone();
+        let (entered, waiting) = mpsc::channel();
+        reader.notify_before_wait(entered);
+        let worker = thread::spawn(move || {
+            let mut decoder = open_stream(&cursor, Some("wav"))?;
+            buffer.fill_stream(&mut decoder, buffer.frames, &cursor)
+        });
+        waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+        // The first WAV packet is ready, the second packet is incomplete.
+        assert!((1..pcm.frames).contains(&pcm.written.load(Acquire)));
+        interrupted.store(true, Release);
+        reader.wake();
+        assert!(worker.join().unwrap().is_err());
+        assert!(!pcm.eof.load(Acquire) && reader.error().is_none());
+        writer.write_all(&wav[1500..]).unwrap();
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn superseded_probe_and_seek_wake_without_waiting_for_download() {
+        let mut engine = Engine::new();
+        let wav = pulse_bytes();
+        let (mut writer, reader) = crate::progressive::channel(Some(wav.len() as u64));
+        let (entered, waits) = mpsc::channel();
+        let timeout = Duration::from_secs(3);
+        reader.notify_before_wait(entered.clone());
+        engine.play_stream(reader.clone(), Some("wav"), 1.).unwrap();
+        waits
+            .recv_timeout(timeout)
+            .expect("decoder waits for a header");
+        reader.notify_before_wait(entered.clone());
+        engine.seek(0.75).unwrap();
+        waits
+            .recv_timeout(timeout)
+            .expect("new decoder replaces blocked probe");
+        reader.notify_before_wait(entered.clone());
+        writer.write_all(&wav[..4096]).unwrap();
+        waits
+            .recv_timeout(timeout)
+            .expect("seek waits for absent PCM");
+        reader.notify_before_wait(entered);
+        engine.seek(0.9).unwrap();
+        waits
+            .recv_timeout(timeout)
+            .expect("later seek replaces blocked seek");
+        assert!(reader.error().is_none());
+        engine.stop();
+        assert!(reader.error().is_some());
+        assert!(!engine.ended() && engine.error().is_none());
+        // The worker must still process subsequent local requests.
+        engine.play(Path::new("")).unwrap();
+        let deadline = std::time::Instant::now() + timeout;
+        while engine.error().is_none() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(engine.error().is_some());
+    }
+
+    #[test]
+    fn truncated_stream_does_not_publish_natural_eof() {
+        let (writer, reader) = crate::progressive::channel(Some(123));
+        writer.fail();
+        let (track, pcm, mut render) = setup(2);
+        let mut data = [0.25, 0.5, 0.75].into_iter();
+        assert_eq!(
+            pcm.fill_stream(&mut data, 10, &reader).unwrap_err(),
+            TRANSFER_ERROR
+        );
+        assert_eq!(pcm.written.load(Acquire), 1);
+        assert!(!pcm.eof.load(Acquire));
+        assert_eq!(
+            render.by_ref().take(4).collect::<Vec<_>>(),
+            [0.25, 0.5, 0., 0.]
+        );
+        assert!(!track.ended.load(Acquire));
+    }
+
+    #[test]
     fn obsolete_seek_keeps_wav_but_switching_sources_releases_it_before_open() {
         let (dir, path) = pulse_file();
         let folder = dir.path().to_owned();
-        let seek = Arc::new(Playback::new("sample.m4a".into(), 0., 1., 0., true));
+        let seek = Arc::new(Playback::new(
+            Input::File("sample.m4a".into()),
+            0.,
+            1.,
+            0.,
+            Arc::default(),
+        ));
+        seek.output.paused.store(true, Release);
         let mut cache = Some(CachedDecoder {
             session: seek.source_cancel.clone(),
             decoder: open_file(&path).unwrap(),
@@ -866,7 +1536,14 @@ mod tests {
         seek.cancelled.store(true, Release);
         stream_track(&seek, &mut device, &mut cache).unwrap();
         assert!(path.exists() && cache.is_some());
-        let missing = Arc::new(Playback::new(PathBuf::new(), 0., 0., 0., true));
+        let missing = Arc::new(Playback::new(
+            Input::File(PathBuf::new()),
+            0.,
+            0.,
+            0.,
+            Arc::default(),
+        ));
+        missing.output.paused.store(true, Release);
         assert!(stream_track(&missing, &mut device, &mut cache).is_err());
         assert!(cache.is_none() && !folder.exists());
         assert!(device.is_none());

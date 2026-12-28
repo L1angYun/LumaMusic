@@ -1,19 +1,25 @@
-//! Playback owns these exact files by handle. Never enumerate, reclaim or
-//! recursively remove directories, even after an interrupted download.
+//! Recognize legacy stream names without touching any files. Only the offline
+//! file and device tests still create temporary audio or sidecar handles.
+use std::path::Path;
+#[cfg(test)]
 use std::{
     fs::File,
     io::{self, Write},
-    path::{Component, Path, PathBuf},
+    path::{Component, PathBuf},
 };
 
 const PREFIX: &str = ".luma-stream-";
 const AUDIO_EXTENSIONS: &[&str] = &[".wav", ".aiff", ".flac", ".ogg", ".m4a", ".aac", ".mp3"];
 
-#[cfg(windows)]
+#[cfg(all(test, windows))]
 type OwnedFile = File;
-#[cfg(not(windows))]
+#[cfg(all(test, not(windows)))]
 type OwnedFile = tempfile::NamedTempFile;
 
+#[cfg(not(test))]
+pub(crate) struct StreamCache;
+
+#[cfg(test)]
 pub(crate) struct StreamCache {
     path: PathBuf,
     audio: OwnedFile,
@@ -23,6 +29,7 @@ pub(crate) struct StreamCache {
     _directories: Vec<File>,
 }
 
+#[cfg(test)]
 impl StreamCache {
     pub(crate) fn create(dir: &Path, ext: &str) -> io::Result<Self> {
         Self::create_with_id(dir, ext, fastrand::u128(..))
@@ -54,7 +61,9 @@ impl StreamCache {
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
+}
 
+impl StreamCache {
     /// A format check for the decoder fast path only. This never confers
     /// ownership or permission to remove anything by name.
     pub(crate) fn is_stream(path: &Path, data_dir: &Path) -> bool {
@@ -75,7 +84,10 @@ impl StreamCache {
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
             && AUDIO_EXTENSIONS.contains(&ext)
     }
+}
 
+#[cfg(test)]
+impl StreamCache {
     pub(super) fn audio(&mut self) -> &mut impl Write {
         &mut self.audio
     }
@@ -91,7 +103,7 @@ impl StreamCache {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(test, windows))]
 fn guard_directory(dir: &Path) -> io::Result<Vec<File>> {
     use std::{
         os::windows::fs::{MetadataExt, OpenOptionsExt},
@@ -124,7 +136,7 @@ fn guard_directory(dir: &Path) -> io::Result<Vec<File>> {
     Ok(handles)
 }
 
-#[cfg(windows)]
+#[cfg(all(test, windows))]
 fn create_new(path: &Path) -> io::Result<OwnedFile> {
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_SHARE_READ: u32 = 1;
@@ -144,7 +156,7 @@ fn create_new(path: &Path) -> io::Result<OwnedFile> {
         .open(path)
 }
 
-#[cfg(not(windows))]
+#[cfg(all(test, not(windows)))]
 fn guard_directory(dir: &Path) -> io::Result<Vec<File>> {
     for path in dir.ancestors() {
         if !path.symlink_metadata()?.is_dir() {
@@ -154,7 +166,7 @@ fn guard_directory(dir: &Path) -> io::Result<Vec<File>> {
     Ok(Vec::new())
 }
 
-#[cfg(not(windows))]
+#[cfg(all(test, not(windows)))]
 fn create_new(path: &Path) -> io::Result<OwnedFile> {
     tempfile::Builder::new()
         .prefix(path.file_name().ok_or(io::ErrorKind::InvalidInput)?)

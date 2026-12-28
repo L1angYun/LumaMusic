@@ -1,6 +1,6 @@
 //! Plain-text QRC exports only. All timestamps are absolute milliseconds.
 
-use crate::library::Line;
+use crate::lyrics::Line;
 use roxmltree::{Document, ParsingOptions};
 
 struct Marker {
@@ -29,8 +29,7 @@ fn marker(tail: &str, end: u8) -> Option<Marker> {
 
 fn row(header: Marker, body: &str) -> Option<Line> {
     let body = body.trim();
-    let mut text = String::new();
-    let mut words = Vec::new();
+    let mut words: Vec<(f32, String)> = Vec::new();
     let mut word_ends = Vec::new();
     let mut cursor = 0;
     for (i, _) in body.match_indices('(') {
@@ -38,20 +37,32 @@ fn row(header: Marker, body: &str) -> Option<Line> {
             continue;
         };
         // In QRC a timing pair follows the syllable it belongs to.
-        let syllable = &body[cursor..i];
+        let part = &body[cursor..i];
+        // Exporters may give a separator its own (often zero-length)
+        // timing pair. Keep the space in the lyric without turning it
+        // into a sung word or moving the phrase end into the next line.
+        let syllable = part.trim_start();
+        if let Some((_, last)) = words.last_mut() {
+            last.push_str(&part[..part.len() - syllable.len()]);
+        }
         if !syllable.is_empty() {
-            text.push_str(syllable);
             words.push((mark.start, syllable.to_owned()));
             word_ends.push(mark.end);
         }
         cursor = i + 1 + mark.len;
     }
     let tail = &body[cursor..];
-    text.push_str(tail);
-    if let Some((_, last)) = words.last_mut() {
+    let text = if let Some((_, last)) = words.last_mut() {
         last.push_str(tail);
-    }
-    (!text.trim().is_empty()).then_some(Line {
+        last.truncate(last.trim_end().len());
+        words
+            .iter()
+            .map(|(_, word)| word.as_str())
+            .collect::<String>()
+    } else {
+        tail.trim().to_owned()
+    };
+    (!text.is_empty()).then_some(Line {
         time: header.start,
         end: header.end,
         text,
@@ -126,6 +137,32 @@ mod tests {
         assert_eq!(v[0].text, "甲乙丙");
         assert_eq!(v[0].word_ends, [None, None, Some(3.5)]);
         assert_eq!(v[0].word_ends.len(), v[0].words.len());
+    }
+
+    #[test]
+    fn timed_spaces_do_not_add_words_or_extend_overlapping_lines() {
+        let v = parse(
+            "[1500,800]乙(1500,800)\n[1000,1000]A(1000,400) (1400,0)B(1400,600) (2400,0)\n[1000,600]甲(1000,600)",
+        );
+        assert_eq!(v.len(), 3);
+        assert_eq!(v[0].text, "A B");
+        assert_eq!(v[0].words, [(1., "A ".into()), (1.4, "B".into())]);
+        assert_eq!(v[0].word_ends, [Some(1.4), Some(2.)]);
+        assert_eq!((v[0].time, v[0].end), (1., Some(2.)));
+        assert_eq!(v[1].text, "甲");
+        assert_eq!((v[1].time, v[1].end), (1., Some(1.6)));
+        assert_eq!(v[2].text, "乙");
+        assert_eq!((v[2].time, v[2].end), (1.5, Some(2.3)));
+    }
+
+    #[test]
+    fn unmarked_tail_and_spaced_words_preserve_the_display_text() {
+        let v = parse("[0,800]甲(0,300)　乙(300,500)！\n[1000,500]丙 丁\n[2000,1] (2000,0)");
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].text, "甲　乙！");
+        assert_eq!(v[0].words, [(0., "甲　".into()), (0.3, "乙！".into())]);
+        assert_eq!(v[1].text, "丙 丁");
+        assert!(v[1].words.is_empty() && v[1].word_ends.is_empty());
     }
 
     #[test]

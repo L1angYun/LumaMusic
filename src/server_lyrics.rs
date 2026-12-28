@@ -2,16 +2,17 @@
 //! lyric provider, filename, or URL is accepted from metadata.
 use super::{Server, Song};
 use serde_json::Value;
+#[cfg(test)]
+use std::path::Path;
 use std::{
     fmt::Write as _,
-    path::Path,
     sync::mpsc::{self, Receiver},
     thread,
     time::Duration,
 };
 
 const MAX_TEXT: usize = 512 * 1024;
-const WAIT: Duration = Duration::from_millis(500);
+pub(super) const WAIT: Duration = Duration::from_millis(500);
 
 pub(super) fn begin(server: &Server, song: &Song) -> Receiver<String> {
     let (tx, rx) = mpsc::channel();
@@ -27,6 +28,7 @@ pub(super) fn begin(server: &Server, song: &Song) -> Receiver<String> {
     rx
 }
 
+#[cfg(test)]
 pub(super) fn text_if_ready(lyrics: Receiver<String>, audio: &Path) -> Option<String> {
     // The audio download already ran concurrently. Never delay playback by more
     // than this final grace period for the network, or write after selection.

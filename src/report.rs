@@ -23,6 +23,8 @@ const SUBTLE: Color32 = Color32::from_rgb(164, 174, 192);
 const TEXT: Color32 = Color32::from_rgb(243, 246, 252);
 const BLUE: Color32 = Color32::from_rgb(137, 180, 255);
 const BAR: Color32 = Color32::from_rgb(83, 120, 181);
+const MINT: Color32 = Color32::from_rgb(130, 221, 193);
+const REMOTE_BAR: Color32 = Color32::from_rgb(65, 147, 126);
 
 fn bold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("Bold".into()))
@@ -88,7 +90,7 @@ fn year_picker(ui: &Ui, p: &Painter, r: Rect, year: &mut i32, current: i32) {
     p.text(r.center(), Align2::CENTER_CENTER, *year, bold(22.), TEXT);
 }
 
-fn overview(p: &Painter, r: Rect, summary: &Summary, compact: bool) {
+fn overview(ui: &Ui, p: &Painter, r: Rect, summary: &Summary, compact: bool) {
     let fields = [
         ("收听时长", elapsed(summary.seconds)),
         ("听歌天数", format!("{} 天", summary.days)),
@@ -99,6 +101,16 @@ fn overview(p: &Painter, r: Rect, summary: &Summary, compact: bool) {
     for (i, (key, value)) in fields.iter().enumerate() {
         let x = r.left() + step * i as f32;
         let y = r.center().y;
+        if i == 3 {
+            ui.interact(
+                Rect::from_min_size(pos2(x, r.top()), vec2(step, r.height())),
+                ui.make_persistent_id("report-plays"),
+                Sense::hover(),
+            )
+            .on_hover_text(
+                "按开始播放的年份计次，暂停或缓冲后续播不重复计次。收听时长按实际日期统计。",
+            );
+        }
         p.line_segment(
             [pos2(x, y - 17.), pos2(x, y + 17.)],
             Stroke::new(1_f32, RULE),
@@ -125,12 +137,13 @@ fn overview(p: &Painter, r: Rect, summary: &Summary, compact: bool) {
     }
 }
 
-fn chart(ui: &Ui, p: &Painter, rect: Rect, months: &[f64; 12], compact: bool) {
+fn chart(ui: &Ui, p: &Painter, rect: Rect, summary: &Summary, compact: bool) {
+    let months = &summary.months;
     let pad = if compact { 16. } else { 24. };
     let r = rect.shrink(pad);
     let plot = Rect::from_min_max(
         r.min + vec2(0., if compact { 72. } else { 92. }),
-        r.max - vec2(0., 26.),
+        r.max - vec2(0., if compact { 76. } else { 88. }),
     );
     let step = plot.width() / 12.;
     let peak = (0..12)
@@ -145,6 +158,16 @@ fn chart(ui: &Ui, p: &Painter, rect: Rect, months: &[f64; 12], compact: bool) {
     let hover = hit
         .hover_pos()
         .map(|pos| (((pos.x - plot.left()) / step) as usize).min(11));
+    if let Some(month) = hover {
+        hit.on_hover_text(format!(
+            "{} 月\n{}  {}\n{}  {}",
+            month + 1,
+            year::LOCAL_LABEL,
+            elapsed(summary.local.months[month]),
+            year::REMOTE_LABEL,
+            elapsed(summary.remote.months[month]),
+        ));
+    }
     let selected = hover.unwrap_or(peak);
     p.text(r.min, Align2::LEFT_TOP, "每月收听时长", bold(17.), TEXT);
     let detail_y = r.top() + if compact { 41. } else { 52. };
@@ -181,7 +204,18 @@ fn chart(ui: &Ui, p: &Painter, rect: Rect, months: &[f64; 12], compact: bool) {
         if seconds > 0. {
             let h = (plot.height() * (seconds / max) as f32).max(3.);
             let bar = Rect::from_min_size(pos2(x - width / 2., plot.bottom() - h), vec2(width, h));
-            p.rect_filled(bar, 4, if active { BLUE } else { BAR });
+            if summary.local.months[i] > 0. {
+                p.rect_filled(bar, 4, if active { BLUE } else { BAR });
+            }
+            if summary.remote.months[i] > 0. {
+                let part = h * (summary.remote.months[i] / seconds) as f32;
+                let cap = Rect::from_min_size(bar.min, vec2(width, part));
+                p.with_clip_rect(cap.intersect(p.clip_rect())).rect_filled(
+                    bar,
+                    4,
+                    if active { MINT } else { REMOTE_BAR },
+                );
+            }
         }
         p.text(
             pos2(x, plot.bottom() + 18.),
@@ -189,6 +223,29 @@ fn chart(ui: &Ui, p: &Painter, rect: Rect, months: &[f64; 12], compact: bool) {
             i + 1,
             regular(12.),
             if active { BLUE } else { SUBTLE },
+        );
+    }
+    let sources = [
+        (year::LOCAL_LABEL, BLUE, summary.local.seconds),
+        (year::REMOTE_LABEL, MINT, summary.remote.seconds),
+    ];
+    for (i, (name, color, seconds)) in sources.into_iter().enumerate() {
+        let x = r.left() + r.width() * i as f32 / 2.;
+        let y = r.bottom() - if compact { 30. } else { 34. };
+        p.circle_filled(pos2(x + 4., y), 4., color);
+        p.text(
+            pos2(x + 16., y),
+            Align2::LEFT_CENTER,
+            format!("{name} · 全年"),
+            regular(12.),
+            SUBTLE,
+        );
+        p.text(
+            pos2(x + 16., r.bottom()),
+            Align2::LEFT_BOTTOM,
+            elapsed(seconds),
+            bold(if compact { 14. } else { 16. }),
+            color,
         );
     }
 }
@@ -224,11 +281,16 @@ fn ranking(
     for (i, (path, seconds)) in summary.top.iter().take(5).enumerate() {
         let y = start + height * (i as f32 + 0.5);
         let row = Rect::from_center_size(pos2(r.center().x, y), vec2(r.width() + 16., height - 2.));
-        let track = library
-            .tracks
-            .iter()
-            .enumerate()
-            .find(|(_, t)| &t.path == path);
+        let remote = year::is_remote(path);
+        let track = if remote {
+            None
+        } else {
+            library
+                .tracks
+                .iter()
+                .enumerate()
+                .find(|(_, t)| &t.path == path)
+        };
         let response = ui.interact(
             row,
             ui.make_persistent_id(("report-rank", i)),
@@ -239,6 +301,7 @@ fn ranking(
             },
         );
         let hover = track.is_some() && (response.hovered() || response.has_focus());
+        let remote_artist;
         let (title, artist) = if let Some((index, t)) = track {
             if response.clicked() {
                 play = Some(index);
@@ -249,6 +312,15 @@ fn ranking(
                     .on_hover_text(format!("播放《{}》 · {}", t.title, t.artist));
             }
             (t.title.as_str(), t.artist.as_str())
+        } else if remote {
+            let (title, artist) = year::remote_labels(library, path);
+            remote_artist = if artist.is_empty() {
+                year::REMOTE_LABEL.to_owned()
+            } else {
+                format!("{} · {artist}", year::REMOTE_LABEL)
+            };
+            response.on_hover_text("请在个人服务器中重新搜索并选择这首歌。");
+            (title, remote_artist.as_str())
         } else {
             (
                 path.file_stem()
@@ -296,7 +368,7 @@ fn ranking(
             regular(if compact { 14. } else { 16. }),
             if hover {
                 BLUE
-            } else if track.is_some() {
+            } else if track.is_some() || remote {
                 TEXT
             } else {
                 SUBTLE
@@ -357,7 +429,7 @@ fn empty(
     } else if can_play {
         "播放一首歌，这里就会显示收听时长和常听歌曲。"
     } else {
-        "先在曲库中导入并播放歌曲，年报会根据本机记录自动生成。"
+        "播放本地文件或个人服务器里的歌曲，即可生成本机年报。"
     };
     p.text(
         center + vec2(0., 61.),
@@ -416,9 +488,12 @@ pub fn show(ui: &mut Ui, rect: Rect, library: &Library, year: &mut i32) -> Optio
     if !(1970..=current).contains(year) || library.history.is_empty() {
         *year = current;
     }
-    if library.history.is_empty() {
+    type Cached = (egui::Id, u32, u64, Arc<Summary>);
+    let id = ui.make_persistent_id("report-summary");
+    let Some(last) = library.history.last() else {
+        ui.data_mut(|data| data.remove::<Cached>(id));
         return empty(ui, &p, rect, library, year, current);
-    }
+    };
     let compact = rect.width() < 800. || rect.height() < 480.;
     let gap = if compact { 12. } else { 20. };
     let header = Rect::from_min_size(
@@ -432,23 +507,37 @@ pub fn show(ui: &mut Ui, rect: Rect, library: &Library, year: &mut i32) -> Optio
     p.rect_filled(header, 16, PANEL);
     year_picker(ui, &p, picker, year, current);
 
-    // Aggregate once per second while playing, not on every rendered frame.
-    type Cached = ((i32, usize, u64), Arc<Summary>);
-    let stamp = (*year, library.history.len(), ui.input(|i| i.time as u64));
-    let id = ui.make_persistent_id("report-summary");
+    // Only the active entry changes in place. Refresh at most once per second
+    // and request a final update even if playback pauses before the next tick.
+    let stamp = egui::Id::new((
+        *year,
+        library.history.len(),
+        &last.path,
+        last.started,
+        last.continuation,
+    ));
+    let progress = last.seconds.to_bits();
+    let tick = ui.input(|i| i.time as u64);
     let summary = match ui.data(|data| data.get_temp::<Cached>(id)) {
-        Some((old, summary)) if old == stamp => summary,
+        Some((old, saved, at, summary)) if old == stamp && (saved == progress || at == tick) => {
+            if saved != progress {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs(1));
+            }
+            summary
+        }
         _ => {
             let summary = Arc::new(year::summarize(&library.history, *year));
-            ui.data_mut(|data| data.insert_temp(id, (stamp, summary.clone())));
+            ui.data_mut(|data| data.insert_temp(id, (stamp, progress, tick, summary.clone())));
             summary
         }
     };
     let body = Rect::from_min_max(pos2(rect.left(), header.bottom() + gap), rect.max);
-    if summary.plays == 0 {
+    if summary.top.is_empty() {
         return empty(ui, &p, body, library, year, current);
     }
     overview(
+        ui,
         &p,
         Rect::from_min_max(pos2(picker.right() + 6., header.top()), header.max),
         &summary,
@@ -459,6 +548,89 @@ pub fn show(ui: &mut Ui, rect: Rect, library: &Library, year: &mut i32) -> Optio
     let right = Rect::from_min_max(pos2(mid + gap / 2., body.top()), body.max);
     p.rect_filled(left, 16, PANEL);
     p.rect_filled(right, 16, PANEL);
-    chart(ui, &p, left, &summary.months, compact);
+    chart(ui, &p, left, &summary, compact);
     ranking(ui, &p, right, &summary, library, compact)
+}
+
+#[test]
+fn compact_and_wide_reports_show_server_metadata_without_history_keys() {
+    use crate::library::{History, Track};
+    use chrono::TimeZone;
+    use egui::{CentralPanel, Context, Frame, RawInput};
+
+    let ctx = Context::default();
+    crate::design::setup(&ctx);
+    let mut library = Library::default();
+    let digest = "12345678abcdef00";
+    let server = year::remote_key(digest);
+    library
+        .remote_titles
+        .insert(server.clone(), ("星河".into(), "山谷".into()));
+    let local = Track {
+        path: "private/song.flac".into(),
+        title: "远山".into(),
+        artist: "云海".into(),
+        ..Default::default()
+    };
+    let mut year = 2024;
+    let started = Local
+        .with_ymd_and_hms(year, 5, 4, 12, 0, 0)
+        .unwrap()
+        .timestamp() as u64;
+    for (path, seconds) in [(server, 121.), (local.path.clone(), 41.)] {
+        library.history.push(History {
+            path,
+            started,
+            seconds,
+            continuation: false,
+        });
+    }
+    library.tracks.push(local);
+    for (size, resumed) in [
+        (vec2(658., 364.), false),
+        (vec2(1024., 560.), false),
+        (vec2(658., 364.), true),
+    ] {
+        // The same amounts of listening time must stay visible even if the
+        // selected year only contains continuations with zero new starts.
+        for item in &mut library.history {
+            item.continuation = resumed;
+        }
+        let area = Rect::from_min_size(Pos2::ZERO, size);
+        let output = ctx.run(
+            RawInput {
+                screen_rect: Some(area),
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    assert!(show(ui, area, &library, &mut year).is_none());
+                });
+            },
+        );
+        let mut labels = Vec::new();
+        for shape in output.shapes {
+            if let Shape::Text(t) = shape.shape {
+                let label = t.galley.text();
+                assert!(!label.contains(digest) && !label.contains("private"));
+                let bounds = t.visual_bounding_rect();
+                assert!(
+                    area.expand(3.).contains_rect(bounds),
+                    "{label} at {bounds:?}"
+                );
+                labels.push(label.to_owned());
+            }
+        }
+        for expected in [
+            "本地文件 · 全年",
+            "个人服务器 · 全年",
+            "星河",
+            "个人服务器 · 山谷",
+            "远山",
+            if resumed { "0 次" } else { "2 次" },
+            "3 分钟",
+        ] {
+            assert!(labels.iter().any(|s| s == expected), "{labels:?}");
+        }
+    }
 }

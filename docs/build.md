@@ -1,6 +1,6 @@
 # Windows 构建与诊断
 
-项目采用 Rust 2024，发布验证使用 x86_64-pc-windows-msvc、Rust 1.100.0、egui 0.32.3 和 miuix-rs [39b78a4](https://github.com/L1angYun/miuix-rs/commit/39b78a4deeb02e53a60868d44e4e5c353d00b3b5)。源码包已包含对应子模块。Git 检出则先运行 `git submodule update --init --recursive`。
+项目采用 Rust 2024，0.3.0 发布验证使用 x86_64-pc-windows-msvc、Rust 1.100.0、egui 0.32.3 和 miuix-rs [d140d51](https://github.com/L1angYun/miuix-rs/commit/d140d51b5e39a11ada41cbf6d1928c60d5aab65b)。源码包已包含对应子模块。Git 检出则先运行 `git submodule update --init --recursive`。
 
 ## 在工作目录构建
 
@@ -14,15 +14,19 @@ $env:TMP = $env:TEMP
 New-Item -ItemType Directory -Path $env:TEMP -Force | Out-Null
 cargo build --release --locked
 cargo test --release --locked
-cargo fmt --package luma-music -- --check
-cargo clippy --release --locked --all-targets --no-deps -- -D warnings
+cargo fmt --package luma-core --package luma-music -- --check
+cargo clippy --workspace --release --locked --all-targets --no-deps -- -D warnings
 ```
 
-普通测试使用合成数据或本机模拟服务。下列三项默认跳过。第一项访问 QQ 音乐公开搜索建议。第二项通过本机模拟服务器获取测试音，静音送到真实音频设备。第三项读取指定目录内的可播放文件，只对已获授权的音乐目录运行。
+工作区默认包含桌面应用 `luma-music` 与共享库 `luma-core`。只构建或测试其中一个包可用 `-p` 指定。共享库的其他编译目标见[多端计划](platforms.md)。
+
+普通测试使用合成数据或本机模拟服务，Windows 个人授权只验证测试数据的本机加密、恢复及删除。下列单独测试会访问公开搜索建议或静音使用真实音频设备。三个服务器相关测试都使用本机回环和合成信号。最后一个测试读取选定的音乐目录，只用于已获授权的文件。
 
 ```powershell
 cargo test --release --locked public_search -- --ignored
 cargo test --release --locked muted_server_playback -- --ignored
+cargo test --release --locked muted_progressive_server_playback -- --ignored
+cargo test --release --locked muted_queue_to_player -- --ignored
 $env:LUMA_TEST_DIR = "E:\Music"
 cargo test --release --locked muted_library_playback -- --ignored --nocapture
 ```
@@ -39,7 +43,7 @@ git -C vendor/miuix log --oneline HEAD..origin/main
 
 ## 复测整窗闪动
 
-使用测试目录中的程序副本。默认不会读取正式曲库，`--local` 从测试程序旁的 `LumaData` 读取。诊断模式静音且不保存曲库状态。图片包含窗口中的曲目信息，分享前注意隐私。
+使用测试目录中的程序副本。默认不读正式曲库。`--local` 与前台滚动诊断会从测试程序旁的 `LumaData` 读取。诊断模式静音且不保存曲库状态。图片会包含曲目信息，分享前注意隐私。
 
 ```powershell
 $exe = ".\target\release\luma-music.exe"
@@ -48,7 +52,7 @@ $exe = ".\target\release\luma-music.exe"
 & $exe --snapshot "$PWD\checks\gl.png" --audio "E:\Music\sample.wav" --playing --gl --observe 3 --frames 120
 ```
 
-分别运行，等每个测试窗口自动关闭。同名文本文件会给出渲染器、帧数量、尺寸变化、疑似闪烁次数和刷新间隔。先预热一秒，再以正常节奏观察指定秒数，最后连续请求快照。不要把两阶段的帧数混在一起。加 `--steady` 可试前台稳定刷新。查看 `focused`、`minimized` 和 `paced` 计数以确认条件是否满足。应用截图无法测量显示器硬件亮度。
+上述命令仅做后台渲染检查，分别运行并等每个窗口自动关闭。需要前台证据时，请按[前台闪烁复测说明](display-check.md)加上 `--sample-window`，并核对 `valid=true`。先观察自然刷新，再连续请求截图。更新间隔与截图读回延迟属于两个不同阶段。应用截图无法测量显示器硬件亮度。
 
 ## 发布文件
 

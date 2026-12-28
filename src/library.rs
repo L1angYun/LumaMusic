@@ -1,12 +1,17 @@
 //! Local music index and on-demand artwork and lyric readers.
 
-use std::collections::{HashMap, HashSet};
+pub use luma_core::library::{
+    History, Playlist, QqBinding, QqBindingStatus, QqList, QqSong, Track, path_key,
+};
+pub use luma_core::lyrics::{Line, parse_lrc, timestamp};
+use luma_core::lyrics::{MAX_LYRICS, parse_bytes};
+
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use encoding_rs::{GB18030, UTF_16BE, UTF_16LE};
 use image::{ImageReader, Limits, RgbaImage};
 use lofty::config::{ParseOptions, ParsingMode};
 use lofty::file::{AudioFile, FileType, TaggedFile, TaggedFileExt};
@@ -23,57 +28,14 @@ pub const EXTENSIONS: &[&str] = &[
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Track {
-    pub path: PathBuf,
-    pub title: String,
-    pub artist: String,
-    pub album: String,
-    pub duration: f32,
-    pub favorite: bool,
-    pub added: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub lyric_file: Option<PathBuf>,
-    /// Positive values display a line later.
-    pub lyric_delay_ms: i32,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct QqSong {
-    pub title: String,
-    pub artist: String,
-    pub album: String,
-    pub mid: String,
-    pub duration: f32,
-}
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct QqList {
-    pub name: String,
-    pub songs: Vec<QqSong>,
-}
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Playlist {
-    pub name: String,
-    pub paths: Vec<PathBuf>,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct History {
-    pub path: PathBuf,
-    pub started: u64,
-    pub seconds: f32,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
 pub struct Library {
     pub tracks: Vec<Track>,
     pub playlists: Vec<Playlist>,
     pub qq_lists: Vec<QqList>,
     pub history: Vec<History>,
+    /// Display title and artist for remote history entries without a local track.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub remote_titles: BTreeMap<PathBuf, (String, String)>,
     pub settings: serde_json::Value,
     #[serde(skip)]
     pub source_stamp: std::cell::Cell<Option<(SystemTime, u64)>>,
@@ -234,20 +196,6 @@ impl Library {
         }
         (self.tracks.len() - old_len, list)
     }
-}
-
-pub(crate) fn path_key(path: &Path) -> String {
-    let key = path.to_string_lossy();
-    #[cfg(windows)]
-    {
-        let key = key.replace('/', "\\").to_lowercase();
-        if let Some(unc) = key.strip_prefix(r"\\?\unc\") {
-            return format!(r"\\{unc}");
-        }
-        key.strip_prefix(r"\\?\").map(str::to_owned).unwrap_or(key)
-    }
-    #[cfg(not(windows))]
-    key.into_owned()
 }
 
 /// Only exclude this player's transient files from indexing. The live decoder
@@ -469,231 +417,24 @@ pub fn cover(path: &Path, max_px: u32) -> Option<RgbaImage> {
         .find_map(|stem| local(&path.with_file_name(stem)))
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct Line {
-    /// Absolute seconds, or -1 for plain text without timestamps.
-    pub time: f32,
-    pub text: String,
-    /// Absolute syllable start times and their text, including internal spaces.
-    pub words: Vec<(f32, String)>,
-    /// Absolute end in seconds, only when specified in the source.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub end: Option<f32>,
-    /// Indexed like `words`. Empty for formats with no syllable ends.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub word_ends: Vec<Option<f32>>,
-    /// Optional TTML companion lines. They never contribute to the sung text.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub translation: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub romanization: String,
-}
-
-const MAX_LYRICS: usize = 2 * 1024 * 1024;
-
-fn decode_lyrics(bytes: &[u8]) -> String {
-    let encoding = match bytes {
-        [0xff, 0xfe, ..] | [b'[', 0, ..] => UTF_16LE,
-        [0xfe, 0xff, ..] | [0, b'[', ..] => UTF_16BE,
-        _ => match std::str::from_utf8(bytes) {
-            Ok(text) => return text.trim_start_matches('\u{feff}').to_owned(),
-            Err(_) => GB18030,
-        },
-    };
-    encoding.decode(bytes).0.into_owned()
-}
-
-// Parse decimal fractions as milliseconds before converting to the player's clock.
-fn timestamp(token: &str) -> Option<i64> {
-    fn number(value: &str) -> Option<i64> {
-        if value.len() > 6 || !value.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        value.parse().ok()
-    }
-    let (a, rest) = token.trim().split_once(':')?;
-    let mut minutes = number(a)?;
-    let (seconds, fraction) = match rest.split_once(['.', ',']) {
-        Some((clock, frac)) => {
-            if let Some((mm, ss)) = clock.split_once(':') {
-                minutes = minutes * 60 + number(mm)?;
-                (ss, frac)
-            } else {
-                (clock, frac)
-            }
-        }
-        // Some legacy players use [mm:ss:xx] instead of a decimal point.
-        None => rest.split_once(':').unwrap_or((rest, "")),
-    };
-    let seconds = number(seconds)?;
-    if seconds >= 60 {
-        return None;
-    }
-    let millis = if fraction.is_empty() {
-        0
-    } else {
-        if !fraction.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let digits = fraction.get(..fraction.len().min(3))?;
-        number(digits)? * 10_i64.pow(3 - digits.len() as u32)
-    };
-    Some((minutes * 60 + seconds) * 1000 + millis)
-}
-
-fn split_words(body: &str, start: i64) -> (String, Vec<(i64, String)>) {
-    let mut words = Vec::new();
-    let mut cursor = 0;
-    let mut time = start;
-    for (index, _) in body.match_indices('<') {
-        let tail = &body[index + 1..];
-        let Some(end) = tail.bytes().take(24).position(|b| b == b'>') else {
-            continue;
-        };
-        let token = &tail[..end];
-        let Some(next) = timestamp(token) else {
-            continue;
-        };
-        if index > cursor {
-            words.push((time, body[cursor..index].to_owned()));
-        }
-        time = next;
-        cursor = index + token.len() + 2;
-    }
-    if cursor == 0 {
-        return (body.to_owned(), words);
-    }
-    if cursor < body.len() {
-        words.push((time, body[cursor..].to_owned()));
-    }
-    (words.iter().map(|(_, word)| word.as_str()).collect(), words)
-}
-
-pub(crate) fn parse_lrc(source: &str) -> Vec<Line> {
-    let source = source.trim_matches(['\u{feff}', '\0']);
-    let lines = || {
-        source
-            .split(['\r', '\n'])
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    };
-    // A positive LRC offset advances the display, even when the tag is at the end.
-    let offset = lines()
-        .find_map(|line| {
-            let (key, value) = line.strip_prefix('[')?.strip_suffix(']')?.split_once(':')?;
-            if !key.trim().eq_ignore_ascii_case("offset") {
-                return None;
-            }
-            value.trim().parse::<i32>().ok()
-        })
-        .unwrap_or(0) as i64;
-    let seconds = |ms: i64| (ms - offset).max(0) as f32 / 1000.0;
-    let mut timed = Vec::new();
-    let mut plain = Vec::new();
-    for mut body in lines() {
-        let mut times = Vec::new();
-        while let Some((token, rest)) = body.strip_prefix('[').and_then(|s| s.split_once(']')) {
-            if let Some(ms) = timestamp(token) {
-                if times.len() < 32 {
-                    times.push(ms);
-                }
-            } else if !times.is_empty() || !token.contains(':') {
-                break;
-            }
-            body = rest.trim_start();
-        }
-        if body.is_empty() {
-            continue;
-        }
-        let Some(&first) = times.iter().min() else {
-            plain.push(Line {
-                time: -1.0,
-                text: body.into(),
-                ..Default::default()
-            });
-            continue;
-        };
-        let (text, words) = split_words(body, first);
-        if text.trim().is_empty() {
-            continue;
-        }
-        for start in times {
-            timed.push(Line {
-                time: seconds(start),
-                text: text.clone(),
-                words: words
-                    .iter()
-                    .map(|(ms, word)| (seconds(ms + start - first), word.clone()))
-                    .collect(),
-                ..Default::default()
-            });
-        }
-    }
-    if timed.is_empty() {
-        return plain;
-    }
-    timed.sort_by(|a, b| a.time.total_cmp(&b.time));
-    // Most renderers select the last matching line. Keep translations visible too.
-    let mut result: Vec<Line> = Vec::with_capacity(timed.len());
-    for line in timed {
-        if let Some(prev) = result.last_mut()
-            && line.time == prev.time
-        {
-            if prev.text != line.text {
-                prev.text.push_str(" / ");
-                prev.text.push_str(&line.text);
-                if !prev.words.is_empty() {
-                    let time = prev.words.last().map_or(prev.time, |word| word.0);
-                    prev.words.push((time, format!(" / {}", line.text)));
-                }
-            }
-        } else {
-            result.push(line);
-        }
-    }
-    result
-}
-
-/// Read same-name LRC files, then embedded ID3 USLT, MP4 or Vorbis lyrics.
-/// A missing or empty lyric source yields no lines.
+/// Parse an explicitly selected lyric sidecar. File discovery stays on this device.
 pub fn lyric_file(path: &Path) -> Vec<Line> {
     let Some(bytes) = sidecar(path, MAX_LYRICS) else {
         return vec![];
     };
-    if path
+    let ext = path
         .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("qrc"))
-    {
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            return vec![];
-        };
-        if text.contains('\0') {
-            return vec![];
-        }
-        return crate::qrc::parse(text);
-    }
-    let raw = decode_lyrics(&bytes);
-    if path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("ttml"))
-    {
-        return crate::ttml::parse(&raw);
-    }
-    if !path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("lrc"))
-        || raw.contains('\0')
-    {
-        return vec![];
-    }
-    parse_lrc(&raw)
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    parse_bytes(&bytes, &ext.to_ascii_lowercase()).unwrap_or_default()
 }
+/// Read same-name LRC files, then embedded ID3 USLT, MP4 or Vorbis lyrics.
 pub fn lyrics(path: &Path) -> Vec<Line> {
     let mut appended = path.as_os_str().to_owned();
     appended.push(".lrc");
     for candidate in [path.with_extension("lrc"), PathBuf::from(appended)] {
         if let Some(bytes) = sidecar(&candidate, MAX_LYRICS) {
-            let lines = parse_lrc(&decode_lyrics(&bytes));
+            let lines = parse_bytes(&bytes, "lrc").unwrap_or_default();
             if !lines.is_empty() {
                 return lines;
             }
@@ -734,6 +475,127 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("checks/tmp");
         fs::create_dir_all(&root).unwrap();
         tempfile::tempdir_in(root).unwrap()
+    }
+
+    #[test]
+    fn legacy_qq_rows_keep_independent_choices_through_save_and_reset() {
+        use QqBindingStatus::{Auto, Disabled, Manual};
+
+        let dir = scratch();
+        let index = dir.path().join("library.json");
+        let first = dir.path().join("原版.flac");
+        let second = dir.path().join("现场.flac");
+        fs::write(&first, b"first").unwrap();
+        fs::write(&second, b"second").unwrap();
+        let song = serde_json::json!({
+            "title": "样本", "artist": "甲", "album": "原版", "mid": "abc123", "duration": 180.5
+        });
+        let list = serde_json::json!({"name": "同名歌单", "songs": [song, song, song, song]});
+        let legacy = serde_json::json!({
+            "tracks": [{"path": first, "favorite": true}, {"path": second}],
+            "qq_lists": [list, list],
+            "history": [{"path": first, "started": 8, "seconds": 12.5}],
+            "settings": {"remember": false}
+        });
+        fs::write(&index, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let mut lib = Library::read(&index).unwrap();
+        let list = &mut lib.qq_lists[0];
+        assert_eq!(list.binding_statuses(&lib.tracks), [Auto; 4]);
+        assert_eq!(serde_json::to_value(&*list).unwrap(), legacy["qq_lists"][0]);
+        let choice = QqBinding::Manual(second.clone());
+        assert!(!list.set_binding(4, choice.clone()));
+        assert!(!list.set_binding(0, QqBinding::Manual(PathBuf::new())));
+        assert!(list.set_binding(0, choice.clone()));
+        assert!(!list.set_binding(0, choice.clone()));
+        assert!(list.set_binding(1, QqBinding::Disabled));
+        assert!(list.set_binding(2, QqBinding::Manual(first.clone())));
+        assert!(list.set_binding(2, choice.clone()));
+        assert_eq!(
+            list.binding_statuses(&lib.tracks),
+            [Manual(1), Disabled, Manual(1), Auto]
+        );
+        lib.write(&index).unwrap();
+
+        let mut saved = Library::read(&index).unwrap();
+        saved.tracks.swap(0, 1);
+        assert!(saved.tracks[1].favorite);
+        assert_eq!(saved.history[0].seconds, 12.5);
+        assert_eq!(saved.settings, legacy["settings"]);
+        assert_eq!(saved.qq_lists[1].binding_statuses(&saved.tracks), [Auto; 4]);
+        let list = &mut saved.qq_lists[0];
+        assert_eq!(list.binding(0), choice);
+        assert_eq!(
+            list.binding_statuses(&saved.tracks),
+            [Manual(0), Disabled, Manual(0), Auto]
+        );
+        for row in 0..3 {
+            assert!(list.set_binding(row, QqBinding::Auto));
+            assert!(!list.set_binding(row, QqBinding::Auto));
+        }
+        saved.write(&index).unwrap();
+        let reset = Library::read(&index).unwrap();
+        assert_eq!(
+            serde_json::to_value(&reset.qq_lists).unwrap(),
+            legacy["qq_lists"]
+        );
+    }
+
+    #[test]
+    fn missing_qq_recording_stays_reserved_until_restored_or_explicitly_changed() {
+        use QqBindingStatus::{Auto, Manual, Missing};
+
+        let dir = scratch();
+        let original = dir.path().join("take.wav");
+        let moved = dir.path().join("moved.wav");
+        fs::write(&original, b"fixture").unwrap();
+        let mut list = QqList::new(
+            String::new(),
+            vec![QqSong {
+                title: "无标识歌曲".into(),
+                ..Default::default()
+            }],
+        );
+        let chosen = if cfg!(windows) {
+            original.with_file_name("TAKE.WAV")
+        } else {
+            original.clone()
+        };
+        let choice = QqBinding::Manual(chosen);
+        assert!(list.set_binding(0, choice.clone()));
+        let mut tracks = [Track {
+            path: original.clone(),
+            title: list.songs[0].title.clone(),
+            ..Default::default()
+        }];
+        assert_eq!(list.binding_statuses(&tracks), [Manual(0)]);
+        fs::rename(&original, &moved).unwrap();
+        assert_eq!(list.binding_statuses(&tracks), [Missing]);
+        tracks[0].path = moved.clone();
+        assert_eq!(list.binding_statuses(&tracks), [Missing]);
+        assert_eq!(list.binding(0), choice);
+        fs::rename(&moved, &original).unwrap();
+        assert_eq!(list.binding_statuses(&[]), [Missing]);
+        tracks[0].path = original;
+        assert_eq!(list.binding_statuses(&tracks), [Manual(0)]);
+        list.songs[0].title = "已替换的来源行".into();
+        assert_eq!(list.binding(0), QqBinding::Auto);
+        assert_eq!(list.binding_statuses(&tracks), [Auto]);
+    }
+
+    #[test]
+    fn remote_history_labels_are_optional_in_legacy_indexes() {
+        let mut lib: Library = serde_json::from_str(r#"{"history":[]}"#).unwrap();
+        assert!(lib.remote_titles.is_empty());
+        assert!(
+            serde_json::to_value(&lib)
+                .unwrap()
+                .get("remote_titles")
+                .is_none()
+        );
+        lib.remote_titles
+            .insert("remote-1".into(), ("样本".into(), "甲".into()));
+        let saved: Library = serde_json::from_slice(&serde_json::to_vec(&lib).unwrap()).unwrap();
+        assert_eq!(saved.remote_titles, lib.remote_titles);
     }
 
     #[test]
@@ -822,13 +684,13 @@ mod tests {
     #[test]
     fn decodes_chinese_sidecars_and_untimed_text() {
         let source = "[ti:测试]\r\n[00:02.5]第一句\r\n[00:04.025]第二句";
-        let gbk = GB18030.encode(source).0;
+        let gbk = encoding_rs::GB18030.encode(source).0;
         let utf16: Vec<_> = format!("\u{feff}{source}")
             .encode_utf16()
             .flat_map(u16::to_le_bytes)
             .collect();
         for bytes in [source.as_bytes(), &gbk, &utf16] {
-            let lines = parse_lrc(&decode_lyrics(bytes));
+            let lines = parse_bytes(bytes, "lrc").unwrap();
             assert_eq!(lines.len(), 2);
             assert_eq!(lines[0].text, "第一句");
             assert_eq!(lines[0].time, 2.5);
@@ -936,6 +798,7 @@ mod tests {
             path: song.clone(),
             started: now(),
             seconds: 0.75,
+            continuation: false,
         });
         library.settings["volume"] = serde_json::json!(0.5);
         library.write(&index).unwrap();

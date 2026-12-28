@@ -3,7 +3,7 @@
 struct Params {
     frame: vec4f,       // width, height, seconds, energy
     levels: vec4f,      // bass, mid, treble, beat
-    options: vec4f,     // mode, sRGB target, padding
+    options: vec4f,     // mode, sRGB target, live samples, padding
     palette: array<vec4f, 4>,
     bands: array<vec4f, 16>,
     wave: array<vec4f, 64>,
@@ -65,6 +65,7 @@ fn stroke(d: f32, width: f32) -> f32 {
 
 // Interpolate adjacent packed samples before drawing the waveform or bands.
 fn spectrum(x: f32) -> f32 {
+    if scene.options.z == 0.0 { return 0.0; }
     let n = 63.0 * sat(x);
     let a = u32(n);
     let b = min(63u, a + 1u);
@@ -73,6 +74,7 @@ fn spectrum(x: f32) -> f32 {
 }
 
 fn signal_at(x: f32) -> f32 {
+    if scene.options.z == 0.0 { return 0.0; }
     let n = 255.0 * sat(x);
     let a = u32(n);
     let b = min(255u, a + 1u);
@@ -89,19 +91,20 @@ fn flow(uv: vec2f) -> vec3f {
     var q = uv;
     let drift = 0.16 * scene.frame.z;
     q += vec2f(0.16, 0.19) * sin(4.2 * q.yx + vec2f(drift, -drift * 0.91));
-    q += vec2f(0.08, 0.13 + 0.028 * scene.levels.x)
+    // Keep the exposure steady and let the beat move the color field.
+    q += vec2f(0.08 + 0.009 * scene.frame.w, 0.13 + 0.014 * scene.levels.x)
        * cos(5.4 * q.yx + vec2f(0.63, 0.87) * drift + vec2f(0.0, 1.8));
-    q += 0.032 * sin(9.4 * q + 2.7 * q.yx - vec2f(drift));
+    q += (0.032 + 0.004 * scene.levels.w) * sin(9.4 * q + 2.7 * q.yx - vec2f(drift));
 
     let a = 0.5 + 0.5 * sin(dot(q, vec2f(4.4, -3.8)) - drift * 0.83);
     let b = 0.5 + 0.5 * cos(dot(q, vec2f(3.5, 4.3)) + drift * 0.71);
-    let shade = 0.5 + 0.5 * cos(dot(q, vec2f(5.1, 1.9)) - drift + 0.13 * scene.levels.y);
+    let shade = 0.5 + 0.5 * cos(dot(q, vec2f(5.1, 1.9)) - drift + 0.055 * scene.levels.y);
     let tint = mix(mix(scene.palette[0].rgb, scene.palette[1].rgb, a),
                    mix(scene.palette[2].rgb, scene.palette[3].rgb, a), b);
     var color = mix(tint, hue(tint), 0.39);
     let luma_weights = vec3f(0.21, 0.72, 0.07);
     color = max(vec3f(0.0), mix(vec3f(dot(color, luma_weights)), color, 1.14));
-    color *= 0.41 + 0.42 * shade + 0.05 * scene.frame.w + 0.024 * scene.levels.w;
+    color *= 0.43 + 0.42 * shade;
     color += vec3f(0.042, 0.048, 0.068) * (0.55 + 0.7 * shade);
     color *= 1.0 - 0.19 * smoothstep(0.32, 0.64, uv.x);
     let luma = dot(color, luma_weights);
@@ -228,7 +231,7 @@ fn mountains(p: vec2f, u: f32) -> vec3f {
     let glow = halo(sun_d, 0.25);
     let height = sat(1.0 - (p.y + 0.05) * 2.22);
     var c = mix(sky, mist, sq(height));
-    c += sun * (0.58 + scene.frame.w * 0.19) * glow;
+    c += sun * (0.61 + 0.08 * scene.frame.w * glow) * glow;
     c += vec3f(0.75, 0.80, 1.0) * dust(p, 40.0, 0.05)
        * smoothstep(0.11, 0.38, p.y) * (0.51 + scene.levels.z * 0.36);
     c = mix(c, sun + vec3f(0.1, 0.09, 0.07), edge(0.096 + 0.006 * scene.levels.x - sun_d));

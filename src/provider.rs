@@ -1,12 +1,15 @@
 //! Session-only access to the user's authorized OpenSubsonic library.
 //! Both apiKeyAuthentication and formPost are required to keep keys out of URLs.
+use crate::progressive;
 use serde_json::Value;
+#[cfg(test)]
+use std::path::Path;
 use std::{
     io::{self, Read, Write},
-    path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::Receiver,
     },
     time::{Duration, Instant},
 };
@@ -21,10 +24,13 @@ mod stream_cache;
 pub(crate) use stream_cache::StreamCache;
 
 const MAX_AUDIO: u64 = 512 * 1024 * 1024;
+const START_BUFFER: u64 = 32 * 1024;
 const MAX_RESULTS: usize = 100;
 const TOO_LARGE: &str = "单首歌曲不能超过 512 MiB";
 const AUTH_ERROR: &str = "请检查 API Key、访问权限和服务器的 API Key 与表单 POST 支持";
 const CANCELLED: &str = "已取消传输";
+const INCOMPLETE: &str = "未收到完整音频，请重试";
+const UNSUPPORTED: &str = "曲库返回的音频已损坏或编码不受支持";
 
 // One selection owns one transfer. Polling a snapshot never consumes an event
 // or grows an event queue while the window is minimized.
@@ -33,6 +39,7 @@ pub(crate) struct Transfer {
     cancelled: AtomicBool,
     received: AtomicU64,
     total: AtomicU64,
+    lyrics: Mutex<Option<Receiver<String>>>,
     notify: Option<Box<dyn Fn(Duration) + Send + Sync>>,
 }
 
@@ -54,6 +61,22 @@ impl Transfer {
         (received, (total > 0).then_some(total))
     }
 
+    /// Optional lyrics can arrive well before the audio ends. The UI only
+    /// polls this transfer and never waits on its network or completion path.
+    pub(crate) fn take_lyrics(&self) -> Option<String> {
+        self.check().ok()?;
+        let mut pending = self.lyrics.try_lock().ok()?;
+        let text = pending.as_ref()?.try_recv().ok()?;
+        *pending = None;
+        Some(text)
+    }
+
+    fn remaining_lyrics(&self) -> Option<String> {
+        // Remove the receiver before waiting so the UI cannot contend with us.
+        let pending = self.lyrics.lock().ok()?.take()?;
+        pending.recv_timeout(server_lyrics::WAIT).ok()
+    }
+
     fn check(&self) -> Result<(), String> {
         if self.cancelled.load(Ordering::Acquire) {
             return Err(CANCELLED.into());
@@ -71,7 +94,7 @@ struct AudioReader<'a, R> {
 impl<R: Read> Read for AudioReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         // An in-progress socket read is bounded by timeout_per_read. Never
-        // forward its bytes to the file after a cancellation.
+        // forward its bytes to the sink after a cancellation.
         self.transfer.check().map_err(io::Error::other)?;
         let n = self.stream.read(buf)?;
         self.transfer.check().map_err(io::Error::other)?;
@@ -98,9 +121,65 @@ fn transfer_error(transfer: &Transfer, error: io::Error, fallback: &str) -> Stri
     if transfer.check().is_err() {
         return CANCELLED.into();
     }
-    match error.kind() {
-        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => "音频传输超时，请重试".into(),
-        _ => fallback.into(),
+    if matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    ) || matches!(
+        error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<ureq::Error>()),
+        Some(ureq::Error::Timeout(_))
+    ) {
+        return "音频传输超时，请重试".into();
+    }
+    fallback.into()
+}
+
+struct AudioResponse<'a> {
+    stream: AudioReader<'a, ureq::BodyReader<'static>>,
+    header: [u8; 16],
+    ext: &'static str,
+    expected: Option<u64>,
+}
+
+impl AudioResponse<'_> {
+    /// The first 16 bytes have already been checked and written. Bound the
+    /// next read even for a chunked response, never publishing the extra byte.
+    fn copy_remaining(
+        mut self,
+        output: &mut impl Write,
+        mut written: impl FnMut(u64),
+    ) -> Result<(), String> {
+        let transfer = self.stream.transfer;
+        let mut total = self.header.len() as u64;
+        let mut buf = [0u8; 32 * 1024];
+        loop {
+            let limit = (MAX_AUDIO + 1 - total).min(buf.len() as u64) as usize;
+            let n = match self.stream.read(&mut buf[..limit]) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(transfer_error(transfer, e, INCOMPLETE)),
+            };
+            total += n as u64;
+            if total > MAX_AUDIO {
+                return Err(TOO_LARGE.into());
+            }
+            if self.expected.is_some_and(|n| n < total) {
+                return Err(INCOMPLETE.into());
+            }
+            transfer.check()?;
+            output
+                .write_all(&buf[..n])
+                .map_err(|e| transfer_error(transfer, e, "音频缓冲失败，请检查可用空间并重试"))?;
+            transfer.check()?;
+            written(total);
+        }
+        transfer.check()?;
+        if self.expected.is_some_and(|n| n != total) {
+            return Err(INCOMPLETE.into());
+        }
+        Ok(())
     }
 }
 
@@ -182,6 +261,12 @@ impl Server {
     pub(crate) fn for_transfer(mut self, transfer: Arc<Transfer>) -> Self {
         self.transfer = Some(transfer);
         self
+    }
+
+    /// The normalized REST base has no URL credentials, query or fragment.
+    /// The session key is stored separately and never forms part of this ID.
+    pub(crate) fn identifier(&self) -> &str {
+        self.rest.as_str()
     }
 
     // Keep response bodies, credentials and raw network errors out of user-facing messages.
@@ -305,51 +390,119 @@ impl Server {
         Ok(songs)
     }
 
-    pub(crate) fn fetch(&self, song: &Song, dir: &Path) -> Result<StreamCache, String> {
-        let body = self.request("stream.view", &[("id", &song.id), ("format", "raw")], 180)?;
+    fn open_audio<'a>(
+        &self,
+        song: &Song,
+        transfer: &'a Transfer,
+    ) -> Result<AudioResponse<'a>, String> {
+        let response = self.request("stream.view", &[("id", &song.id), ("format", "raw")], 180);
+        transfer.check()?;
+        let body = response?;
         let expected = body.content_length();
         if expected.is_some_and(|n| n > MAX_AUDIO) {
             return Err(TOO_LARGE.into());
         }
-        let transfer = self.transfer.clone().unwrap_or_default();
         transfer
             .total
             .store(expected.unwrap_or(0), Ordering::Relaxed);
         let mut stream = AudioReader {
             stream: body.into_reader(),
-            transfer: &transfer,
+            transfer,
             next_update: Instant::now(),
         };
         let mut header = [0u8; 16];
         stream
             .read_exact(&mut header)
-            .map_err(|e| transfer_error(&transfer, e, "曲库未返回完整的音频数据"))?;
+            .map_err(|e| transfer_error(transfer, e, "曲库未返回完整的音频数据"))?;
         let ext = extension(&header).ok_or("曲库没有返回支持的音频，请检查格式与播放权限")?;
+        transfer.check()?;
+        Ok(AudioResponse {
+            stream,
+            header,
+            ext,
+            expected,
+        })
+    }
+
+    /// Run on the network worker. The callback must hand the reader to a
+    /// separate decoder and return immediately so this worker can keep filling it.
+    pub(crate) fn fetch_progressive(
+        &self,
+        song: &Song,
+        ready: impl FnOnce(progressive::Reader, &'static str),
+    ) -> Result<Option<String>, String> {
+        let transfer = self.transfer.clone().unwrap_or_default();
+        let audio = self.open_audio(song, &transfer)?;
+        let ext = audio.ext.trim_start_matches('.');
+        let expected = audio.expected;
+        let (mut writer, reader) = progressive::channel(expected);
+        writer
+            .write_all(&audio.header)
+            .map_err(|e| transfer_error(&transfer, e, "无法开始缓冲音频"))?;
+        transfer.check()?;
+        let lyrics = server_lyrics::begin(self, song);
+        if let Ok(mut pending) = transfer.lyrics.lock() {
+            *pending = Some(lyrics);
+        }
+        let mut pending = Some(ready);
+        let result = audio.copy_remaining(&mut writer, |total| {
+            if total >= START_BUFFER
+                && expected != Some(total)
+                && let Some(ready) = pending.take()
+            {
+                ready(reader.clone(), ext);
+            }
+        });
+        if let Err(error) = result {
+            // A dropped, unfinished writer reports UnexpectedEof. Preserve
+            // cancellation and distinguish other failures from a short body.
+            if transfer.check().is_err() {
+                reader.cancel();
+            } else if error != INCOMPLETE {
+                writer.fail();
+            }
+            return Err(error);
+        }
+        writer
+            .finish()
+            .map_err(|e| transfer_error(&transfer, e, INCOMPLETE))?;
+        if let Some(ready) = pending {
+            // At EOF probing is safe, including a final MP4 index that needs
+            // a seek back to the audio. Keep the playback cursor at byte zero.
+            rodio::Decoder::builder()
+                .with_data(reader.clone())
+                .with_byte_len(reader.ready_bytes())
+                .with_hint(ext)
+                .build()
+                .map_err(|_| UNSUPPORTED)?;
+            transfer.check()?;
+            ready(reader, ext);
+        }
+        transfer.check()?;
+        let text = transfer.remaining_lyrics();
+        transfer.check()?;
+        Ok(text)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fetch(&self, song: &Song, dir: &Path) -> Result<StreamCache, String> {
+        let transfer = self.transfer.clone().unwrap_or_default();
+        let audio = self.open_audio(song, &transfer)?;
 
         // Do not allocate a path while connecting, waiting for headers or
         // receiving a non-audio response. Only the magic bytes choose a suffix.
-        transfer.check()?;
-        let mut cache = StreamCache::create(dir, ext)
+        let mut cache = StreamCache::create(dir, audio.ext)
             .map_err(|_| "无法创建临时音频，请检查数据目录和写入权限")?;
         cache
             .audio()
-            .write_all(&header)
+            .write_all(&audio.header)
             .map_err(|_| "无法写入临时音频文件")?;
         transfer.check()?;
         // Only fetch optional text after the destination is known to work.
         let lyrics = server_lyrics::begin(self, song);
-        let remaining = MAX_AUDIO - header.len() as u64;
-        let read = io::copy(&mut stream.take(remaining + 1), cache.audio())
-            .map_err(|e| transfer_error(&transfer, e, "获取音频失败，请检查网络和剩余磁盘空间"))?;
-        transfer.check()?;
-        if read > remaining {
-            return Err(TOO_LARGE.into());
-        }
-        if expected.is_some_and(|n| n != read + header.len() as u64) {
-            return Err("未收到完整音频，请重试".into());
-        }
+        audio.copy_remaining(cache.audio(), |_| {})?;
         let input = std::fs::File::open(cache.path()).map_err(|_| "无法读取临时音频文件")?;
-        rodio::Decoder::try_from(input).map_err(|_| "曲库返回的音频已损坏或编码不受支持")?;
+        rodio::Decoder::try_from(input).map_err(|_| UNSUPPORTED)?;
         transfer.check()?;
         let text = server_lyrics::text_if_ready(lyrics, cache.path());
         transfer.check()?;
@@ -372,12 +525,16 @@ fn extension(data: &[u8; 16]) -> Option<&'static str> {
 }
 
 #[cfg(test)]
+#[path = "provider_progress_tests.rs"]
+mod progress_tests;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use std::{
         collections::HashMap,
         io::{BufRead, BufReader},
-        net::TcpListener,
+        net::{TcpListener, TcpStream},
         thread::{self, JoinHandle},
     };
 
@@ -387,7 +544,7 @@ pub(crate) mod tests {
         tempfile::tempdir_in(root).unwrap()
     }
 
-    fn listener() -> (Server, TcpListener) {
+    pub(crate) fn listener() -> (Server, TcpListener) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let url = format!("http://{}/music/rest/", listener.local_addr().unwrap());
         (Server::new(&url, "unit+test&only").unwrap(), listener)
@@ -405,16 +562,13 @@ pub(crate) mod tests {
         (server, task)
     }
 
-    fn respond(
+    pub(super) fn request_from(
         listener: &TcpListener,
         endpoint: &str,
-        status: &str,
-        size: u64,
-        data: &[u8],
-    ) -> HashMap<String, String> {
+    ) -> (TcpStream, HashMap<String, String>) {
         listener.set_nonblocking(true).unwrap();
         let start = std::time::Instant::now();
-        let mut socket = loop {
+        let socket = loop {
             match listener.accept() {
                 Ok((socket, _)) => break socket,
                 Err(e)
@@ -453,6 +607,17 @@ pub(crate) mod tests {
         let form: HashMap<_, _> = url::form_urlencoded::parse(&params).into_owned().collect();
         assert_eq!(form["apiKey"], "unit+test&only");
         assert!(!form.contains_key("u") && !form.contains_key("p"));
+        (socket, form)
+    }
+
+    pub(crate) fn respond(
+        listener: &TcpListener,
+        endpoint: &str,
+        status: &str,
+        size: u64,
+        data: &[u8],
+    ) -> HashMap<String, String> {
+        let (mut socket, form) = request_from(listener, endpoint);
         write!(
             socket,
             "HTTP/1.1 {status}\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n"

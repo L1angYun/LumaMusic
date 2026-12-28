@@ -22,18 +22,26 @@ impl App {
                             self.finder = Some(lyric_finder::Finder::new(item, track, false));
                         }
                         qqview::Action::Import => self.import(),
+                        qqview::Action::Export(index) => self.export_qq(index),
+                        qqview::Action::Bind { list, row, choice } => {
+                            if self
+                                .lib
+                                .qq_lists
+                                .get_mut(list)
+                                .is_some_and(|p| p.set_binding(row, choice))
+                            {
+                                self.dirty = true;
+                                self.qq.library_changed();
+                            }
+                        }
                         qqview::Action::Queue { slot, tracks } => self.start_at(slot, tracks),
                         qqview::Action::Search(q) => self.qq.submit(ui.ctx(), q),
                         qqview::Action::Server(title, artist) => {
                             self.sources.search_from_qq(ui.ctx(), &title, &artist);
                             self.page = Page::Server;
                         }
-                        qqview::Action::Save(list) => {
-                            self.qq.select_list(self.lib.qq_lists.len());
-                            self.lib.qq_lists.push(list);
-                            self.dirty = true;
-                            self.say("已保存到 QQ 音乐 · 我的歌单");
-                        }
+                        qqview::Action::Save(list) => self.stage_playlist(list),
+                        qqview::Action::Refresh(id) => self.qq.stage_refresh(id),
                         qqview::Action::Remove(i) => {
                             if i < self.lib.qq_lists.len() {
                                 self.lib.qq_lists.remove(i);
@@ -54,28 +62,14 @@ impl App {
             }
             Page::Server => {
                 label(ui, x, y + 20., "个人服务器", 28., 2, FG, w);
-                let dir = library::data_dir();
-                if !dir.is_absolute() || fs::create_dir_all(&dir).is_err() {
-                    label(ui, x, y + 80., "无法创建播放器数据目录", 16., 0, DIM, w);
-                } else if let Some((s, d, path)) =
-                    self.sources
-                        .show(ui, rect(x, y + 64., w, body.height() - 68.), &dir)
+                if let Some(selection) = self
+                    .sources
+                    .show(ui, rect(x, y + 64., w, body.height() - 68.))
                 {
-                    self.engine.stop();
-                    self.current = None;
-                    self.remote = Some((
-                        Track {
-                            path,
-                            title: s.title,
-                            artist: s.artist,
-                            album: s.album,
-                            duration: s.duration,
-                            ..Default::default()
-                        },
-                        d,
-                    ));
-                    self.load_art(ui.ctx());
-                    self.play();
+                    self.accept_remote(selection);
+                }
+                if let Some((id, song)) = self.sources.take_next() {
+                    self.enqueue_remote(id, song);
                 }
             }
             Page::Report => {
@@ -318,6 +312,7 @@ impl App {
             let field = rect(x, y - 18., wide, 36.);
             ui.painter().rect_filled(field, 18., pale(17));
             draw(ui, x + 20., y, 18., S::Search, DIM);
+            let rejected = qqview::reject_key_paste(ui, Id::new("search"));
             let resp = ui.put(
                 rect(x + 38., y - 14., wide - 85., 28.),
                 TextEdit::singleline(&mut self.query)
@@ -328,7 +323,11 @@ impl App {
                     .vertical_align(Align::Center)
                     .margin(Margin::symmetric(0, 4)),
             );
-            if !self.query.is_empty() {
+            if rejected || (resp.changed() && qqview::contains_key(&self.query)) {
+                zeroize::Zeroize::zeroize(&mut self.query);
+                TextEdit::store_state(ui.ctx(), resp.id, Default::default());
+                self.say(qqview::KEY_WARNING);
+            } else if !self.query.is_empty() {
                 if icon(ui, field.right() - 20., y, 15., S::Close1, DIM, "清空搜索") {
                     self.query.clear();
                 }
@@ -525,10 +524,10 @@ impl App {
         let mut steady = self.steady || self.steady_override;
         for (i, (name, desc)) in [
             ("减少动态效果", "暂停背景流动，关闭歌词弹性动画"),
-            ("记录本地播放", "用于最近播放和本机年报，不会上传到 QQ 音乐"),
+            ("记录播放历史", "本地和个人服务器的播放记录仅用于本机统计"),
             (
                 "稳定刷新",
-                "前台曲库跟随屏幕刷新，适合亮度闪烁时开启。减少动态时暂停",
+                "前台跟随屏幕刷新，减少亮度闪烁。开启减少动态效果后暂停",
             ),
             ("播放记录", "清除最近播放和本机年报数据，保留曲库与歌单"),
         ]
@@ -610,6 +609,15 @@ impl App {
         );
         if pill(
             ui,
+            rect(r.right() - 292., y + 1., 136., 36.),
+            Some(S::Link),
+            "找回文件",
+            false,
+        ) {
+            self.find_moved();
+        }
+        if pill(
+            ui,
             rect(r.right() - 148., y + 1., 148., 36.),
             Some(S::Import),
             "批量匹配歌词",
@@ -675,9 +683,11 @@ impl App {
             || self.new_list.is_some()
             || self.delete_list.is_some()
             || self.clear_history
+            || self.updates.reviewing()
+            || self.relocation.is_some()
     }
 
-    fn remove(&mut self, i: usize) {
+    pub(super) fn remove(&mut self, i: usize) {
         self.catalog_cache.invalidate();
         self.qq.library_changed();
         let t = self.lib.tracks.remove(i);
@@ -685,10 +695,12 @@ impl App {
             p.paths.retain(|path| *path != t.path)
         }
         let occurrence = self.occurrence();
-        self.queue.retain(|j| *j != i);
-        for j in &mut self.queue {
-            if *j > i {
-                *j -= 1
+        self.queue.retain(|j| j.local() != Some(i));
+        for id in &mut self.queue {
+            if let QueueId::Local(j) = id
+                && *j > i
+            {
+                *j -= 1;
             }
         }
         self.back.clear();
@@ -699,8 +711,8 @@ impl App {
             self.history_index = None;
             self.current = self
                 .queue
-                .first()
-                .copied()
+                .iter()
+                .find_map(|entry| entry.local())
                 .or_else(|| (!self.lib.tracks.is_empty()).then_some(0));
             self.load_art(&self.ctx.clone());
             if self.current.is_none() {
@@ -711,7 +723,7 @@ impl App {
         {
             *j -= 1;
         }
-        self.back.slot = order::locate(&self.queue, self.current, occurrence);
+        self.back.slot = order::locate(&self.queue, self.active_id(), occurrence);
         self.dirty = true;
     }
     pub(super) fn overlays(&mut self, ui: &mut Ui, r: Rect) {
@@ -759,6 +771,14 @@ impl App {
                 );
             }
         }
+        if self.updates.reviewing() {
+            self.playlist_review(ui);
+            return;
+        }
+        if self.relocation.is_some() {
+            self.review_moved(ui);
+            return;
+        }
         if !self.dialog_open() {
             return;
         }
@@ -779,7 +799,13 @@ impl App {
                     ui.separator();
                     if ui.button("下一首播放").clicked() {
                         if self.current != Some(i) {
-                            order::play_next(&mut self.queue, self.current, i, &mut self.back);
+                            let current = self.active_id();
+                            order::play_next(
+                                &mut self.queue,
+                                current,
+                                QueueId::Local(i),
+                                &mut self.back,
+                            );
                             self.dirty = true;
                             self.say("已加入下一首");
                         }
@@ -891,6 +917,7 @@ impl App {
                     ui.label("清除后无法恢复本机年报数据。");
                     if ui.button("确认清除").clicked() {
                         self.lib.history.clear();
+                        self.lib.remote_titles.clear();
                         self.catalog_cache.invalidate();
                         self.history_index = None;
                         self.dirty = true;

@@ -1,7 +1,7 @@
 //! Local lyric editing and conservative, offline matching of user-selected folders.
 
 use crate::library::{self, Track};
-use encoding_rs::{Encoding, GB18030, UTF_8, UTF_16BE, UTF_16LE};
+use encoding_rs::Encoding;
 use std::{
     collections::HashMap,
     fs::{self, File, Metadata},
@@ -22,6 +22,8 @@ pub struct Batch {
     pub matches: Vec<(PathBuf, PathBuf)>,
     pub scanned: usize,
     pub invalid: usize,
+    /// Subset of invalid files with strong evidence of non-text content.
+    pub unsupported_binary: usize,
     pub ambiguous: usize,
     pub unmatched: usize,
     pub skipped: usize,
@@ -126,24 +128,9 @@ fn validate(text: &str, expected: Option<&str>) -> Result<&'static str, String> 
 }
 
 fn decode(bytes: &[u8], ext: &str) -> Result<String, String> {
-    let (enc, skip) = Encoding::for_bom(bytes).unwrap_or_else(|| {
-        let enc = match bytes {
-            [b'[', 0, ..] => UTF_16LE,
-            [0, b'[', ..] => UTF_16BE,
-            _ if std::str::from_utf8(bytes).is_ok() => UTF_8,
-            _ => GB18030,
-        };
-        (enc, 0)
-    });
-    // The player accepts only UTF-8 for plain QRC. Never try to interpret cache blobs.
-    if ext == "qrc" && enc.name() != UTF_8.name() {
-        return Err("仅支持 UTF-8 明文 QRC".into());
-    }
-    let text = enc
-        .decode_without_bom_handling_and_without_replacement(&bytes[skip..])
-        .ok_or("歌词文件编码无效")?;
+    let text = luma_core::lyrics::decode(bytes, ext)?;
     validate(&text, Some(ext))?;
-    Ok(text.into_owned())
+    Ok(text)
 }
 
 fn link(meta: &Metadata) -> bool {
@@ -168,18 +155,55 @@ fn checked_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn read_file(path: &Path, meta: &Metadata, ext: &str) -> Result<String, String> {
+#[derive(Debug)]
+enum ReadIssue {
+    UnsupportedBinary,
+    Invalid(String),
+}
+
+// Only inspect a bounded prefix of an already rejected file. Neither failure
+// to decode as UTF-8 nor an unfamiliar lyric format implies binary content.
+fn looks_binary(bytes: &[u8]) -> bool {
+    let sample = &bytes[..bytes.len().min(8192)];
+    // UTF-16 often contains many zero bytes. Leave declared encodings and
+    // plausible BOM-less UTF-16 text in the regular invalid-text bucket.
+    if Encoding::for_bom(sample).is_some()
+        || matches!(
+            sample,
+            [lead, 0, ..] | [0, lead, ..] if lead.is_ascii_graphic() || lead.is_ascii_whitespace()
+        )
+    {
+        return false;
+    }
+    let controls = sample
+        .iter()
+        .filter(|&&b| b.is_ascii_control() && !matches!(b, b'\n' | b'\r' | b'\t'))
+        .count();
+    // A stray NUL, a damaged character or a truncated line is inconclusive.
+    (controls >= 4 && controls * 20 >= sample.len())
+        || (controls >= 2 && controls * 3 >= sample.len())
+}
+
+fn read_file(path: &Path, meta: &Metadata, ext: &str) -> Result<String, ReadIssue> {
     if link(meta) || !meta.is_file() || meta.len() == 0 || meta.len() > MAX_BYTES as u64 {
-        return Err("请选择非空且不超过 2 MB 的本地歌词文件".into());
+        return Err(ReadIssue::Invalid(
+            "请选择非空且不超过 2 MB 的本地歌词文件".into(),
+        ));
     }
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     File::open(path)
         .and_then(|f| f.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes))
-        .map_err(|e| format!("无法读取歌词，{e}"))?;
+        .map_err(|e| ReadIssue::Invalid(format!("无法读取歌词，{e}")))?;
     if bytes.len() > MAX_BYTES {
-        return Err("歌词不能超过 2 MB".into());
+        return Err(ReadIssue::Invalid("歌词不能超过 2 MB".into()));
     }
-    decode(&bytes, ext)
+    decode(&bytes, ext).map_err(|message| {
+        if looks_binary(&bytes) {
+            ReadIssue::UnsupportedBinary
+        } else {
+            ReadIssue::Invalid(message)
+        }
+    })
 }
 
 /// Decode the original editable text, preserving markup, spacing and line breaks.
@@ -189,7 +213,12 @@ pub fn read(path: &Path) -> Result<String, String> {
         return Err("无法关联临时播放歌词，请选择本地歌词文件".into());
     }
     let meta = fs::symlink_metadata(path).map_err(|e| format!("无法读取歌词，{e}"))?;
-    read_file(path, &meta, ext)
+    read_file(path, &meta, ext).map_err(|issue| match issue {
+        ReadIssue::UnsupportedBinary => {
+            "文件疑似二进制数据，请选择 LRC、TTML 或 UTF-8 明文 QRC".into()
+        }
+        ReadIssue::Invalid(message) => message,
+    })
 }
 
 /// Keep the original markup, offsets and line breaks when opening an embedded
@@ -490,9 +519,15 @@ fn scan_in(folder: &Path, tracks: &[Track], data: &Path) -> Result<Batch, String
                 break 'scan;
             }
             batch.scanned += 1;
-            let Ok(text) = read_file(&path, &meta, ext) else {
-                batch.invalid += 1;
-                continue;
+            let text = match read_file(&path, &meta, ext) {
+                Ok(text) => text,
+                Err(issue) => {
+                    batch.invalid += 1;
+                    if matches!(issue, ReadIssue::UnsupportedBinary) {
+                        batch.unsupported_binary += 1;
+                    }
+                    continue;
+                }
             };
             match index.find(&path, &text) {
                 Found::None => batch.unmatched += 1,
@@ -540,6 +575,7 @@ fn scan_in(folder: &Path, tracks: &[Track], data: &Path) -> Result<Batch, String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use encoding_rs::GB18030;
 
     fn sandbox() -> tempfile::TempDir {
         let base = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -627,7 +663,96 @@ mod tests {
         assert_eq!(decode(&utf16, "lrc").unwrap(), sample);
         assert_eq!(decode(&GB18030.encode(sample).0, "lrc").unwrap(), sample);
         assert!(decode(&[0xff, 0xfe, 0xd8], "lrc").is_err());
+        assert!(decode("[00:01]甲\0乙".as_bytes(), "lrc").is_err());
         assert!(decode(&[0, 0xff, 0x80], "qrc").is_err());
+    }
+
+    #[test]
+    fn bomless_utf16_ttml_preserves_the_draft_and_still_checks_its_format() {
+        let source = "<tt>\r\n  <body><p begin=\"1s\">甲🌿乙</p></body>\r\n</tt>";
+        for bytes in [
+            source
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>(),
+            source
+                .encode_utf16()
+                .flat_map(u16::to_be_bytes)
+                .collect::<Vec<_>>(),
+        ] {
+            assert_eq!(decode(&bytes, "ttml").unwrap(), source);
+            assert!(decode(&bytes, "lrc").is_err());
+            assert!(decode(&bytes[..bytes.len() - 1], "ttml").is_err());
+        }
+    }
+
+    #[test]
+    fn binary_is_a_subset_of_invalid_even_when_nothing_matches() {
+        let dir = sandbox();
+        let folder = dir.path();
+        let tracks = [track("乙")];
+        let binary = folder.join("乙 - 甲.QRC");
+        fs::write(&binary, (0..=255u8).collect::<Vec<_>>()).unwrap();
+        fs::write(folder.join("空字节.lrc"), [0; 64]).unwrap();
+        fs::write(folder.join("混合.ttml"), [0, 0xff, 1]).unwrap();
+        let batch = scan_in(folder, &tracks, folder).unwrap();
+        assert!(batch.matches.is_empty());
+        assert_eq!(
+            (batch.scanned, batch.invalid, batch.unsupported_binary),
+            (3, 3, 3)
+        );
+        assert_eq!(batch.unmatched, 0);
+        assert!(read(&binary).unwrap_err().contains("疑似二进制"));
+
+        fs::write(folder.join("空文件.qrc"), b"").unwrap();
+        fs::write(folder.join("错扩展名.qrc"), "[00:01]歌词").unwrap();
+        fs::write(folder.join("结构错误.ttml"), "<tt>").unwrap();
+        fs::write(folder.join("坏字符.lrc"), "[00:01]歌词\0").unwrap();
+        fs::write(folder.join("截断.lrc"), [0xff, 0xfe, 0xd8]).unwrap();
+        fs::write(folder.join("乙 - 甲.lrc"), "[00:01]正常歌词").unwrap();
+        let batch = scan_in(folder, &tracks, folder).unwrap();
+        assert_eq!(
+            (batch.scanned, batch.invalid, batch.unsupported_binary),
+            (9, 8, 3)
+        );
+        assert_eq!(
+            batch.matches,
+            vec![(tracks[0].path.clone(), folder.join("乙 - 甲.lrc"))]
+        );
+    }
+
+    #[test]
+    fn supported_text_and_unsupported_text_encodings_are_not_binary() {
+        let dir = sandbox();
+        let folder = dir.path();
+        let tracks = [track("乙")];
+        let line = "[00:01]中文歌词";
+        let qrc = "[1000,300]甲(1000,300)";
+        let ttml = r#"<tt><body><p begin="1s">甲</p></body></tt>"#;
+        let utf16le: Vec<_> = line.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let utf16be: Vec<_> = format!("\u{feff}{ttml}")
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        fs::write(folder.join("乙 - 甲.qrc"), qrc).unwrap();
+        fs::write(folder.join("普通.lrc"), GB18030.encode(line).0).unwrap();
+        fs::write(folder.join("小端.lrc"), &utf16le).unwrap();
+        fs::write(folder.join("大端.ttml"), &utf16be).unwrap();
+        // QRC playback only accepts UTF-8, even for otherwise readable text.
+        fs::write(folder.join("其他编码.qrc"), GB18030.encode(qrc).0).unwrap();
+        fs::write(folder.join("小端.qrc"), utf16le).unwrap();
+        fs::write(folder.join("大端.qrc"), utf16be).unwrap();
+        fs::write(folder.join("无标记.qrc"), b"L\0i\0n\0e\0").unwrap();
+        let batch = scan_in(folder, &tracks, folder).unwrap();
+        assert_eq!(
+            (batch.scanned, batch.invalid, batch.unsupported_binary),
+            (8, 4, 0)
+        );
+        assert_eq!(batch.unmatched, 3);
+        assert_eq!(
+            batch.matches,
+            vec![(tracks[0].path.clone(), folder.join("乙 - 甲.qrc"))]
+        );
     }
 
     #[test]
@@ -653,6 +778,7 @@ mod tests {
             (batch.scanned, batch.skipped, batch.invalid, batch.unmatched),
             (5, 1, 1, 2)
         );
+        assert_eq!(batch.unsupported_binary, 1);
         fs::write(folder.join("甲 - 乙.qrc"), "[1,100]甲(1,100)").unwrap();
         let batch = scan(folder, &tracks).unwrap();
         assert!(batch.matches.is_empty());

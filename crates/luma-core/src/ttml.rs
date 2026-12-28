@@ -1,4 +1,4 @@
-use crate::library::Line;
+use crate::lyrics::Line;
 use roxmltree::{Document, Node, ParsingOptions};
 use std::collections::{HashMap, HashSet};
 
@@ -63,6 +63,15 @@ fn auxiliary(n: Node<'_, '_>) -> Option<Kind> {
         })
 }
 
+fn background(n: Node<'_, '_>) -> bool {
+    n.tag_name().name() == "span"
+        && attribute(n, "role").is_some_and(|roles| {
+            roles
+                .split_ascii_whitespace()
+                .any(|role| role.eq_ignore_ascii_case("x-bg"))
+        })
+}
+
 fn append_text(text: &mut String, s: &str) {
     if s.contains(['\n', '\r']) && s.trim().is_empty() {
         return;
@@ -78,27 +87,55 @@ fn append_text(text: &mut String, s: &str) {
     }
 }
 
+// The player renders one sung line per row. Keep a word boundary at a TTML
+// hard break without introducing a second (legacy translation) line.
+fn append_leaf(text: &mut String, n: Node<'_, '_>) {
+    if n.is_text() {
+        append_text(text, n.text().unwrap_or_default());
+    } else if n.tag_name().name() == "br" {
+        append_text(text, " ");
+    }
+}
+
 struct Note {
     kind: Kind,
     priority: u8,
     text: String,
 }
 
-impl Note {
-    fn read(kind: Kind, track: Node<'_, '_>, content: Node<'_, '_>) -> Self {
-        // The main timing comes exclusively from the paragraph. Even a
-        // word-timed transliteration is a single, unswept companion line.
-        let mut text = String::new();
-        for part in content.descendants().filter(|n| n.is_text()) {
-            append_text(&mut text, part.text().unwrap_or_default());
+// Index 0 is the lead. Subsequent slots follow x-bg spans in document order
+// within this paragraph, even if their clocks run earlier than the lead's.
+#[derive(Default)]
+struct Notes {
+    voices: Vec<Vec<Note>>,
+}
+
+impl Notes {
+    fn read(&mut self, voice: usize, kind: Kind, track: Node<'_, '_>, content: Node<'_, '_>) {
+        // Timed transliterations are unswept text. A metadata track can
+        // include a separate backing vocal in the same keyed <text>.
+        fn collect(n: Node<'_, '_>, depth: usize, mut index: usize, parts: &mut Vec<String>) {
+            if depth >= 64 {
+                return;
+            }
+            if depth > 0 && background(n) {
+                index = parts.len();
+                parts.push(String::new());
+            }
+            append_leaf(&mut parts[index], n);
+            for child in n.children() {
+                collect(child, depth + 1, index, parts);
+            }
         }
-        text.truncate(text.trim_end().len());
+        let mut parts = vec![String::new()];
+        collect(content, 0, 0, &mut parts);
         // Show one entry per role. Prefer a Chinese subtitle for this UI
         // and keep the first supplied text when languages are equivalent.
         let priority = if kind == Kind::Romanization {
             0
         } else {
-            let lang = attribute(track, "lang")
+            let lang = attribute(content, "lang")
+                .or_else(|| attribute(track, "lang"))
                 .unwrap_or_default()
                 .to_ascii_lowercase();
             let language = if lang.starts_with("zh-hans") || lang == "zh-cn" {
@@ -110,20 +147,29 @@ impl Note {
             };
             language * 2 + u8::from(track.attribute("type") != Some("replacement"))
         };
-        Self {
-            kind,
-            priority,
-            text,
+        for (i, mut text) in parts.into_iter().enumerate() {
+            text.truncate(text.trim_end().len());
+            if text.is_empty() {
+                continue;
+            }
+            if self.voices.len() <= voice + i {
+                self.voices.resize_with(voice + i + 1, Vec::new);
+            }
+            self.voices[voice + i].push(Note {
+                kind,
+                priority,
+                text,
+            });
         }
     }
 }
 
 // Match iTunesMetadata / translations (or transliterations) / track / text
 // by the exact key, independently of paragraph order and XML namespace prefix.
-fn metadata<'a>(doc: &'a Document<'_>) -> HashMap<&'a str, Vec<Note>> {
-    let mut linked: HashMap<&str, Vec<Note>> = HashMap::new();
+fn metadata<'a>(doc: &'a Document<'_>) -> HashMap<&'a str, Notes> {
+    let mut linked: HashMap<&str, Notes> = HashMap::new();
     for text in doc.descendants().filter(|n| n.tag_name().name() == "text") {
-        let Some(key) = text.attribute("for").filter(|s| !s.trim().is_empty()) else {
+        let Some(key) = attribute(text, "for").filter(|s| !s.trim().is_empty()) else {
             continue;
         };
         let Some(track) = text.parent() else { continue };
@@ -140,10 +186,7 @@ fn metadata<'a>(doc: &'a Document<'_>) -> HashMap<&'a str, Vec<Note>> {
         {
             continue;
         }
-        linked
-            .entry(key)
-            .or_default()
-            .push(Note::read(kind, track, text));
+        linked.entry(key).or_default().read(0, kind, track, text);
     }
     linked
 }
@@ -188,52 +231,85 @@ struct Mark {
 struct Row {
     text: String,
     marks: Vec<Mark>,
-    notes: Vec<Note>,
 }
 
-impl Row {
-    fn collect(&mut self, n: Node<'_, '_>, depth: usize, parent_begin: Option<f32>) {
+#[derive(Default)]
+struct Paragraph<'a, 'input> {
+    rows: Vec<(Node<'a, 'input>, Row)>,
+    notes: Notes,
+}
+
+impl<'a, 'input> Paragraph<'a, 'input> {
+    fn collect(
+        &mut self,
+        n: Node<'a, 'input>,
+        depth: usize,
+        parent_begin: Option<f32>,
+        mut voice: usize,
+    ) {
         if depth >= 64 {
             return;
         }
-        if n.is_text() {
-            append_text(&mut self.text, n.text().unwrap_or_default());
-            return;
-        }
-        if !n.is_element() {
+        if !n.is_element() || n.tag_name().name() == "br" {
+            append_leaf(&mut self.rows[voice].1.text, n);
             return;
         }
         if let Some(kind) = auxiliary(n) {
-            self.notes.push(Note::read(kind, n, n));
+            self.notes.read(voice, kind, n, n);
             return;
         }
-        let start = self.text.len();
-        let count = self.marks.len();
+        // A backing voice has its own clock. Do not append its syllables to
+        // the lead, which would make the sweep jump backwards on overlaps.
+        let root = depth == 0 || background(n);
+        if root {
+            voice = self.rows.len();
+            self.rows.push((n, Row::default()));
+        }
+        let row = &mut self.rows[voice].1;
+        let start = row.text.len();
+        let count = row.marks.len();
         let begin = match n.attribute("begin") {
             Some(s) => timestamp(s),
+            None if root => None,
             None => parent_begin,
         };
-        if n.tag_name().name() == "span"
+        let span = !root && n.tag_name().name() == "span";
+        let end = begin.filter(|_| span).and_then(|t| explicit_end(n, t));
+        if span
             && let Some(t) = begin
+            && (n.attribute("begin").is_some() || end.is_some())
         {
-            let end = explicit_end(n, t);
-            if n.attribute("begin").is_some() || end.is_some() {
-                self.marks.push(Mark {
-                    offset: start,
-                    start: t,
-                    end,
-                });
-            }
+            row.marks.push(Mark {
+                offset: start,
+                start: t,
+                end,
+            });
         }
         for child in n.children() {
-            self.collect(child, depth + 1, begin);
+            self.collect(child, depth + 1, begin, voice);
         }
-        if self.text[start..].trim().is_empty() {
-            self.marks.truncate(count);
+        let row = &mut self.rows[voice].1;
+        if row.text[start..].trim().is_empty() {
+            row.marks.truncate(count);
+        } else if let Some(end) = end
+            && row.marks.len() > count + 1
+            && let Some(last) = row.marks.last_mut()
+            && end > last.start
+        {
+            // A timed word may itself be split into syllables. The last
+            // syllable can use the wrapper's end if it lacks its own.
+            last.end.get_or_insert(end);
         }
     }
+}
 
-    fn finish(mut self, p: Node<'_, '_>) -> Option<Line> {
+impl Row {
+    fn finish(
+        mut self,
+        p: Node<'_, '_>,
+        fallback: Option<(f32, Option<f32>)>,
+        notes: Vec<Note>,
+    ) -> Option<Line> {
         self.text.truncate(self.text.trim_end().len());
         if self.text.is_empty() {
             return None;
@@ -255,17 +331,24 @@ impl Row {
         let time = p
             .attribute("begin")
             .and_then(timestamp)
-            .or_else(|| words.last().map(|w| w.0))?;
+            .or_else(|| words.last().map(|w| w.0))
+            .or_else(|| fallback.map(|(start, _)| start))?;
         if end > 0 && !words.is_empty() {
             words.push((time, self.text[..end].to_owned()));
             word_ends.push(None);
         }
         words.reverse();
         word_ends.reverse();
-        let (translation, romanization) = companions(&self.text, self.notes);
+        let (translation, romanization) = companions(&self.text, notes);
+        let end = explicit_end(p, time).or_else(|| {
+            // Only an untimed backing part needs the containing line's end.
+            fallback
+                .and_then(|(_, end)| end)
+                .filter(|&t| words.is_empty() && t > time)
+        });
         Some(Line {
             time,
-            end: explicit_end(p, time),
+            end,
             text: self.text,
             words,
             word_ends,
@@ -283,6 +366,7 @@ pub fn parse(s: &str) -> Vec<Line> {
         allow_dtd: false,
         nodes_limit: 100_000,
     };
+    let s = s.trim_start_matches('\u{feff}').trim();
     let Ok(doc) = Document::parse_with_options(s, opts) else {
         return Vec::new();
     };
@@ -296,16 +380,37 @@ pub fn parse(s: &str) -> Vec<Line> {
         }) {
             continue;
         }
-        let mut row = Row::default();
-        row.collect(p, 0, None);
-        if !row.text.trim().is_empty()
-            && let Some(key) = attribute(p, "key")
-            && let Some(notes) = linked.remove(key)
+        let mut paragraph = Paragraph::default();
+        paragraph.collect(p, 0, None, 0);
+        if paragraph
+            .rows
+            .iter()
+            .all(|(_, row)| row.text.trim().is_empty())
         {
-            row.notes.extend(notes);
+            continue;
         }
-        if let Some(line) = row.finish(p) {
-            lines.push(line);
+        let mut inline = paragraph.notes.voices.into_iter();
+        let mut keyed = attribute(p, "key")
+            .and_then(|key| linked.remove(key))
+            .unwrap_or_default()
+            .voices
+            .into_iter();
+        let mut fallback = None;
+        for (i, (root, row)) in paragraph.rows.into_iter().enumerate() {
+            let mut notes = inline.next().unwrap_or_default();
+            if let Some(extra) = keyed.next() {
+                notes.extend(extra);
+            }
+            let line = row.finish(root, fallback, notes);
+            if i == 0 {
+                // A paragraph may contain only a backing part. Its own
+                // begin/end can still anchor a completely untimed child.
+                fallback = line.as_ref().map(|l| (l.time, l.end)).or_else(|| {
+                    let time = p.attribute("begin").and_then(timestamp)?;
+                    Some((time, explicit_end(p, time)))
+                });
+            }
+            lines.extend(line);
         }
     }
     lines.sort_by(|a, b| a.time.total_cmp(&b.time));
@@ -354,6 +459,98 @@ mod tests {
         assert_eq!(first.word_ends, [Some(2.), Some(3.25)]);
         assert_eq!(first.translation, "丙丁");
         assert_eq!(first.romanization, "jia yi");
+    }
+
+    #[test]
+    fn amll_backing_vocals_keep_their_own_words_notes_and_overlapping_clocks() {
+        let v = parse(
+            r#"<tt xmlns:ttm="urn:ttm" xmlns:itunes="urn:key"><body><div>
+              <p begin="00:01.000" end="00:05.000" itunes:key="L1" ttm:agent="v1">
+                <span begin="1.1" end="2.2">甲</span>
+                <span ttm:role="x-bg" begin="1.5" end="3">
+                  <span begin="1.6" end="2">(丙</span><span begin="2" end="3">丁)</span>
+                  <span ttm:role="x-translation">背声</span>
+                  <span ttm:role="x-roman">bing ding</span>
+                </span>
+                <span begin="2.2" end="4.5">乙</span>
+                <span ttm:role="x-translation">主声</span>
+                <span ttm:role="x-roman">jia yi</span>
+              </p>
+              <p begin="2.5" end="6" ttm:agent="v2">戊</p>
+            </div></body></tt>"#,
+        );
+        assert_eq!(v.len(), 3);
+        assert_eq!((v[0].time, v[0].end), (1., Some(5.)));
+        assert_eq!(v[0].text, "甲乙");
+        assert_eq!(v[0].words, [(1.1, "甲".into()), (2.2, "乙".into())]);
+        assert_eq!(v[0].word_ends, [Some(2.2), Some(4.5)]);
+        assert_eq!(v[0].translation, "主声");
+        assert_eq!(v[0].romanization, "jia yi");
+        assert_eq!((v[1].time, v[1].end), (1.5, Some(3.)));
+        assert_eq!(v[1].text, "(丙丁)");
+        assert_eq!(v[1].words, [(1.6, "(丙".into()), (2., "丁)".into())]);
+        assert_eq!(v[1].word_ends, [Some(2.), Some(3.)]);
+        assert_eq!(v[1].translation, "背声");
+        assert_eq!(v[1].romanization, "bing ding");
+        assert_eq!((v[2].time, v[2].end), (2.5, Some(6.)));
+        assert_eq!(v[2].text, "戊");
+    }
+
+    #[test]
+    fn keyed_background_notes_follow_source_order_before_sorting() {
+        let v = parse(
+            r#"<tt xmlns:m="urn:meta"><head><metadata>
+              <translations><translation xml:lang="en">
+                <text for="L1">Lead<span m:role="x-bg">First</span><span m:role="x-bg">Second</span></text>
+                <text m:for="L1" xml:lang="zh-Hans">主<br/>声<span m:role="x-bg">和一</span><span m:role="x-bg">和二</span></text>
+              </translation></translations>
+              <transliterations><transliteration>
+                <text for="L1"><span begin="0">jia</span><br/>yi<span m:role="x-bg"><span begin="99">bing</span></span></text>
+              </transliteration></transliterations>
+            </metadata></head><body>
+              <p m:key="L1" begin="1" end="5"><span begin="1">甲</span><br/><span begin="2">乙</span>
+                <span m:role="x-bg"><span begin="3" dur="1s">丙</span></span>
+                <span m:role="x-bg"><span begin="1.25" dur="250ms">丁</span></span>
+              </p>
+            </body></tt>"#,
+        );
+        assert_eq!(v.len(), 3);
+        assert_eq!(v[0].text, "甲 乙");
+        assert_eq!(v[0].words, [(1., "甲 ".into()), (2., "乙".into())]);
+        assert_eq!(v[0].translation, "主 声");
+        assert_eq!(v[0].romanization, "jia yi");
+        assert_eq!((v[1].time, v[1].end), (1.25, None));
+        assert_eq!(v[1].text, "丁");
+        assert_eq!(v[1].translation, "和二");
+        assert!(v[1].romanization.is_empty());
+        assert_eq!(v[1].word_ends, [Some(1.5)]);
+        assert_eq!((v[2].time, v[2].end), (3., None));
+        assert_eq!(v[2].text, "丙");
+        assert_eq!(v[2].translation, "和一");
+        assert_eq!(v[2].romanization, "bing");
+        assert_eq!(v[2].word_ends, [Some(4.)]);
+    }
+
+    #[test]
+    fn untimed_backing_parts_inherit_the_paragraph_and_stay_in_order() {
+        let v = parse(
+            r#"<tt><body>
+                <p begin="1" dur="2s">甲<span role="x-bg">乙</span></p>
+                <p begin="1" end="2">丙</p>
+                <p begin="4" end="5"><span role="x-bg">丁</span></p>
+                <p><span begin="6" end="7">戊</span><span role="x-bg">己</span></p>
+            </body></tt>"#,
+        );
+        assert_eq!(v.len(), 6);
+        assert_eq!(
+            v.iter().map(|l| l.text.as_str()).collect::<String>(),
+            "甲乙丙丁戊己"
+        );
+        assert_eq!((v[1].time, v[1].end), (1., Some(3.)));
+        assert_eq!((v[2].time, v[2].end), (1., Some(2.)));
+        assert_eq!((v[3].time, v[3].end), (4., Some(5.)));
+        assert_eq!((v[5].time, v[5].end), (6., None));
+        assert!(v[5].words.is_empty());
     }
 
     #[test]
@@ -417,6 +614,24 @@ mod tests {
         assert_eq!(v[0].word_ends, [None, Some(2.5), Some(9.5)]);
         assert_eq!((v[1].time, v[1].end), (16., Some(20.)));
         assert_eq!(v[1].word_ends, [Some(18.)]);
+    }
+
+    #[test]
+    fn nested_syllables_keep_explicit_ends_and_use_their_word_end_for_the_last() {
+        let v = parse(concat!(
+            "\u{feff}  \n",
+            r#"<?xml version="1.0"?><tt><body><p begin="1">
+                <span begin="1" end="3"><span begin="1">甲</span><span begin="2">乙</span></span>
+                <span begin="3" dur="2s"><span begin="3" end="4.5">丙</span></span>
+            </p></body></tt>"#,
+        ));
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].text, "甲乙丙");
+        assert_eq!(
+            v[0].words,
+            [(1., "甲".into()), (2., "乙".into()), (3., "丙".into())]
+        );
+        assert_eq!(v[0].word_ends, [None, Some(3.), Some(4.5)]);
     }
 
     #[test]

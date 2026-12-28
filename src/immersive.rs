@@ -3,24 +3,28 @@ use super::*;
 
 const SCENES: [&str; 4] = ["流光", "弦潮", "星环", "远山"];
 
+fn player_scale(size: Vec2) -> f32 {
+    (size.y / 790.).min(size.x / 1140.).clamp(0.66, 1.42)
+}
+
 impl App {
     pub(super) fn immersive(&mut self, ui: &mut Ui, r: Rect) {
-        // A stationary clock alone still leaves the waveform and spectrum
-        // moving. Use the same neutral sample for the scene and its previews.
-        let analysis = if self.reduced {
-            audio::Analysis::default()
-        } else {
-            self.engine.analysis()
-        };
+        // The player clock still ticks while minimized. Don't lock the audio
+        // snapshot, queue a fullscreen pass or advance lyric animations then.
+        if !ui.is_rect_visible(r) || ui.input(|i| i.viewport().minimized == Some(true)) {
+            return;
+        }
+        let analysis = (!self.reduced && self.engine.is_playing()).then(|| self.engine.analysis());
+        let palette = self.fx.palette(ui.ctx(), self.palette, self.reduced);
         self.fx.paint(
             ui.painter(),
             r,
             self.mode,
             self.time,
-            self.palette,
-            &analysis,
+            palette,
+            analysis.as_ref(),
         );
-        let scale = (r.height() / 790.).min(r.width() / 1140.).clamp(0.77, 1.42);
+        let scale = player_scale(r.size());
         let mut track = self.track();
         if track.title.is_empty() {
             track.title = "尚未选择歌曲".into();
@@ -30,13 +34,21 @@ impl App {
         } else {
             self.scene_player(ui, r, scale, &track);
         }
-        self.immersive_header(ui, r, &analysis);
+        self.immersive_header(ui, r, palette, analysis.as_ref());
     }
 
-    fn immersive_header(&mut self, ui: &mut Ui, r: Rect, analysis: &audio::Analysis) {
+    fn immersive_header(
+        &mut self,
+        ui: &mut Ui,
+        r: Rect,
+        palette: [[f32; 3]; 4],
+        analysis: Option<&audio::Analysis>,
+    ) {
         let y = r.top() + 31.;
+        // Keep the invisible drag target above the cover's play/pause target.
+        let drag_height = (50. * player_scale(r.size())).min(48.);
         let drag = ui.interact(
-            rect(r.left() + 68., r.top() + 5., r.width() - 250., 48.),
+            rect(r.left() + 68., r.top() + 5., r.width() - 250., drag_height),
             ui.make_persistent_id("immersive-drag"),
             Sense::click_and_drag(),
         );
@@ -128,7 +140,7 @@ impl App {
                     let mid = row.center().y;
                     let preview = center(row.left() + 38., mid, 56., 32.);
                     self.fx
-                        .paint(ui.painter(), preview, i, self.time, self.palette, analysis);
+                        .paint(ui.painter(), preview, i, self.time, palette, analysis);
                     label(ui, row.left() + 80., mid, *name, 15., 1, FG, 65.);
                     if i == self.mode {
                         let c = pos2(row.right() - 21., mid);
@@ -207,11 +219,13 @@ impl App {
             self.toggle();
         }
 
+        // Header buttons are fixed-size even in a compact high-DPI window.
+        let inset = (57. * s).max(60.);
         let right = rect(
             r.left() + r.width() * 0.505,
-            r.top() + 57. * s,
+            r.top() + inset,
             r.width() * 0.417,
-            r.height() - 91. * s,
+            r.height() - inset - 34. * s,
         );
         // Keep the transport beneath the moving cover throughout the change
         // from a large cover to the two-column lyric layout.
@@ -269,7 +283,7 @@ impl App {
                 &self.lines,
                 crate::lyric_clock::display(position, track.lyric_delay_ms),
                 self.engine.is_playing() && scrub.is_none(),
-                self.reduced || ui.input(|i| i.viewport().minimized == Some(true)),
+                self.reduced,
             ) {
                 self.seek(crate::lyric_clock::audio(seconds, track.lyric_delay_ms));
                 ui.ctx().request_repaint();
@@ -472,13 +486,22 @@ impl App {
         self.artwork(ui, art, 8. * s);
         let x = art.right() + 16. * s;
         let meta_w = r.width() * 0.292 - (x - r.left());
-        label(ui, x, y - 13. * s, &track.title, 21. * s, 2, WHITE, meta_w);
+        label(
+            ui,
+            x,
+            y - 13. * s,
+            &track.title,
+            (21. * s).max(15.),
+            2,
+            WHITE,
+            meta_w,
+        );
         label(
             ui,
             x,
             y + 14. * s,
             &track.artist,
-            16. * s,
+            (16. * s).max(12.),
             1,
             pale(175),
             meta_w,
@@ -512,11 +535,13 @@ impl App {
             55. * s,
         );
         if self.queue_open {
+            let panel_w = (r.width() * 0.365).clamp(320., 485.);
+            let inset = (65. * s).max(60.);
             let panel = rect(
-                r.right() - margin - (r.width() * 0.365).min(485.),
-                r.top() + 65. * s,
-                (r.width() * 0.365).min(485.),
-                r.height() - 203. * s,
+                r.right() - margin - panel_w,
+                r.top() + inset,
+                panel_w,
+                r.height() - inset - 138. * s,
             );
             ui.painter()
                 .rect_filled(panel, 19., Color32::from_rgba_unmultiplied(22, 23, 32, 235));

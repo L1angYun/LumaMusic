@@ -1,5 +1,5 @@
 /target
 /dist
-/checks
+checks/
 *.log
 LumaData/

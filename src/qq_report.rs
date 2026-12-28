@@ -3,17 +3,205 @@
 //! Device selection is a request parameter. The report cannot confirm which
 //! devices were queried, so never infer a device scope from the response.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
+use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta};
+use egui::{Button, RichText, Ui, vec2};
 use serde_json::Value;
 
-use crate::qqmeta::Hit;
+use crate::{
+    design::{ACC, DIM, FG},
+    qq_assistant::Devices,
+    qqmeta::Hit,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Period {
     Day,
     Week,
     Month,
+}
+
+pub(crate) const DEVICES: [Devices; 4] = [
+    Devices::All,
+    Devices::Pc,
+    Devices::Mobile,
+    Devices::Standard,
+];
+
+pub(crate) fn device_title(device: Devices) -> &'static str {
+    match device {
+        Devices::All => "全部设备",
+        Devices::Pc => "仅 PC/Mac",
+        Devices::Mobile => "仅手机",
+        Devices::Standard => "手机与车载",
+    }
+}
+
+fn clock(seconds: u32) -> String {
+    format!(
+        "{:02}:{:02}:{:02}",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Reading {
+    time: NaiveTime,
+    pub(crate) seconds: u32,
+    previous_time: Option<NaiveTime>,
+    pub(crate) previous: Option<u32>,
+}
+
+impl Reading {
+    // Only compare returned counters. Late synchronization, multiple devices
+    // and clock changes make some differences unsuitable as listening time.
+    fn change(self) -> String {
+        let (Some(last), Some(at)) = (self.previous, self.previous_time) else {
+            return "再次点击同一范围可复查".into();
+        };
+        let elapsed = self.time - at;
+        if elapsed <= TimeDelta::zero() {
+            return "查询时间异常，暂不比较".into();
+        }
+        let Some(gain) = self.seconds.checked_sub(last) else {
+            return "累计时长减少，请稍后复查".into();
+        };
+        if self.seconds > 24 * 3600 {
+            return "累计超过 24 小时，暂不比较".into();
+        }
+        if TimeDelta::seconds(i64::from(gain)) > elapsed {
+            return "增量超过查询间隔，请稍后复查".into();
+        }
+        if gain == 0 {
+            return "与上次查询持平".into();
+        }
+        format!("较上次查询 +{}", clock(gain))
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct DayComparison {
+    pub(crate) date: Option<NaiveDate>,
+    pub(crate) readings: [Option<Reading>; DEVICES.len()],
+}
+
+impl DayComparison {
+    pub(crate) fn record(
+        &mut self,
+        day: NaiveDate,
+        time: NaiveTime,
+        device: Devices,
+        seconds: u32,
+    ) {
+        if self.date != Some(day) {
+            self.date = Some(day);
+            self.readings.fill(None);
+        }
+        if let Some(i) = DEVICES.iter().position(|&d| d == device) {
+            let last = self.readings[i];
+            self.readings[i] = Some(Reading {
+                time,
+                seconds,
+                previous_time: last.map(|r| r.time),
+                previous: last.map(|r| r.seconds),
+            });
+        }
+    }
+
+    fn reading(&self, today: NaiveDate, device: Devices) -> Option<Reading> {
+        if self.date != Some(today) {
+            return None;
+        }
+        self.readings[DEVICES.iter().position(|&d| d == device)?]
+    }
+
+    /// Return one explicitly clicked scope. Drawing a report never fetches data.
+    pub(crate) fn show(
+        &self,
+        ui: &mut Ui,
+        today: NaiveDate,
+        selected: Devices,
+        enabled: bool,
+    ) -> Option<Devices> {
+        let mut request = None;
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8., 4.);
+            ui.spacing_mut().interact_size.y = 29.;
+            let columns = if ui.available_width() >= 620. { 4 } else { 2 };
+            for row in DEVICES.chunks(columns) {
+                ui.columns(row.len(), |cells| {
+                    for (cell, &device) in cells.iter_mut().zip(row) {
+                        let name = device_title(device).trim_start_matches('仅').trim();
+                        let reading = self.reading(today, device);
+                        let total = reading.map_or_else(|| "—".into(), |r| clock(r.seconds));
+                        let color = if device == selected {
+                            ACC
+                        } else if reading.is_some() {
+                            FG
+                        } else {
+                            DIM
+                        };
+                        let label = RichText::new(format!("{name}  {total}"))
+                            .size(13.)
+                            .color(color);
+                        let response = cell.add_enabled(
+                            enabled,
+                            Button::new(label).selected(device == selected).truncate(),
+                        );
+                        if response.clicked() {
+                            request = Some(device);
+                        }
+                        response.on_hover_ui(|ui| {
+                            if let Some(r) = reading {
+                                ui.label(format!(
+                                    "最近成功查询 {} · {total}",
+                                    r.time.format("%H:%M:%S")
+                                ));
+                                if r.seconds == 0 {
+                                    ui.label("QQ 音乐报告返回了 0 秒");
+                                }
+                                if let (Some(at), Some(last)) = (r.previous_time, r.previous) {
+                                    ui.label(format!(
+                                        "上次查询 {} · {}",
+                                        at.format("%H:%M:%S"),
+                                        clock(last)
+                                    ));
+                                }
+                                ui.label(r.change());
+                            } else {
+                                ui.label(format!("{name} 暂无读数，点击查询"));
+                            }
+                        });
+                    }
+                });
+            }
+            let summary = match self.reading(today, selected) {
+                Some(r) => format!(
+                    "{} · {} {} 查询成功 · {}",
+                    today.format("%m 月 %d 日"),
+                    device_title(selected),
+                    r.time.format("%H:%M:%S"),
+                    r.change()
+                ),
+                None if self.date == Some(today) => {
+                    format!(
+                        "{} · 暂无读数，点击对应的设备范围即可查询",
+                        device_title(selected)
+                    )
+                }
+                None => "点击 PC/Mac 和手机分别查询，横线表示暂无读数".into(),
+            };
+            ui.label(
+                RichText::new(format!("{summary}  ·  各范围有重叠，请勿相加"))
+                    .size(13.)
+                    .color(DIM),
+            );
+        });
+        request
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -150,8 +338,24 @@ fn songs(entries: &[Value], counted: bool) -> Vec<Hit> {
 // the date the provider exported the data, or lexicographic string order.
 fn calendar_month(value: &Value) -> Option<(u16, u8)> {
     let s = value.as_str()?.trim();
-    if s.len() > 12 {
+    if s.len() > 48 {
         return None;
+    }
+    // Validate the whole date, including leap days. The written month belongs
+    // to the report, so converting a timestamp to UTC could move it a month.
+    if s.as_bytes().get(7) == Some(&b'-') || (s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit()))
+    {
+        let date = match s.len() {
+            8 => NaiveDate::parse_from_str(s, "%Y%m%d").ok()?,
+            10 => NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()?,
+            _ => DateTime::parse_from_rfc3339(s)
+                .map(|v| v.date_naive())
+                .or_else(|_| {
+                    NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f").map(|v| v.date())
+                })
+                .ok()?,
+        };
+        return (date.year() > 0).then_some((date.year() as u16, date.month() as u8));
     }
     let (year, month) = if s.len() == 6 && s.bytes().all(|b| b.is_ascii_digit()) {
         s.split_at(4)
@@ -174,53 +378,126 @@ fn calendar_month(value: &Value) -> Option<(u16, u8)> {
     (year > 0 && (1..=12).contains(&month)).then_some((year, month))
 }
 
-fn month(data: &Value) -> Result<Report, String> {
-    let details = items(&data["monthDetailList"]);
-    let (date, detail, count) = details
-        .iter()
-        .filter_map(|d| {
-            Some((
-                calendar_month(&d["dataTime"])?,
-                d,
-                listen_count(&d["listenCount"])?,
-            ))
-        })
-        .max_by_key(|(date, _, _)| *date)
-        .ok_or_else(|| "QQ 音乐暂未提供有效的月度听歌明细".to_owned())?;
-    // Unlike songListen and topSong, monthDetailList[].songs has no documented
-    // unit for sum. Keep its tracks in the service's order without a count.
-    let mut tracks = songs(items(&detail["songs"]), false);
-    if tracks.is_empty() {
-        let tops = items(&data["topDataList"]);
-        for top in tops
-            .iter()
-            .filter(|top| calendar_month(&top["month"]) == Some(date))
-        {
-            tracks = songs(items(&top["topSong"]), true);
-            if !tracks.is_empty() {
-                break;
-            }
+#[derive(Default)]
+struct MonthSummary {
+    count: Option<i64>,
+    tracks: Vec<Hit>,
+    highlight: Option<String>,
+    exported: Option<String>,
+}
+
+impl MonthSummary {
+    fn has_data(&self) -> bool {
+        self.count.is_some() || !self.tracks.is_empty() || self.highlight.is_some()
+    }
+
+    fn add_songs(&mut self, entries: &[Value], counted: bool) {
+        if self.tracks.is_empty() {
+            self.tracks = songs(entries, counted);
         }
-        // An undated summary can only be associated with a single month.
-        if tracks.is_empty() && details.len() == 1 && tops.is_empty() {
-            tracks = songs(items(&data["topSong"]), true);
+        // A title without a usable song MID is still useful as plain text.
+        if self.tracks.is_empty() && self.highlight.is_none() {
+            let title = if counted {
+                "常听歌曲"
+            } else {
+                "听过的歌"
+            };
+            self.highlight = entries
+                .iter()
+                .find_map(|entry| text(&entry["songName"]))
+                .map(|name| format!("{title}《{name}》"))
+                .or_else(|| {
+                    entries
+                        .iter()
+                        .find_map(|entry| text(&entry["singerName"]))
+                        .map(|name| format!("演唱者 {name}"))
+                });
         }
     }
-    let secondary = text(&detail["exportTime"])
-        .filter(|s| {
-            s.len() <= 64
-                && s.bytes().any(|b| b.is_ascii_digit())
-                && s.chars()
-                    .all(|c| c.is_ascii_digit() || "-/:. +TZ年月日时分秒".contains(c))
-        })
-        .map(|s| format!("报告导出时间 {s}"))
-        .unwrap_or_default();
+
+    fn add_top(&mut self, top: &Value) {
+        self.add_songs(items(&top["topSong"]), true);
+        if self.highlight.is_none() {
+            self.highlight = items(&top["topSinger"])
+                .iter()
+                .find_map(|v| text(&v["singerName"]))
+                .map(|name| format!("常听歌手 {name}"));
+        }
+    }
+
+    fn add_top_data(&mut self, top: &Value) {
+        self.add_top(top);
+        if self.highlight.is_none() {
+            self.highlight = text(&top["favSongName"])
+                .map(|name| format!("最爱歌曲《{name}》"))
+                .or_else(|| {
+                    text(&top["favSingerName"]).map(|name| format!("最爱歌曲的歌手 {name}"))
+                })
+                .or_else(|| {
+                    text(&top["repeatSong"]["songName"]).map(|name| format!("循环最多《{name}》"))
+                })
+                .or_else(|| {
+                    text(&top["midnightSong"]["songName"]).map(|name| format!("深夜单曲《{name}》"))
+                });
+        }
+    }
+}
+
+fn month(data: &Value) -> Result<Report, String> {
+    let mut months = BTreeMap::<_, MonthSummary>::new();
+    for detail in items(&data["monthDetailList"]) {
+        let Some(date) = calendar_month(&detail["dataTime"]) else {
+            continue;
+        };
+        let summary = months.entry(date).or_default();
+        summary.count = summary
+            .count
+            .or_else(|| listen_count(&detail["listenCount"]));
+        // monthDetailList[].songs has no documented unit for sum.
+        summary.add_songs(items(&detail["songs"]), false);
+        if summary.exported.is_none() {
+            summary.exported = text(&detail["exportTime"])
+                .filter(|s| {
+                    s.len() <= 64
+                        && s.bytes().any(|b| b.is_ascii_digit())
+                        && s.chars()
+                            .all(|c| c.is_ascii_digit() || "-/:. +TZ年月日时分秒".contains(c))
+                })
+                .map(|s| format!("报告导出时间 {s}"));
+        }
+    }
+    // A top-level summary never identifies a calendar month, even when the
+    // response contains a single dated detail. Keep it as a separate fallback.
+    let mut undated = MonthSummary::default();
+    undated.add_top(data);
+    for top in items(&data["topDataList"]) {
+        if let Some(date) = calendar_month(&top["month"]) {
+            months.entry(date).or_default().add_top_data(top);
+        } else if !undated.has_data() {
+            undated.add_top_data(top);
+        }
+    }
+    let (heading, summary) = match months.into_iter().rfind(|(_, summary)| summary.has_data()) {
+        Some(((year, month), summary)) => (format!("{year} 年 {month} 月 · 听歌月报"), summary),
+        None if undated.has_data() => ("听歌月报 · 未标明月份".into(), undated),
+        None => return Err("QQ 音乐暂未提供有效的月度听歌数据".into()),
+    };
+    // Neither top-song counts nor individual artist durations are a total.
+    let primary = match summary.count {
+        Some(count) => format!("当月听歌 {count} 次，未提供总时长"),
+        None => "未提供听歌总时长和总次数".into(),
+    };
     Ok(Report {
         day_seconds: None,
-        heading: format!("{} 年 {} 月 · 听歌月报", date.0, date.1),
-        primary: format!("当月听歌 {count} 次"),
-        secondary,
-        songs: tracks,
+        heading,
+        primary,
+        secondary: summary
+            .highlight
+            .into_iter()
+            .chain(summary.exported)
+            .collect::<Vec<_>>()
+            .join(" · "),
+        songs: summary.tracks,
     })
 }
 
@@ -228,6 +505,141 @@ fn month(data: &Value) -> Result<Report, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn comparisons_use_the_last_success_in_the_same_day_and_scope_only() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+        let at = NaiveTime::from_hms_opt(19, 0, 0).unwrap();
+        let mut day = DayComparison::default();
+        day.record(today, at, Devices::Pc, 0);
+        assert!(day.reading(today, Devices::Mobile).is_none());
+        assert_eq!(day.reading(today, Devices::Pc).unwrap().seconds, 0);
+        day.record(today, at, Devices::Mobile, 42);
+        day.record(today, at, Devices::Standard, 180);
+        day.record(today, at, Devices::All, 200);
+        day.record(today, at + TimeDelta::minutes(2), Devices::Pc, 65);
+        let pc = day.reading(today, Devices::Pc).unwrap();
+        assert_eq!(pc.change(), "较上次查询 +00:01:05");
+        assert_eq!(pc.previous_time, Some(at));
+        assert_eq!(day.reading(today, Devices::Mobile).unwrap().seconds, 42);
+        assert_eq!(day.reading(today, Devices::Standard).unwrap().seconds, 180);
+        assert_eq!(day.reading(today, Devices::All).unwrap().seconds, 200);
+        day.record(today, at + TimeDelta::minutes(3), Devices::Pc, 65);
+        assert_eq!(
+            day.reading(today, Devices::Pc).unwrap().change(),
+            "与上次查询持平"
+        );
+        let tomorrow = today.succ_opt().unwrap();
+        assert!(day.reading(tomorrow, Devices::Pc).is_none());
+        day.record(tomorrow, NaiveTime::MIN, Devices::Pc, 0);
+        assert_eq!(day.reading(tomorrow, Devices::Pc).unwrap().previous, None);
+        assert!(day.reading(tomorrow, Devices::All).is_none());
+    }
+
+    #[test]
+    fn questionable_changes_keep_the_source_counter_without_claiming_playtime() {
+        let today = NaiveDate::from_ymd_opt(2026, 10, 4).unwrap();
+        let at = NaiveTime::from_hms_opt(12, 0, 0).unwrap();
+        for (last, seconds, interval, reason) in [
+            (10, 9, 60, "累计时长减少"),
+            (0, 120, 8, "增量超过查询间隔"),
+            (86_399, 86_401, 10, "累计超过 24 小时"),
+            (20, 21, -1, "查询时间异常"),
+            (20, 21, 0, "查询时间异常"),
+        ] {
+            let mut day = DayComparison::default();
+            day.record(today, at, Devices::Pc, last);
+            day.record(
+                today,
+                at + TimeDelta::seconds(interval),
+                Devices::Pc,
+                seconds,
+            );
+            let r = day.reading(today, Devices::Pc).unwrap();
+            assert_eq!(r.seconds, seconds);
+            assert!(r.change().contains(reason));
+            assert!(!r.change().contains('+'));
+        }
+    }
+
+    #[test]
+    fn compact_day_view_shows_timestamps_and_requires_a_click_to_recheck() {
+        use egui::{CentralPanel, Context, Event, Frame, PointerButton, RawInput, Rect, Shape};
+        let today = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+        let at = NaiveTime::from_hms_opt(19, 10, 0).unwrap();
+        let mut day = DayComparison::default();
+        day.record(today, at, Devices::Pc, 0);
+        day.record(today, at + TimeDelta::minutes(1), Devices::Pc, 32);
+        day.record(today, at, Devices::Mobile, 0);
+        day.record(today, at, Devices::Standard, 3811);
+        let ctx = Context::default();
+        crate::design::setup(&ctx);
+        let area = Rect::from_min_size(egui::Pos2::ZERO, vec2(658., 58.));
+        let render = |events, enabled| {
+            let mut request = None;
+            let out = ctx.run(
+                RawInput {
+                    screen_rect: Some(area),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        request = day.show(ui, today, Devices::Pc, enabled);
+                    });
+                },
+            );
+            (request, out)
+        };
+        let (request, out) = render(vec![], true);
+        assert_eq!(request, None);
+        let mut labels = Vec::new();
+        for clipped in out.shapes {
+            if let Shape::Text(t) = clipped.shape {
+                let bounds = t.visual_bounding_rect();
+                assert!(area.expand(2.).contains_rect(bounds), "{bounds:?}");
+                labels.push((t.galley.text().to_owned(), bounds.center()));
+            }
+        }
+        for text in [
+            "全部设备  —",
+            "手机  00:00:00",
+            "手机与车载  01:03:31",
+            "19:11:00",
+            "+00:00:32",
+            "请勿相加",
+        ] {
+            assert!(
+                labels.iter().any(|(label, _)| label.contains(text)),
+                "{labels:?}"
+            );
+        }
+        let pos = labels
+            .iter()
+            .find(|(text, _)| text == "PC/Mac  00:00:32")
+            .unwrap()
+            .1;
+        let click = || {
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                },
+            ]
+        };
+        assert_eq!(render(click(), true).0, Some(Devices::Pc));
+        assert_eq!(render(vec![], false).0, None);
+        assert_eq!(render(click(), false).0, None);
+    }
 
     #[test]
     fn zero_duration_is_distinct_from_no_report() {
@@ -324,7 +736,7 @@ mod tests {
         ]}});
         let r = parse(&v, Period::Month).unwrap();
         assert!(r.heading.contains("2026 年 10 月"));
-        assert_eq!(r.primary, "当月听歌 0 次");
+        assert_eq!(r.primary, "当月听歌 0 次，未提供总时长");
         assert!(r.secondary.contains("2026-11-01 09:00"));
         assert_eq!(r.songs[0].title, "甲");
         assert!(r.songs[0].album.is_empty());
@@ -339,7 +751,7 @@ mod tests {
             Period::Month,
         )
         .unwrap();
-        assert_eq!(report.primary, "当月听歌 9007199254740993 次");
+        assert_eq!(report.primary, "当月听歌 9007199254740993 次，未提供总时长");
         assert!(report.secondary.is_empty());
         assert!(!report.heading.contains("全设备"));
         assert_eq!(listen_count(&json!("9223372036854775808")), None);
@@ -363,8 +775,120 @@ mod tests {
             json!({}),
             json!({"monthDetailList":[]}),
             json!({"monthDetailList":[{"dataTime":"2026-01","listenCount":-1}]}),
+            json!({"monthDetailList":[{"dataTime":"2026-01","exportTime":"2026-02-01"}]}),
+            json!({"topDataList":[{"month":"202601","selectType":1,"topSong":[]}]}),
+            json!({"topSong":[{"songMid":"B2","sum":8}],"topSinger":[{"singerName":" "}]}),
         ] {
             assert!(parse(&json!({"monthData":value}), Period::Month).is_err());
+        }
+    }
+
+    #[test]
+    fn monthly_iso_dates_use_the_calendar_month_as_written() {
+        for date in [
+            "2024-02-29",
+            "20240229",
+            "2024-02-01T00:01:00+08:00",
+            "2024-02-29T23:00:00",
+        ] {
+            assert_eq!(calendar_month(&json!(date)), Some((2024, 2)), "{date}");
+        }
+        for date in [
+            "2026-02-29",
+            "2026-13-01",
+            "2024-02-01junk",
+            "2024-01-30T26:00:00Z",
+        ] {
+            assert_eq!(calendar_month(&json!(date)), None, "{date}");
+        }
+        let report = parse(
+            &json!({"monthData":{
+                "monthDetailList":[{"dataTime":"2024-02-29","listenCount":"16"}],
+                "topDataList":[{"month":"202402","topSong":[{"songMid":"T1","songName":"同月"}]}]
+            }}),
+            Period::Month,
+        )
+        .unwrap();
+        assert!(report.heading.contains("2024 年 2 月"));
+        assert!(report.primary.contains("16 次"));
+        assert_eq!(report.songs[0].title, "同月");
+    }
+
+    #[test]
+    fn standalone_month_summaries_do_not_imply_totals_or_a_date() {
+        for value in [
+            json!({"topSong":[{"songMid":"A1","songName":"甲","sum":5}]}),
+            json!({"topDataList":[{"topSong":[{"songMid":"A1","songName":"甲","sum":5}]}]}),
+        ] {
+            let r = parse(&json!({"monthData":value}), Period::Month).unwrap();
+            assert!(r.heading.contains("未标明月份"));
+            assert_eq!(r.primary, "未提供听歌总时长和总次数");
+            assert_eq!(r.songs[0].album, "5 次");
+            assert!(r.day_seconds.is_none());
+        }
+        let r = parse(
+            &json!({"monthData":{
+                "monthDetailList":[{"dataTime":"202603","listenCount":18}],
+                "topSong":[{"songMid":"A1","songName":"未标月份"}]
+            }}),
+            Period::Month,
+        )
+        .unwrap();
+        assert!(r.heading.contains("2026 年 3 月"));
+        assert!(r.songs.is_empty());
+        assert!(!r.secondary.contains("未标月份"));
+    }
+
+    #[test]
+    fn newest_monthly_highlights_do_not_borrow_an_older_total() {
+        let r = parse(
+            &json!({"monthData":{
+                "monthDetailList":[{"dataTime":"202603","listenCount":870}],
+                "topDataList":[
+                    {"month":"202606","topSong":[]},
+                    {"month":"202605","topSong":[{"songMid":"B2","songName":"乙","sum":0}],
+                     "topSinger":[{"singerName":"丙","sum":200}]},
+                    {"month":"202604","topSong":[{"songMid":"A1","songName":"甲"}]}
+                ]
+            }}),
+            Period::Month,
+        )
+        .unwrap();
+        assert!(r.heading.contains("2026 年 5 月"));
+        assert_eq!(r.primary, "未提供听歌总时长和总次数");
+        assert_eq!(r.secondary, "常听歌手 丙");
+        assert_eq!(r.songs[0].title, "乙");
+        assert_eq!(r.songs[0].album, "0 次");
+    }
+
+    #[test]
+    fn monthly_names_can_be_shown_without_creating_an_unverified_song_link() {
+        for (value, expected) in [
+            (
+                json!({"topSong":[{"songName":"无链接"}]}),
+                "常听歌曲《无链接》",
+            ),
+            (
+                json!({"topDataList":[{"month":"2026-01","favSongName":"甲"}]}),
+                "最爱歌曲《甲》",
+            ),
+            (
+                json!({"topSinger":[{"singerName":"乙","sum":21}]}),
+                "常听歌手 乙",
+            ),
+            (
+                json!({"topDataList":[{"month":"2026-02","topSong":[{"singerName":"丁"}]}]}),
+                "演唱者 丁",
+            ),
+            (
+                json!({"monthDetailList":[{"dataTime":"2026-01","songs":[{"songName":"丙","sum":3}]}]}),
+                "听过的歌《丙》",
+            ),
+        ] {
+            let r = parse(&json!({"monthData":value}), Period::Month).unwrap();
+            assert_eq!(r.secondary, expected);
+            assert_eq!(r.primary, "未提供听歌总时长和总次数");
+            assert!(r.songs.is_empty());
         }
     }
 }

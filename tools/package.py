@@ -6,6 +6,7 @@ A new output directory is required. The user's installation is never traversed.
 import argparse
 from hashlib import sha256
 from io import BytesIO
+import json
 import os
 from pathlib import Path, PurePosixPath
 import subprocess
@@ -26,9 +27,19 @@ def git(root, *args):
     return subprocess.check_output(["git", *args], cwd=root)
 
 
+def check_checkout(head, vendor):
+    for repo, commit in ((ROOT, head), (VENDOR, vendor)):
+        if git(repo, "rev-parse", "HEAD").strip().decode() != commit:
+            raise SystemExit(f"Expected {repo.name} at {commit}")
+        if git(repo, "status", "--porcelain", "--untracked-files=normal",
+               "--ignore-submodules=none"):
+            raise SystemExit(f"Commit or save changes before packaging {repo.name}")
+
+
 def source_entries(repo, commit, prefix):
     # Read the commit, never the working directory, to exclude local data.
-    data = git(repo, "archive", "--format=zip", commit)
+    data = git(repo, "-c", "core.autocrlf=false", "-c", "core.eol=lf",
+               "archive", "--format=zip", commit)
     with ZipFile(BytesIO(data)) as archive:
         for f in archive.infolist():
             if f.is_dir():
@@ -40,6 +51,30 @@ def source_entries(repo, commit, prefix):
                     or rel.suffix.lower() in {".apk", ".exe", ".key", ".pfx", ".mp3", ".flac"}):
                 raise ValueError(f"Unexpected source entry {rel}")
             yield prefix + f.filename, archive.read(f)
+
+
+def release_binary(env):
+    # Cargo configuration may redirect a build into a target-specific folder.
+    # Never pick up a stale executable left over from a different invocation.
+    target = ROOT / "target"
+    messages = subprocess.check_output(
+        ["cargo", "build", "--locked", "--offline", "--release",
+         "--package", notices.APP, "--bin", notices.APP,
+         "--target-dir", str(target), "--message-format=json-render-diagnostics"],
+        cwd=ROOT, env=env, encoding="utf-8",
+    )
+    executables = []
+    for line in messages.splitlines():
+        event = json.loads(line)
+        if (event.get("reason") == "compiler-artifact"
+                and event["target"]["name"] == notices.APP and event.get("executable")):
+            executables.append(Path(event["executable"]))
+    if len(executables) != 1 or executables[0] not in {
+        target / "release/luma-music.exe",
+        target / notices.TARGET / "release/luma-music.exe",
+    }:
+        raise ValueError(f"Unexpected Cargo release executable(s): {executables}")
+    return executables[0].read_bytes()
 
 
 def package(file, entries, timestamp):
@@ -68,15 +103,30 @@ def main():
     output = parser.parse_args().output.resolve()
     if output.exists():
         raise SystemExit("Choose a new output directory")
-    for repo in (ROOT, VENDOR):
-        if git(repo, "status", "--porcelain"):
-            raise SystemExit(f"Commit or save changes before packaging {repo.name}")
     head = git(ROOT, "rev-parse", "HEAD").strip().decode()
     vendor = git(ROOT, "rev-parse", f"{head}:vendor/miuix").strip().decode()
-    if git(VENDOR, "rev-parse", "HEAD").strip().decode() != vendor:
-        raise SystemExit("The miuix submodule is at the wrong revision")
+    check_checkout(head, vendor)
     timestamp = gmtime(int(git(ROOT, "log", "-1", "--format=%ct", head)))[:6]
     version = tomllib.loads(git(ROOT, "show", f"{head}:Cargo.toml").decode())["package"]["version"]
+    name = f"LumaMusic-{version}"
+    source = list(source_entries(ROOT, head, f"{name}/"))
+    source.extend(source_entries(VENDOR, vendor, f"{name}/vendor/miuix/"))
+    files = dict(source)
+    for required in ("Cargo.lock", *notices.FIRST_PARTY.values(), "LICENSE",
+                     "README.md", "src/main.rs", "crates/luma-core/src/lib.rs",
+                     "crates/luma-core/src/qm_catalog.rs", notices.QM_NOTICE, "tools/notices.py",
+                     "tools/package.py", "tools/licenses/MPL-2.0.txt",
+                     "vendor/miuix/Cargo.toml", "vendor/miuix/src/lib.rs",
+                     "vendor/miuix/LICENSE", "vendor/miuix/NOTICE",
+                     "vendor/miuix/licenses/Apache-2.0.txt"):
+        if not files.get(f"{name}/{required}"):
+            raise ValueError(f"Missing source entry {required}")
+    license_file = files[f"{name}/LICENSE"]
+    if (b"GNU GENERAL PUBLIC LICENSE" not in license_file
+            or b"Version 3, 29 June 2007" not in license_file
+            or b"END OF TERMS AND CONDITIONS" not in license_file):
+        raise ValueError("Missing or incomplete GPL v3 license text")
+    qm_notice = files[f"{name}/{notices.QM_NOTICE}"].decode("utf-8-sig").rstrip("\r\n")
     # Keep local checkout names out of diagnostic strings in shipped builds.
     # A caller supplying their own toolchain flags controls remapping.
     env = os.environ.copy()
@@ -87,27 +137,19 @@ def main():
             target_flags = f"{option}_x86_64_pc_windows_msvc"
             if option not in env and target_flags not in env:
                 env[target_flags] = f"/experimental:deterministic /pathmap:{ROOT}=."
-    subprocess.run(["cargo", "build", "--locked", "--offline", "--release",
-                    "--target-dir", str(ROOT / "target")], cwd=ROOT, check=True, env=env)
-    license_text, count, _, _, missing = notices.generate()
+    executable = release_binary(env)
+    license_text, count, _, _, missing = notices.generate(qm_notice=qm_notice)
     if missing:
         raise SystemExit(f"Missing third-party notices: {missing}")
     binary = {
-        "LumaMusic.exe": (ROOT / "target/release/luma-music.exe").read_bytes(),
-        "README.md": git(ROOT, "show", f"{head}:README.md"),
-        "LICENSE": git(ROOT, "show", f"{head}:LICENSE"),
+        "LumaMusic.exe": executable,
+        "README.md": files[f"{name}/README.md"],
+        "LICENSE": license_file,
         "THIRD_PARTY_NOTICES.txt": license_text.encode("utf-8"),
     }
     if set(binary) != BINARY_FILES or not binary["LumaMusic.exe"].startswith(b"MZ"):
         raise ValueError("Unexpected binary release data")
-    name = f"LumaMusic-{version}"
-    source = list(source_entries(ROOT, head, f"{name}/"))
-    source.extend(source_entries(VENDOR, vendor, f"{name}/vendor/miuix/"))
-    files = {entry for entry, _ in source}
-    for required in ("Cargo.lock", "Cargo.toml", "LICENSE", "src/main.rs",
-                     "vendor/miuix/Cargo.toml", "vendor/miuix/src/lib.rs"):
-        if f"{name}/{required}" not in files:
-            raise ValueError(f"Missing source entry {required}")
+    check_checkout(head, vendor)
     output.mkdir(parents=True)
     sums = []
     for suffix, entries in [("windows-x64", binary.items()), ("source", source)]:

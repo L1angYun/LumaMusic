@@ -15,6 +15,12 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = "x86_64-pc-windows-msvc"
+APP = "luma-music"
+FIRST_PARTY = {
+    APP: "Cargo.toml",
+    "luma-core": "crates/luma-core/Cargo.toml",
+}
+QM_NOTICE = "docs/qm-api-notices.md"
 NOTICE = re.compile(
     r"(^|[-_.])(unlicen[cs]e|licen[cs]es?|notices?|copyright|copying|"
     r"patents|attribution|authors|ofl|ufl)([-_.]|$)", re.I
@@ -34,24 +40,44 @@ def dependencies():
     # select the actual default-feature graph, including proc macros and builders.
     metadata = json.loads(cargo("metadata", "--format-version", "1",
                                 "--filter-platform", TARGET))
+    members = set(metadata["workspace_members"])
     index = {}
     for package in metadata["packages"]:
         key = (package["name"], package["version"])
-        if key in index:
-            raise ValueError(f"Ambiguous package sources for {key}")
-        index[key] = package
+        # An unrelated workspace member may introduce other sources. Fail
+        # closed only if a package in the selected tree cannot be identified.
+        index[key] = package if key not in index else None
 
-    tree = cargo("tree", "--target", TARGET, "--edges", "normal,build",
+    tree = cargo("tree", "--package", APP, "--target", TARGET, "--edges", "normal,build",
                  "--prefix", "none", "--format", "{p}")
     selected = set()
     for line in tree.splitlines():
         match = re.match(r"^(\S+) v(\S+)(?: |$)", line)
         if not match or match.groups() not in index:
             raise ValueError(f"Unrecognized cargo tree package: {line}")
+        if index[match.groups()] is None:
+            raise ValueError(f"Ambiguous package sources for {match.groups()}")
         selected.add(match.groups())
-    app = next(p for p in index.values() if p["id"] == metadata["resolve"]["root"])
-    selected.remove((app["name"], app["version"]))
-    return app, [index[key] for key in sorted(selected)]
+
+    # A path dependency (including vendor/miuix) can itself be a workspace
+    # member. Only exclude our own packages, never their transitive dependencies.
+    local = {}
+    third_party = []
+    for key in sorted(selected):
+        package = index[key]
+        name = package["name"]
+        if (name in FIRST_PARTY and package["id"] in members
+                and package["source"] is None
+                and Path(package["manifest_path"]).resolve() == (ROOT / FIRST_PARTY[name]).resolve()):
+            if package["license"] != "GPL-3.0-only":
+                raise ValueError(f"Unexpected first-party license for {name}")
+            local[name] = package
+        else:
+            third_party.append(package)
+    for name in FIRST_PARTY:
+        if name not in local:
+            raise ValueError(f"Missing workspace package {name} in {APP} dependency tree")
+    return local[APP], third_party
 
 
 def read_text(path):
@@ -126,7 +152,13 @@ SHARED = {
 }
 
 
-def generate():
+def generate(*, qm_notice=None):
+    # The catalog models were adapted in-tree, so Cargo cannot list them.
+    # Release packaging supplies the exact notice from the source archive.
+    if qm_notice is None:
+        qm_notice = read_text(ROOT / QM_NOTICE)
+    if "YAQMC/qm-api-rs" not in qm_notice or "GPL-3.0-or-later" not in qm_notice:
+        raise ValueError(f"Missing qm-api-rs origin or license in {QM_NOTICE}")
     app, packages = dependencies()
     texts = {}
     entries = []
@@ -158,7 +190,13 @@ def generate():
 
     lines = [
         f"Luma Music {app['version']} | Third-party notices",
-        f"{TARGET} | {len(packages)} normal and build dependencies",
+        f"{TARGET} | {len(packages)} third-party normal and build dependencies",
+        f"First-party packages | {', '.join(FIRST_PARTY)} | GPL-3.0-only (see LICENSE)",
+        "",
+        f"Adapted source | {QM_NOTICE}",
+        qm_notice,
+        "",
+        "Cargo packages",
         "License declarations are reproduced from Cargo metadata.",
         "Numbers refer to the full texts or source notices collected below.",
         "Identical texts are printed once. Shared texts are explicitly labeled.",

@@ -16,22 +16,23 @@ impl App {
         if i >= self.lib.tracks.len() {
             return;
         }
-        self.queue = queue;
+        self.queue = queue.into_iter().map(QueueId::Local).collect();
         self.back.clear();
         self.back.slot = Some(slot);
         self.select(i);
     }
     pub(super) fn queue_slot(&self) -> Option<usize> {
+        let current = self.active_id()?;
         self.back
             .slot
-            .filter(|&n| self.queue.get(n).copied() == self.current && self.current.is_some())
-            .or_else(|| order::locate(&self.queue, self.current, 0))
+            .filter(|&n| self.queue.get(n) == Some(&current))
+            .or_else(|| order::locate(&self.queue, Some(current), 0))
     }
     pub(super) fn occurrence(&self) -> usize {
         self.queue_slot().map_or(0, |n| {
             self.queue[..n]
                 .iter()
-                .filter(|&&i| Some(i) == self.current)
+                .filter(|&&i| Some(i) == self.active_id())
                 .count()
         })
     }
@@ -39,17 +40,35 @@ impl App {
         if i >= self.lib.tracks.len() {
             return;
         }
+        self.sources.cancel_song();
+        self.server_queue.pending = None;
         let changed = self.current != Some(i) || self.remote.is_some();
         self.current = Some(i);
-        self.back.slot = self.queue_slot();
         self.engine.stop();
         self.remote = None;
+        self.server_queue.active = None;
+        self.back.slot = self.queue_slot();
         if changed {
             self.load_art(&self.ctx.clone())
         }
         self.play();
     }
     pub(super) fn play(&mut self) {
+        if let Some(id) = self.server_queue.active
+            && self
+                .remote
+                .as_ref()
+                .is_some_and(|(_, s)| s.reader().error().is_some())
+        {
+            self.select_queue(id);
+            return;
+        }
+        if self.active_id().is_none()
+            && let Some(&id) = self.queue.first()
+        {
+            self.select_queue(id);
+            return;
+        }
         let path = self.track().path;
         if path.as_os_str().is_empty() {
             self.pick(false);
@@ -59,7 +78,13 @@ impl App {
         self.ledger.reset(0.);
         self.history_index = None;
         self.karaoke = Default::default();
-        match self.engine.play(&path) {
+        let result = if let Some((track, stream)) = &self.remote {
+            self.engine
+                .play_stream(stream.reader(), Some(stream.extension()), track.duration)
+        } else {
+            self.engine.play(&path)
+        };
+        match result {
             Ok(()) => {
                 self.loaded = true;
                 self.dirty = true
@@ -71,6 +96,15 @@ impl App {
         }
     }
     pub(super) fn toggle(&mut self) {
+        if self.sources.song_pending() {
+            self.sources.cancel_song();
+            self.server_queue.pending = None;
+            self.back.slot = self.queue_slot();
+            self.say("已取消缓冲");
+            if !self.engine.is_playing() {
+                return;
+            }
+        }
         if !self.loaded {
             let target = self.resume_at;
             self.play();
@@ -110,30 +144,25 @@ impl App {
         }
     }
     pub(super) fn step(&mut self, prev: bool, natural: bool) {
-        if self.remote.is_some() {
-            if !natural {
-                // A server selection has no implicit relationship with the local queue.
-                self.deep = false;
-                self.queue_open = false;
-                self.page = Page::Server;
-                self.say("请从个人服务器选择下一首歌曲");
-            } else if self.cycle_mode == 1 {
-                self.play()
-            } else {
-                self.engine.stop();
-                self.loaded = false;
-            }
+        if natural && self.sources.song_pending() {
+            self.loaded = false;
             return;
         }
+        let Some(current) = self.server_queue.pending.or_else(|| self.active_id()) else {
+            if let Some(&first) = self.queue.first() {
+                self.select_queue(first);
+            }
+            return;
+        };
         if let Some(i) = order::step(
             &self.queue,
-            self.current.unwrap_or(usize::MAX),
+            current,
             prev,
             self.cycle_mode,
             natural,
             &mut self.back,
         ) {
-            self.select(i)
+            self.select_queue(i)
         } else {
             self.engine.stop();
             self.loaded = false;
@@ -237,7 +266,12 @@ impl App {
     }
     pub(super) fn shortcuts(&mut self, ctx: &Context) {
         let key = |k| ctx.input(|i| i.key_pressed(k));
-        if self.finder.is_some() || self.lyric_editor.is_some() {
+        if self.updates.reviewing()
+            || self.relocation.is_some()
+            || self.finder.is_some()
+            || self.lyric_editor.is_some()
+            || (self.page == Page::Qq && !self.deep && self.qq.dialog_open())
+        {
             return;
         }
         if key(Key::Escape) {
@@ -277,9 +311,13 @@ impl App {
             }
             if key(Key::K) {
                 self.deep = false;
-                self.page = Page::Home;
                 self.queue_open = false;
-                ctx.memory_mut(|m| m.request_focus(Id::new("search")));
+                if self.page == Page::Qq {
+                    self.qq.focus_search();
+                } else {
+                    self.page = Page::Home;
+                    ctx.memory_mut(|m| m.request_focus(Id::new("search")));
+                }
             }
             return;
         }
@@ -398,7 +436,9 @@ impl App {
                         let i = self.queue[n];
                         let (r, _) =
                             ui.allocate_exact_size(vec2(list.width() - 8., 56.), Sense::hover());
-                        let t = self.lib.tracks[i].clone();
+                        let Some(t) = self.queue_track(i) else {
+                            continue;
+                        };
                         let y = r.center().y;
                         let resp = hit(ui, rect(x, y - 27., r.width() - 40., 54.), ("jump", n));
                         let on = Some(n) == current_slot;
@@ -406,7 +446,11 @@ impl App {
                             ui.painter()
                                 .rect_filled(r, 9., pale(if on { 24 } else { 12 }));
                         }
-                        self.thumb(ui, rect(x + 8., y - 19., 38., 38.), i);
+                        if let Some(index) = i.local() {
+                            self.thumb(ui, rect(x + 8., y - 19., 38., 38.), index);
+                        } else {
+                            draw(ui, x + 27., y, 22., S::CloudCloudDrive, DIM);
+                        }
                         label(
                             ui,
                             x + 58.,
@@ -429,11 +473,15 @@ impl App {
                         );
                         if resp.clicked() {
                             self.back.slot = Some(n);
-                            self.select(i)
+                            self.select_queue(i)
                         }
                         if !on && icon(ui, r.right() - 17., y, 14., S::Close1, DIM, "移出队列")
                         {
                             self.queue.remove(n);
+                            if self.server_queue.pending == Some(i) {
+                                self.sources.cancel_song();
+                                self.server_queue.pending = None;
+                            }
                             self.back.clear();
                             self.back.slot =
                                 current_slot.map(|slot| if slot > n { slot - 1 } else { slot });
@@ -494,7 +542,18 @@ impl App {
             FG,
             w,
         );
-        label(ui, 92., c.y + 12., &t.artist, 13., 0, DIM, w);
+        let pending = self
+            .server_queue
+            .pending
+            .and_then(|id| self.queue_track(id));
+        let message;
+        let description = if let Some(next) = pending {
+            message = format!("缓冲中  ·  {}", next.title);
+            &message
+        } else {
+            &t.artist
+        };
+        label(ui, 92., c.y + 12., description, 13., 0, DIM, w);
         let width = ui
             .painter()
             .layout_no_wrap(t.title.clone(), font(15., 1), FG)

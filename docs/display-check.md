@@ -1,0 +1,40 @@
+# Windows 前台整窗闪烁复测
+
+Windows 新用户默认开启「稳定刷新」。已保存的开关状态会保留。非沉浸页面在前台获得焦点时，即使暂停也跟随垂直同步刷新。失焦、最小化或开启「减少动态效果」时暂停这项策略。[0.2.0 验证记录](https://github.com/L1angYun/LumaMusic/blob/v0.2.0/docs/verification.md)中的三组曲库样本都没有焦点，新版[前台测试结果](verification.md)只统计有效样本。
+
+## 先复现，再采样
+
+使用同一台显示器，固定窗口大小、亮度和刷新率。先在普通窗口里对比暂停、播放、滚动和最小化还原，记下整窗明暗变化出现的时机。再单独切换「设置」里的「稳定刷新」作对照。若另测可变刷新率（VRR），每轮只改一项，测完恢复原设置。
+
+将 `LumaMusic.exe` 单独复制到一个可写的空目录，放入一段时长足够覆盖整轮测试的 WAV 音频，命名为 `sample.wav`。在该目录打开 PowerShell，**逐条执行，每次等窗口自动关闭**。这些诊断静音，不保存曲库状态。`--sample-window` 会置顶并请求焦点，采样期间不要切换窗口、调整大小或手动滚动。
+
+```powershell
+$out = (New-Item -ItemType Directory -Path ".\display-$(Get-Date -Format yyyyMMdd-HHmmss)").FullName
+$sample = @('--sample-window', '--observe', '10', '--frames', '120')
+.\LumaMusic.exe --snapshot "$out\idle.png"    @sample --audio .\sample.wav
+.\LumaMusic.exe --snapshot "$out\play.png"    @sample --audio .\sample.wav --playing
+.\LumaMusic.exe --snapshot "$out\off.png"     @sample --audio .\sample.wav --playing --no-steady
+.\LumaMusic.exe --snapshot "$out\gl.png"      @sample --audio .\sample.wav --playing --gl
+.\LumaMusic.exe --snapshot "$out\restore.png" @sample --audio .\sample.wav --playing --sample-restore
+```
+
+用 `play` 分别对比 `idle`、`off` 和 `gl`。默认使用 Direct3D 12，`--gl` 切到 OpenGL。`--steady` 可在本次启动开启稳定刷新，`--no-steady` 仅在 `--snapshot` 诊断中关闭它。`--sample-restore` 自动最小化并还原测试窗口，确认重新获得焦点后才预热，**还原瞬间需另行目测**。
+
+### 单独测曲库滚动
+
+`--sample-scroll` 会直接读取程序旁的 `LumaData`，即使没加 `--local` 也会读取。只在上述测试副本中操作。先正常打开副本，导入足够多的测试曲目，让列表能滚动，关闭「减少动态效果」后退出。回到同一 PowerShell 窗口执行以下命令。滚动和还原都需要 `--sample-window`。
+
+```powershell
+.\LumaMusic.exe --snapshot "$out\scroll.png" @sample --sample-scroll --steady
+```
+
+## 怎么读结果
+
+先看同名 TXT。**每份 `valid=false` 都是失败样本，即使 `flashes=0` 也不能算通过。** 保留失败记录，按 `reason` 排查并换新输出目录复测。例如 `focus_lost` 表示失焦，`scroll_no_overflow` 表示列表太短，`restore_timeout` 表示未及时确认还原。缺少报告或 `sample_window=false` 也不能作为前台验证依据。
+
+对 `valid=true reason=ok sample_window=true` 的报告，先核对 `renderer`、`active`、`steady` 和 `reduced` 是否符合场景。有效只说明采样完成，还要分别看两个阶段。
+
+- **自然观察**先预热 1 秒，再按示例观察 10 秒。应有 `focused=raw_updates`、`minimized=0`。稳定刷新生效时 `paced=raw_updates`，关闭时 `paced=0`。`updates` 的 `p50`、`p95` 和 `max` 描述应用更新间隔。
+- **连续截图**按示例请求 120 帧，只保存最后一帧 PNG。核对 `target`、`requested`、`received`、`foreground_samples` 相等，且 `skipped_updates=0`。滚动发生在此阶段，用 `scroll_frames` 和 `scroll_span_pt` 确认实际位移。还原组另查 `minimize_observed=true` 和 `restore_observed=true`。
+
+查看 `flashes`、`brightness_pulses` 和 `blank_frames`，分别检查疑似闪动、短暂明暗波动和空白帧。即使均为零，也无法排除窗口合成、显卡输出或面板亮度变化。反馈时附上成功与失败的 TXT、版本、显卡驱动、显示器型号、刷新率、VRR 状态和肉眼看到的现象。分享前遮掉私人曲名和路径。

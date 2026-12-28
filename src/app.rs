@@ -22,8 +22,17 @@ mod immersive;
 mod lyric_editor;
 #[path = "lyric_finder.rs"]
 mod lyric_finder;
+#[path = "pacing.rs"]
+mod pacing;
+#[path = "playlist_update.rs"]
+mod playlist_update;
+#[path = "session.rs"]
+mod session;
+use session::{QueueId, ServerQueue};
 #[path = "player.rs"]
 mod player;
+#[path = "relink.rs"]
+mod relink;
 #[path = "shell.rs"]
 mod shell;
 
@@ -41,7 +50,9 @@ enum Page {
 enum Msg {
     Scan(Vec<Track>, Option<String>, usize, Vec<(PathBuf, PathBuf)>),
     Lyrics(Result<crate::lyric_store::Batch, String>),
-    Import(Result<(Playlist, Vec<library::QqSong>, usize), String>),
+    Relocate(Result<crate::relocate::Plan, String>),
+    Import(Result<library::QqList, String>),
+    Export(Result<usize, String>),
     Art(
         PathBuf,
         Option<PathBuf>,
@@ -51,17 +62,9 @@ enum Msg {
     ),
     Thumb(PathBuf, Option<image::RgbaImage>),
 }
-struct Capture {
-    out: PathBuf,
-    started: Option<Instant>,
-    focused: usize,
-    minimized: usize,
-    paced: usize,
-    requested: bool,
-    probe: crate::framecheck::Probe,
-    observe: Duration,
-    ticks: Vec<Instant>,
-}
+#[path = "capture.rs"]
+mod capture;
+use capture::Capture;
 pub struct App {
     ctx: Context,
     lib: Library,
@@ -71,15 +74,16 @@ pub struct App {
     sort: u8,
     year: i32,
     current: Option<usize>,
-    queue: Vec<usize>,
-    back: order::Shuffle,
+    queue: Vec<QueueId>,
+    back: order::Shuffle<QueueId>,
     cycle_mode: u8,
     engine: audio::Engine,
     loaded: bool,
     resume_at: f32,
     volume: f32,
     previous: f32,
-    remote: Option<(Track, crate::provider::StreamCache)>,
+    remote: Option<(Track, sources::Playback)>,
+    server_queue: ServerQueue,
     history_index: Option<usize>,
     ledger: clock::Ledger,
     remember: bool,
@@ -109,6 +113,8 @@ pub struct App {
     new_list: Option<String>,
     add_to: Option<usize>,
     clear_history: bool,
+    updates: playlist_update::Updates,
+    relocation: Option<relink::Review>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     thumb_tx: Sender<PathBuf>,
@@ -152,25 +158,23 @@ impl App {
         setup(ctx);
         let args: Vec<String> = std::env::args().collect();
         let arg = |k: &str| args.windows(2).find(|p| p[0] == k).map(|p| p[1].as_str());
-        let capture = arg("--snapshot").map(|s| Capture {
-            out: s.into(),
-            started: None,
-            focused: 0,
-            minimized: 0,
-            paced: 0,
-            requested: false,
-            ticks: Vec::new(),
-            observe: Duration::from_secs(
-                arg("--observe")
-                    .and_then(|x| x.parse::<u64>().ok())
-                    .unwrap_or(0)
-                    .min(25),
-            ),
-            probe: crate::framecheck::Probe::new(
-                arg("--frames").and_then(|n| n.parse().ok()).unwrap_or(1),
-            ),
+        let sample_window = args.iter().any(|a| a == "--sample-window");
+        let sample_scroll = sample_window && args.iter().any(|a| a == "--sample-scroll");
+        let capture = arg("--snapshot").map(|s| {
+            let restore = sample_window && args.iter().any(|a| a == "--sample-restore");
+            let default_frames = if sample_scroll || restore { 120 } else { 1 };
+            Capture::new(
+                s.into(),
+                arg("--observe").and_then(|n| n.parse().ok()).unwrap_or(0),
+                arg("--frames")
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(default_frames),
+                sample_window,
+            )
+            .scenarios(sample_scroll, restore, cc)
         });
-        let lib = if capture.is_some() && !args.iter().any(|s| s == "--local") {
+        // The explicit catalog scroll diagnostic exercises real local rows.
+        let lib = if capture.is_some() && !sample_scroll && !args.iter().any(|s| s == "--local") {
             let mut lib = Library::default();
             if let Some(path) = arg("--audio") {
                 lib.tracks = library::scan(vec![path.into()]);
@@ -179,6 +183,17 @@ impl App {
         } else {
             Library::load()
         };
+        Self::with_state(ctx, visuals::Visuals::from_state(cc), lib, &args, capture)
+    }
+    fn with_state(
+        ctx: &Context,
+        fx: visuals::Visuals,
+        lib: Library,
+        args: &[String],
+        capture: Option<Capture>,
+    ) -> Self {
+        let arg = |k: &str| args.windows(2).find(|p| p[0] == k).map(|p| p[1].as_str());
+        let no_steady = capture.is_some() && args.iter().any(|a| a == "--no-steady");
         let s = &lib.settings;
         let restored = crate::resume::restore(
             lib.tracks.iter().map(|t| (t.path.as_path(), t.duration)),
@@ -238,7 +253,6 @@ impl App {
             }
         });
         let now = Instant::now();
-        let fx = visuals::Visuals::from_state(cc);
         let mut a = Self {
             ctx: ctx.clone(),
             catalog_cache: Default::default(),
@@ -247,7 +261,7 @@ impl App {
             sort: 0,
             year: Local::now().year(),
             current: restored.current,
-            queue: restored.queue,
+            queue: restored.queue.into_iter().map(QueueId::Local).collect(),
             resume_at: restored.seconds,
             back: Default::default(),
             cycle_mode: s["cycle"].as_u64().unwrap_or(0).min(3) as u8,
@@ -256,6 +270,7 @@ impl App {
             volume,
             previous: volume.max(0.4),
             remote: None,
+            server_queue: Default::default(),
             history_index: None,
             ledger: Default::default(),
             remember: s["remember"].as_bool().unwrap_or(true),
@@ -270,8 +285,8 @@ impl App {
             karaoke: Default::default(),
             fx,
             mode: s["mode"].as_u64().unwrap_or(0).min(3) as usize,
-            steady: s["steady"].as_bool().unwrap_or(false),
-            steady_override: args.iter().any(|a| a == "--steady"),
+            steady: !no_steady && s["steady_desktop"].as_bool().unwrap_or(cfg!(windows)),
+            steady_override: !no_steady && args.iter().any(|a| a == "--steady"),
             reduced: s["reduced"].as_bool().unwrap_or(false),
             deep: false,
             full: false,
@@ -285,6 +300,8 @@ impl App {
             new_list: None,
             add_to: None,
             clear_history: false,
+            updates: Default::default(),
+            relocation: None,
             tx,
             rx,
             thumb_tx,
@@ -303,7 +320,7 @@ impl App {
                 .filter(|i| *i < a.lib.tracks.len())
         {
             a.current = Some(i);
-            a.back.slot = order::locate(&a.queue, a.current, 0);
+            a.back.slot = order::locate(&a.queue, a.active_id(), 0);
         }
         if a.capture.is_none() {
             a.back.slot = slot;
@@ -316,10 +333,11 @@ impl App {
             let _ = fs::write(
                 out.with_extension("counts"),
                 format!(
-                    "scanned={} matches={} invalid={} ambiguous={} unmatched={} skipped={} truncated={}",
+                    "scanned={} matches={} invalid={} binary={} ambiguous={} unmatched={} skipped={} truncated={}",
                     b.scanned,
                     b.matches.len(),
                     b.invalid,
+                    b.unsupported_binary,
                     b.ambiguous,
                     b.unmatched,
                     b.skipped,
@@ -396,22 +414,25 @@ impl App {
             .or_else(|| self.current.and_then(|i| self.lib.tracks.get(i).cloned()))
             .unwrap_or_default()
     }
+    fn preferences(&self) -> serde_json::Value {
+        let queue: Vec<_> = self
+            .queue
+            .iter()
+            .filter_map(|i| self.lib.tracks.get(i.local()?).map(|t| &t.path))
+            .collect();
+        serde_json::json!({
+            "queue":queue, "occurrence":if self.current.is_some() { self.occurrence() } else { 0 },
+            "seconds": if self.remote.is_some() {0.} else {self.position()},
+            "current":self.current.and_then(|i|self.lib.tracks.get(i)).map(|t|&t.path),
+            "remember":self.remember, "mode":self.mode, "volume":self.volume,
+            "cycle":self.cycle_mode, "reduced":self.reduced, "steady_desktop":self.steady
+        })
+    }
     fn save_now(&mut self) {
         if self.capture.is_some() {
             return;
         }
-        let queue: Vec<_> = self
-            .queue
-            .iter()
-            .filter_map(|&i| self.lib.tracks.get(i).map(|t| &t.path))
-            .collect();
-        let preferences = serde_json::json!({
-            "queue":queue, "occurrence":self.occurrence(),
-            "seconds": if self.remote.is_some() {0.} else {self.position()},
-            "current":self.current.and_then(|i|self.lib.tracks.get(i)).map(|t|&t.path),
-            "remember":self.remember, "mode":self.mode, "volume":self.volume,
-            "cycle":self.cycle_mode, "reduced":self.reduced, "steady":self.steady
-        });
+        let preferences = self.preferences();
         if let Some(existing) = self.lib.settings.as_object_mut() {
             if let serde_json::Value::Object(map) = preferences {
                 existing.extend(map)
@@ -582,13 +603,36 @@ impl App {
             .pick_file()
         {
             self.busy += 1;
-            worker(
-                self.ctx.clone(),
-                self.tx.clone(),
-                (p, self.lib.tracks.clone()),
-                |(p, tracks)| Msg::Import(qq::import_export(&p, &tracks)),
-            );
+            worker(self.ctx.clone(), self.tx.clone(), p, |p| {
+                Msg::Import(qq::read_playlist(&p).map(qq::ParsedPlaylist::into_list))
+            });
         }
+    }
+    fn export_qq(&mut self, index: usize) {
+        let Some(list) = self.lib.qq_lists.get(index) else {
+            return;
+        };
+        let data = library::data_dir();
+        let Some(out) = rfd::FileDialog::new()
+            .set_directory(&data)
+            .set_file_name("Luma-歌单.json")
+            .add_filter("Luma 歌单", &["json"])
+            .save_file()
+        else {
+            return;
+        };
+        self.busy += 1;
+        worker(
+            self.ctx.clone(),
+            self.tx.clone(),
+            (list.clone(), out, data),
+            |(list, out, data)| {
+                let result = qq::export_playlist(&list)
+                    .and_then(|bytes| crate::json_export::save_new(&out, &data, &bytes, "歌单"))
+                    .map(|()| list.songs.len());
+                Msg::Export(result)
+            },
+        );
     }
     // A background scan may finish after the user has bound a file manually.
     // Resolve against the live library and do not replace the newer selection.
@@ -631,7 +675,8 @@ impl App {
                         let slot = self.queue_slot();
                         self.back.clear();
                         self.back.slot = slot;
-                        self.queue.extend(before..self.lib.tracks.len());
+                        self.queue
+                            .extend((before..self.lib.tracks.len()).map(QueueId::Local));
                         if self.current.is_none() && self.remote.is_none() {
                             self.current = Some(before);
                             self.load_art(ctx);
@@ -663,6 +708,13 @@ impl App {
                         Ok(b) if b.truncated => {
                             self.say("扫描超出上限，未改动歌词。请选择较小的文件夹。")
                         }
+                        Ok(b)
+                            if b.scanned > 0
+                                && b.scanned == b.invalid
+                                && b.unsupported_binary > 0 =>
+                        {
+                            self.say(format!("未找到可读歌词。{} 份中有 {} 份疑似二进制，请选择明文 LRC、QRC 或 TTML。", b.scanned, b.unsupported_binary));
+                        }
                         Ok(b) => {
                             let count = self.attach_pairs(b.matches);
                             self.say(format!(
@@ -672,29 +724,31 @@ impl App {
                         }
                     }
                 }
+                Msg::Relocate(result) => {
+                    self.busy = self.busy.saturating_sub(1);
+                    match result {
+                        Ok(plan) => self.relocation = Some(relink::Review::new(plan)),
+                        Err(reason) => self.say(reason),
+                    }
+                }
                 Msg::Import(res) => {
                     self.busy = self.busy.saturating_sub(1);
                     match res {
-                        Ok((list, songs, n)) => {
-                            self.say(format!(
-                                "已导入 {} 首，匹配 {} 首，其余 {n} 首仍保留在歌单中",
-                                songs.len(),
-                                songs.len().saturating_sub(n)
-                            ));
-                            self.page = Page::Qq;
-                            self.qq.select_list(self.lib.qq_lists.len());
-                            self.lib.qq_lists.push(library::QqList {
-                                name: list.name,
-                                songs,
-                            });
-                            self.query.clear();
-                            self.dirty = true;
-                        }
+                        Ok(list) => self.stage_playlist(list),
+                        Err(e) => self.say(e),
+                    }
+                }
+                Msg::Export(res) => {
+                    self.busy = self.busy.saturating_sub(1);
+                    match res {
+                        Ok(n) => self.say(format!(
+                            "已导出 {n} 首歌曲的信息。其他设备可使用「导入歌单」读取"
+                        )),
                         Err(e) => self.say(e),
                     }
                 }
                 Msg::Art(p, linked, img, palette, lines) => {
-                    if p == self.track().path {
+                    if self.remote.is_none() && p == self.track().path {
                         if self.track().lyric_file == linked {
                             self.lines = lines;
                         }
@@ -710,15 +764,20 @@ impl App {
             }
         }
     }
-    fn paced(&self, ctx: &Context) -> bool {
-        (self.steady || self.steady_override)
-            && matches!(
-                self.page,
-                Page::Home | Page::Fav | Page::Recent | Page::List(_)
-            )
-            && !self.deep
-            && !self.reduced
-            && ctx.input(|i| i.viewport().minimized != Some(true) && i.focused)
+    fn cadence(&self, ctx: &Context) -> pacing::Cadence {
+        ctx.input(|i| {
+            pacing::State {
+                focused: i.focused,
+                minimized: i.viewport().minimized == Some(true),
+                playing: self.engine.is_playing()
+                    || self.sources.song_pending()
+                    || (self.loaded && (self.engine.ended() || self.engine.error().is_some())),
+                immersive: self.deep,
+                reduced: self.reduced,
+                steady: self.steady || self.steady_override,
+            }
+            .cadence()
+        })
     }
 
     fn tick(&mut self, ctx: &Context) {
@@ -728,6 +787,8 @@ impl App {
             .timer
             .take_if_due(now, self.loaded && self.engine.ended())
         {
+            self.sources.cancel_song();
+            self.server_queue.pending = None;
             if self.engine.ended() {
                 self.engine.stop();
                 self.loaded = false;
@@ -743,6 +804,10 @@ impl App {
         let dt = self.last.elapsed().as_secs_f32();
         self.last = Instant::now();
         if self.loaded {
+            if let Some(message) = self.engine.take_output_warning() {
+                self.dirty = true;
+                self.say(message);
+            }
             if let Some(e) = self.engine.error() {
                 self.say(e);
                 self.engine.stop();
@@ -750,49 +815,25 @@ impl App {
             } else {
                 let pos = self.engine.position();
                 let delta = self.ledger.delta(pos, dt);
-                if self.remember
-                    && delta > 0.
-                    && self.remote.is_none()
-                    && let Some(i) = self.current
-                {
-                    if self.history_index.is_none() {
-                        self.catalog_cache.invalidate();
-                    }
-                    let id = *self.history_index.get_or_insert_with(|| {
-                        self.lib.history.push(History {
-                            path: self.lib.tracks[i].path.clone(),
-                            started: Local::now().timestamp() as u64,
-                            seconds: 0.,
-                        });
-                        self.lib.history.len() - 1
-                    });
-                    self.lib.history[id].seconds += delta;
-                    self.dirty = true;
+                if self.remember && delta > 0. {
+                    self.record_progress(delta);
                 }
                 if self.engine.ended() {
                     self.step(false, true);
                 }
             }
         }
+        self.poll_server(ctx);
         if self.engine.is_playing() {
             let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
             if !self.reduced && !minimized {
                 self.time += dt.min(0.12);
             }
-            // Retain end-of-track and timer checks even out of view.
-            ctx.request_repaint_after(Duration::from_millis(if minimized {
-                200
-            } else if self.deep && !self.reduced {
-                16
-            } else {
-                33
-            }));
         }
-        // Fifo-paced redraw is opt-in. On panels with adaptive refresh, alternating
-        // short and very long intervals can change visible brightness even when
-        // the submitted pixels are stable. Do not keep minimized windows busy.
-        if self.paced(ctx) {
-            ctx.request_repaint();
+        match self.cadence(ctx) {
+            pacing::Cadence::Idle => {}
+            pacing::Cadence::After(delay) => ctx.request_repaint_after(delay),
+            pacing::Cadence::Vsync => ctx.request_repaint(),
         }
         if self.dirty {
             if self.last_save.elapsed() >= Duration::from_secs(8) {
@@ -833,86 +874,35 @@ impl App {
         if self.capture.is_none() {
             return;
         }
-        let paced = self.paced(ctx);
+        let paced = self.cadence(ctx) == pacing::Cadence::Vsync;
         let Some(c) = &mut self.capture else { return };
-        let now = Instant::now();
-        let elapsed = now.duration_since(*c.started.get_or_insert(now));
-        // Do not include startup time in natural frame timings. The warm-up timer
-        // is needed even for a truly idle window, which might not repaint at all.
-        if !c.observe.is_zero() {
-            let warmup = Duration::from_secs(1);
-            if elapsed < warmup {
-                ctx.request_repaint_after(warmup - elapsed);
-                return;
-            }
-            if elapsed < warmup + c.observe {
-                if c.ticks.len() < 24000 {
-                    let (focused, minimized) =
-                        ctx.input(|i| (i.focused, i.viewport().minimized == Some(true)));
-                    c.focused += usize::from(focused);
-                    c.minimized += usize::from(minimized);
-                    c.paced += usize::from(paced);
-                    c.ticks.push(now);
-                }
-                ctx.request_repaint_after(warmup + c.observe - elapsed);
-                return;
-            }
+        let Some(([w, h], summary)) = c.update(ctx, paced, self.page == Page::Qq) else {
+            return;
+        };
+        let report = format!(
+            concat!(
+                "{}x{}, position {:.2}, duration {:.2}, active {}, energy {:.4}, error {:?}",
+                "\nrenderer={} {}\npage={:?} index={:?} reduced={} steady={} immersive={}"
+            ),
+            w,
+            h,
+            self.engine.position(),
+            self.engine.duration(),
+            self.engine.is_playing(),
+            self.engine.analysis().energy,
+            self.engine.error(),
+            self.fx.backend(),
+            summary,
+            self.page,
+            self.current,
+            self.reduced,
+            self.steady || self.steady_override,
+            self.deep,
+        );
+        if let Err(error) = fs::write(c.out.with_extension("txt"), report) {
+            eprintln!("Could not save snapshot diagnostics: {error}");
         }
-        ctx.request_repaint();
-        if !c.requested && elapsed.as_secs_f32() > if self.page == Page::Qq { 6.0 } else { 1.55 } {
-            ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
-            c.requested = true;
-        }
-        if let Some(image) = ctx.input(|i| {
-            i.events.iter().find_map(|e| {
-                if let Event::Screenshot { image, .. } = e {
-                    Some(image.clone())
-                } else {
-                    None
-                }
-            })
-        }) {
-            if !c.probe.sample(&image) && elapsed.as_secs() < 45 {
-                ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
-                return;
-            }
-            let bytes: Vec<u8> = image.pixels.iter().flat_map(|p| p.to_array()).collect();
-            let _ = image::save_buffer(
-                &c.out,
-                &bytes,
-                image.width() as u32,
-                image.height() as u32,
-                image::ColorType::Rgba8,
-            );
-            let _ = fs::write(
-                c.out.with_extension("txt"),
-                format!(
-                    "{}x{}, position {:.2}, duration {:.2}, active {}, energy {:.4}, error {:?}\nrenderer={} {}\nupdates {:?} window={}s focused={} minimized={} paced={}",
-                    image.width(),
-                    image.height(),
-                    self.engine.position(),
-                    self.engine.duration(),
-                    self.engine.is_playing(),
-                    self.engine.analysis().energy,
-                    self.engine.error(),
-                    self.fx.backend(),
-                    c.probe.stats(),
-                    crate::redraw_stats::summarize(
-                        !c.observe.is_zero(),
-                        Duration::from_micros(700),
-                        c.ticks.iter().copied()
-                    ),
-                    c.observe.as_secs(),
-                    c.focused,
-                    c.minimized,
-                    c.paced
-                ),
-            );
-            ctx.send_viewport_cmd(ViewportCommand::Close);
-        }
-        if elapsed.as_secs() > 46 {
-            ctx.send_viewport_cmd(ViewportCommand::Close);
-        }
+        ctx.send_viewport_cmd(ViewportCommand::Close);
     }
 }
 impl eframe::App for App {

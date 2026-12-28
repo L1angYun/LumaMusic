@@ -1,37 +1,36 @@
-#![cfg_attr(not(test), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+use luma_core::{
+    clock, lyric_clock, order, progressive, qm_catalog, qq, qq_refresh, qq_share, qrc, resume,
+    timer, ttml,
+};
 mod app;
 mod artwork;
 mod audio;
-mod clock;
 mod colors;
 mod design;
 #[cfg(test)]
 mod device_test;
 mod dxvisuals;
 mod framecheck;
+mod json_export;
 mod karaoke;
 mod library;
-mod lyric_clock;
 mod lyric_drop;
 mod lyric_sources;
 mod lyric_store;
-mod order;
 mod playlist;
 mod provider;
-mod qq;
 mod qq_assistant;
+#[cfg(windows)]
+mod qq_grant;
 mod qq_report;
-mod qq_share;
 mod qqmeta;
 mod qqview;
-mod qrc;
 mod redraw_stats;
+mod relocate;
 mod report;
-mod resume;
 mod sources;
-mod timer;
 mod transcode;
-mod ttml;
 mod visuals;
 mod year;
 

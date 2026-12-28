@@ -7,7 +7,12 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
-    sync::{Arc, Mutex},
+    collections::{HashMap, HashSet},
+    io::Read,
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use ureq::{
@@ -22,6 +27,7 @@ const MAX_ROWS: usize = 500;
 const INVALID_KEY: &str = "请输入以 qmk- 开头的个人 QQ 音乐 Skills Key";
 pub(crate) const AUTH_ERROR: &str = "个人授权无效或权限不足，请检查 QQ 音乐 Skills Key";
 const INVALID_DATA: &str = "QQ 音乐助手返回的数据不完整或过大";
+const CANCELLED: &str = "已取消查询";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Devices {
@@ -34,6 +40,7 @@ pub enum Devices {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
     Search(String, u32),
+    SearchAlbums(String, u32),
     SearchLists(String, u32),
     Charts,
     Chart(i32, u32),
@@ -50,11 +57,25 @@ pub struct Collection {
     pub request: Request,
 }
 
+// Skills offers an album search and an official album page, but no album
+// track-list method. Keep album identities separate from song and playlist IDs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Album {
+    pub mid: String,
+    pub title: String,
+    pub artist: String,
+    pub public_time: String,
+}
+
+#[derive(Default)]
 pub struct Answer {
     pub day_seconds: Option<u32>,
     pub heading: String,
     pub detail: String,
     pub songs: Vec<Hit>,
+    /// Optional track lengths in seconds by song MID. Never report listening time.
+    pub durations: HashMap<String, f32>,
+    pub albums: Vec<Album>,
     pub collections: Vec<Collection>,
     pub more: bool,
 }
@@ -64,8 +85,21 @@ pub struct Answer {
 #[derive(Clone)]
 pub struct Client {
     bearer: Arc<Zeroizing<String>>,
+    transport: Arc<Transport>,
+}
+
+struct Transport {
     agent: Agent,
-    next: Arc<Mutex<Instant>>,
+    next: Mutex<Instant>,
+    generation: AtomicU64,
+}
+
+// Capture this before spawning a worker. Even a worker which has not started
+// when the user disconnects must not be able to issue a new request.
+pub struct Ticket {
+    bearer: Weak<Zeroizing<String>>,
+    transport: Arc<Transport>,
+    generation: u64,
 }
 
 fn bearer(key: &str) -> Result<Zeroizing<String>, String> {
@@ -104,24 +138,72 @@ impl Client {
             .into();
         Ok(Self {
             bearer,
-            agent,
-            next: Arc::new(Mutex::new(Instant::now())),
+            transport: Arc::new(Transport {
+                agent,
+                next: Mutex::new(Instant::now()),
+                generation: AtomicU64::new(0),
+            }),
         })
     }
 
+    #[cfg(windows)]
+    pub fn save_to(&self, store: &mut crate::qq_grant::Store) -> Result<(), String> {
+        store.save(self.bearer.strip_prefix("Bearer ").ok_or(INVALID_KEY)?)
+    }
+
+    #[cfg(windows)]
+    pub fn from_store(store: &mut crate::qq_grant::Store) -> Result<Self, String> {
+        let saved = store.load()?;
+        Self::new(std::str::from_utf8(&saved).map_err(|_| INVALID_KEY)?)
+    }
+
+    pub fn ticket(&self) -> Ticket {
+        Ticket {
+            bearer: Arc::downgrade(&self.bearer),
+            transport: self.transport.clone(),
+            generation: self.transport.generation.load(Ordering::SeqCst),
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.transport.generation.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl Ticket {
+    fn check(&self) -> Result<(), String> {
+        if self.bearer.strong_count() == 0
+            || self.generation != self.transport.generation.load(Ordering::SeqCst)
+        {
+            return Err(CANCELLED.into());
+        }
+        Ok(())
+    }
+
     pub fn query(&self, request: &Request) -> Result<Answer, String> {
+        self.check()?;
         let (url, payload) = request.payload()?;
-        let mut next = self.next.try_lock().map_err(|_| "请等待上一次查询结束")?;
+        let mut next = self
+            .transport
+            .next
+            .try_lock()
+            .map_err(|_| "请等待上一次查询结束")?;
         let now = Instant::now();
         if now < *next {
             let wait = (*next - now).as_secs() + 1;
             return Err(format!("查询过于频繁，请在 {wait} 秒后重试"));
         }
+        let header = {
+            let bearer = self.bearer.upgrade().ok_or(CANCELLED)?;
+            authorization(&bearer)?
+        };
+        self.check()?;
         *next = now + Duration::from_secs(1);
         let response = self
+            .transport
             .agent
             .post(url)
-            .header("Authorization", authorization(&self.bearer)?)
+            .header("Authorization", header)
             .header("Accept", "application/json")
             .header("Accept-Encoding", "identity")
             .header("Content-Type", "application/json")
@@ -130,34 +212,60 @@ impl Client {
                 ureq::Error::Timeout(_) => "QQ 音乐助手查询超时，请稍后重试",
                 _ => "无法连接 QQ 音乐助手，请检查网络",
             })?;
-        read_response(request, response, &mut next)
+        read_response(request, response, &mut next, || self.check())
     }
 }
 
 impl Request {
-    // No user input can participate in selecting the destination or the path.
-    fn payload(&self) -> Result<(&'static str, Value), String> {
-        let (url, params) = match self {
+    fn page(&self) -> Option<u32> {
+        match self {
             Self::Search(_, page)
+            | Self::SearchAlbums(_, page)
+            | Self::SearchLists(_, page)
+            | Self::Chart(_, page)
+            | Self::Playlist(_, page) => Some(*page),
+            _ => None,
+        }
+    }
+
+    pub fn is_continuation(&self) -> bool {
+        self.page().is_some_and(|page| page > 0)
+    }
+
+    pub fn next_page(&self) -> Option<Self> {
+        let mut next = self.clone();
+        match &mut next {
+            Self::Search(_, page)
+            | Self::SearchAlbums(_, page)
             | Self::SearchLists(_, page)
             | Self::Chart(_, page)
             | Self::Playlist(_, page)
-                if *page > i32::MAX as u32 =>
+                if *page < i32::MAX as u32 =>
             {
-                return Err("查询页码超出范围".into());
+                *page += 1;
+                Some(next)
             }
-            Self::Search(text, page) | Self::SearchLists(text, page) => {
+            _ => None,
+        }
+    }
+
+    // No user input can participate in selecting the destination or the path.
+    fn payload(&self) -> Result<(&'static str, Value), String> {
+        if self.page().is_some_and(|p| p > i32::MAX as u32) {
+            return Err("查询页码超出范围".into());
+        }
+        let (url, params) = match self {
+            Self::Search(text, page)
+            | Self::SearchAlbums(text, page)
+            | Self::SearchLists(text, page) => {
                 let keyword = text.trim();
-                if keyword.is_empty()
-                    || keyword.chars().count() > 128
-                    || keyword.chars().any(char::is_control)
-                {
-                    return Err("请输入 1 到 128 个字符的搜索词".into());
+                if keyword.is_empty() || keyword.chars().count() > 128 || !plain_text(keyword) {
+                    return Err("请输入 1 到 128 个字符的搜索词，请勿输入链接或个人授权".into());
                 }
-                let kind = if matches!(self, Self::SearchLists(..)) {
-                    "2"
-                } else {
-                    "0"
+                let kind = match self {
+                    Self::SearchAlbums(..) => "1",
+                    Self::SearchLists(..) => "2",
+                    _ => "0",
                 };
                 (
                     "https://a.y.qq.com/discover/search",
@@ -214,11 +322,13 @@ fn read_response(
     request: &Request,
     mut response: Response<Body>,
     next: &mut Instant,
+    check: impl Fn() -> Result<(), String>,
 ) -> Result<Answer, String> {
     match response.status().as_u16() {
         200 => {}
         300..=399 => return Err("QQ 音乐助手返回了重定向，已取消请求".into()),
-        401 | 403 => return Err(AUTH_ERROR.into()),
+        401 => return Err(AUTH_ERROR.into()),
+        403 => return Err("此项查询未获许可，已保留授权。请稍后重试或切换查询。".into()),
         429 => {
             let seconds = response
                 .headers()
@@ -231,12 +341,21 @@ fn read_response(
         }
         _ => return Err("QQ 音乐助手服务暂不可用，请稍后重试".into()),
     }
-    let doc: Value = response
-        .body_mut()
-        .with_config()
-        .limit(MAX_BODY)
-        .read_json()
-        .map_err(|_| INVALID_DATA)?;
+    // A synchronous connect/read already in progress is bounded by the agent
+    // timeout. Stop consuming a cancelled body at the next read boundary.
+    let mut reader = response.body_mut().with_config().limit(MAX_BODY).reader();
+    let mut bytes = Vec::new();
+    let mut chunk = [0; 8192];
+    loop {
+        check()?;
+        let size = reader.read(&mut chunk).map_err(|_| INVALID_DATA)?;
+        if size == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..size]);
+    }
+    check()?;
+    let doc: Value = serde_json::from_slice(&bytes).map_err(|_| INVALID_DATA)?;
     // Some successful Skills responses omit both status codes. Never surface
     // a remote error body, message or trace, even if the HTTP status was 200.
     let mut failed = false;
@@ -254,41 +373,140 @@ fn read_response(
     if failed {
         return Err("QQ 音乐助手未能完成查询，请检查个人授权或稍后重试".into());
     }
-    answer(request, &doc)
+    check()?;
+    let result = answer(request, &doc)?;
+    check()?;
+    Ok(result)
+}
+
+fn safe_char(c: char) -> bool {
+    !c.is_control()
+        && !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+fn plain_text(s: &str) -> bool {
+    !s.contains("://")
+        && !s.starts_with("//")
+        && !s.to_ascii_lowercase().contains("qmk-")
+        && s.chars().all(safe_char)
 }
 
 fn label(value: &Value) -> Option<&str> {
     let s = value.as_str()?.trim();
-    (!s.is_empty()
-        && s.len() <= 1024
-        && !s.chars().any(|c| {
-            c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        }))
-    .then_some(s)
+    (!s.is_empty() && s.len() <= 1024 && plain_text(s)).then_some(s)
 }
 
-fn song(item: &Value) -> Option<Hit> {
+fn valid_mid(value: &Value) -> Option<&str> {
+    let mid = value.as_str()?;
+    ((1..=64).contains(&mid.len()) && mid.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(mid)
+}
+
+fn artist(item: &Value) -> String {
+    // singerName normally contains all credits in one display string. Preserve
+    // its punctuation, including slashes or ampersands within a band name.
+    if let Some(value) = label(&item["singerName"]) {
+        return value.to_owned();
+    }
+    let Some(names) = ["singerName", "singers", "singerList", "singer"]
+        .iter()
+        .find_map(|&field| item[field].as_array())
+        .filter(|names| names.len() <= 64)
+    else {
+        return String::new();
+    };
+    let names = names
+        .iter()
+        .filter_map(|name| {
+            label(name)
+                .or_else(|| label(&name["singerName"]))
+                .or_else(|| label(&name["name"]))
+        })
+        .collect::<Vec<_>>()
+        .join(" / ");
+    if names.len() <= 1024 {
+        names
+    } else {
+        String::new()
+    }
+}
+
+fn album(item: &Value) -> Option<Album> {
+    Some(Album {
+        mid: valid_mid(&item["albumMid"])?.to_owned(),
+        title: label(&item["albumName"])?.to_owned(),
+        artist: artist(item),
+        public_time: label(&item["publicTime"])
+            .filter(|s| s.len() <= 64 && s.bytes().any(|b| b.is_ascii_digit()))
+            .unwrap_or_default()
+            .to_owned(),
+    })
+}
+
+// Skills 0.0.5 guarantees only the song title, display artist, MID and H5 URL.
+// Treat supplementary metadata as optional and require explicit duration units.
+fn duration_seconds(item: &Value) -> Option<f32> {
+    [
+        ("durationMs", 1000.0),
+        ("duration_ms", 1000.0),
+        ("durationMillis", 1000.0),
+        ("durationSec", 1.0),
+        ("durationSeconds", 1.0),
+        ("duration_sec", 1.0),
+    ]
+    .into_iter()
+    .find_map(|(field, scale)| {
+        let value = &item[field];
+        let n = match value.as_str() {
+            Some(s) if s.len() <= 24 && s.bytes().all(|b| b.is_ascii_digit() || b == b'.') => {
+                s.parse::<f64>().ok()?
+            }
+            _ => value.as_f64()?,
+        };
+        let seconds = (n / scale) as f32;
+        (seconds > 0.0 && seconds <= 86_400.0).then_some(seconds)
+    })
+}
+
+fn song_title(item: &Value) -> Option<String> {
+    let title = label(&item["songName"])?;
+    let version = ["songVersion", "versionName", "version"]
+        .into_iter()
+        .find_map(|field| {
+            collection_label(&item[field]).filter(|s| s.chars().any(char::is_alphabetic))
+        });
+    Some(crate::qm_catalog::online_title(item, title, None, version))
+}
+
+fn song(item: &Value) -> Option<(Hit, Option<f32>)> {
     // Keep only a bare MID. The UI constructs a canonical official link
     // through Share::Song, without forwarding any server-supplied URL.
-    let mid = match item["songMid"].as_str() {
-        Some(id) if !id.is_empty() => {
-            if id.len() > 64 || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+    let mid = match &item["songMid"] {
+        value if value.is_null() || value.as_str() == Some("") => {
+            let url = item["songH5Url"].as_str()?.trim();
+            if url.len() > 1024
+                || !url.starts_with("https://")
+                || url.chars().any(char::is_whitespace)
+            {
                 return None;
             }
-            id.to_owned()
+            let Share::Song(mid) = Share::parse(url)? else {
+                return None;
+            };
+            mid
         }
-        _ => match Share::parse(label(&item["songH5Url"])?)? {
-            Share::Song(mid) => mid,
-            _ => return None,
-        },
+        value => valid_mid(value)?.to_owned(),
     };
-    Some(Hit {
-        numeric_id: None,
+    let hit = Hit {
+        numeric_id: positive_number(&item["songId"]),
         mid,
-        title: label(&item["songName"])?.to_owned(),
-        artist: label(&item["singerName"]).unwrap_or_default().to_owned(),
-        album: String::new(),
-    })
+        title: song_title(item)?,
+        artist: artist(item),
+        album: label(&item["albumName"])
+            .or_else(|| label(&item["album"]["name"]))
+            .unwrap_or_default()
+            .to_owned(),
+    };
+    Some((hit, duration_seconds(item)))
 }
 
 fn rows(value: &Value) -> Result<&[Value], String> {
@@ -299,16 +517,29 @@ fn rows(value: &Value) -> Result<&[Value], String> {
         .ok_or_else(|| INVALID_DATA.into())
 }
 
+fn parsed_rows<T>(value: &Value, parse: fn(&Value) -> Option<T>) -> Result<Vec<T>, String> {
+    let items = rows(value)?;
+    let valid: Vec<_> = items.iter().filter_map(parse).collect();
+    if !items.is_empty() && valid.is_empty() {
+        return Err(INVALID_DATA.into());
+    }
+    Ok(valid)
+}
+
 fn collection_label(value: &Value) -> Option<&str> {
-    label(value).filter(|s| s.chars().count() <= 96 && !s.contains("://") && !s.starts_with("//"))
+    label(value).filter(|s| s.chars().count() <= 96)
+}
+
+fn positive_number(value: &Value) -> Option<u64> {
+    let id = match value.as_str() {
+        Some(s) if s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit()) => s.parse().ok()?,
+        _ => value.as_u64()?,
+    };
+    (id > 0).then_some(id)
 }
 
 fn positive_id(value: &Value) -> Option<i64> {
-    let id = match value.as_str() {
-        Some(s) if s.len() <= 19 && s.bytes().all(|b| b.is_ascii_digit()) => s.parse().ok()?,
-        _ => value.as_i64()?,
-    };
-    (id > 0).then_some(id)
+    i64::try_from(positive_number(value)?).ok()
 }
 
 fn playlist(item: &Value) -> Option<Collection> {
@@ -330,8 +561,8 @@ fn chart(item: &Value, group: &str) -> Option<Collection> {
     })
 }
 
-fn has_more(doc: &Value, page: Option<u32>) -> bool {
-    page.is_some_and(|n| n < i32::MAX as u32) && doc["hasMore"] == true
+fn has_more(doc: &Value, page: Option<u32>, count: usize) -> bool {
+    count != 0 && page.is_some_and(|n| n < i32::MAX as u32) && doc["hasMore"] == true
 }
 
 fn answer(request: &Request, doc: &Value) -> Result<Answer, String> {
@@ -346,7 +577,8 @@ fn answer(request: &Request, doc: &Value) -> Result<Answer, String> {
     {
         return Err(INVALID_DATA.into());
     }
-    let (heading, field, page) = match request {
+    let page = request.page();
+    let (heading, field) = match request {
         Request::Report(period, _) => {
             let report = qq_report::parse(doc, *period)?;
             if report.songs.len() > MAX_ROWS {
@@ -362,27 +594,34 @@ fn answer(request: &Request, doc: &Value) -> Result<Answer, String> {
                 heading: report.heading,
                 detail,
                 songs: report.songs,
-                collections: Vec::new(),
-                more: false,
+                ..Default::default()
             });
         }
-        Request::SearchLists(_, page) => {
-            let items = rows(&doc["playlists"])?;
-            let collections: Vec<_> = items.iter().filter_map(playlist).collect();
-            if !items.is_empty() && collections.is_empty() {
-                return Err(INVALID_DATA.into());
-            }
+        Request::SearchAlbums(_, index) => {
+            let mut albums = parsed_rows(&doc["albums"], album)?;
+            let mut seen = HashSet::new();
+            albums.retain(|row| seen.insert(row.mid.clone()));
+            let count = albums.len();
             return Ok(Answer {
-                day_seconds: None,
+                heading: "专辑搜索".into(),
+                detail: format!("第 {} 页 · {count} 张专辑", u64::from(*index) + 1),
+                more: has_more(doc, page, count),
+                albums,
+                ..Default::default()
+            });
+        }
+        Request::SearchLists(_, index) => {
+            let mut collections = parsed_rows(&doc["playlists"], playlist)?;
+            let mut seen = HashSet::new();
+            collections
+                .retain(|row| matches!(&row.request, Request::Playlist(id, _) if seen.insert(*id)));
+            let count = collections.len();
+            return Ok(Answer {
                 heading: "歌单搜索".into(),
-                detail: format!(
-                    "第 {} 页 · {} 个歌单",
-                    u64::from(*page) + 1,
-                    collections.len()
-                ),
-                songs: Vec::new(),
+                detail: format!("第 {} 页 · {count} 个歌单", u64::from(*index) + 1),
+                more: has_more(doc, page, count),
                 collections,
-                more: has_more(doc, Some(*page)),
+                ..Default::default()
             });
         }
         Request::Charts => {
@@ -402,32 +641,50 @@ fn answer(request: &Request, doc: &Value) -> Result<Answer, String> {
                 return Err(INVALID_DATA.into());
             }
             return Ok(Answer {
-                day_seconds: None,
                 heading: "音乐榜单".into(),
                 detail: format!("{} 个榜单", collections.len()),
-                songs: Vec::new(),
                 collections,
-                more: false,
+                ..Default::default()
             });
         }
-        Request::Search(_, page) => ("搜索结果", "songs", Some(*page)),
-        Request::Daily => ("每日推荐", "songlist", None),
-        Request::Radio => ("猜你喜欢", "songlist", None),
-        Request::Playlist(_, page) => (
+        Request::Search(..) => ("搜索结果", "songs"),
+        Request::Daily => ("每日推荐", "songlist"),
+        Request::Radio => ("猜你喜欢", "songlist"),
+        Request::Playlist(..) => (
             collection_label(&doc["dissName"]).unwrap_or("歌单详情"),
             "trackList",
-            Some(*page),
         ),
-        Request::Chart(_, page) => (
+        Request::Chart(..) => (
             collection_label(&doc["topName"]).unwrap_or("榜单详情"),
             "trackList",
-            Some(*page),
         ),
     };
-    let rows = rows(&doc[field])?;
-    let songs: Vec<_> = rows.iter().filter_map(song).collect();
-    if !rows.is_empty() && songs.is_empty() {
-        return Err(INVALID_DATA.into());
+    let entries = parsed_rows(&doc[field], song)?;
+    let mut songs: Vec<Hit> = Vec::with_capacity(entries.len());
+    let mut durations = HashMap::new();
+    let mut seen = HashMap::<String, usize>::new();
+    for (hit, duration) in entries {
+        if let Some(seconds) = duration {
+            durations.entry(hit.mid.clone()).or_insert(seconds);
+        }
+        // A second search row may complete missing credits without changing
+        // rank. Playlist repeats, on the other hand, are part of the sequence.
+        if matches!(request, Request::Search(..)) {
+            if let Some(&index) = seen.get(&hit.mid) {
+                let earlier = &mut songs[index];
+                earlier.numeric_id = earlier.numeric_id.or(hit.numeric_id);
+                earlier.title = crate::qq::display_title(&earlier.title, Some(&hit.title), None);
+                if earlier.album.is_empty() {
+                    earlier.album = hit.album;
+                }
+                if earlier.artist.is_empty() {
+                    earlier.artist = hit.artist;
+                }
+                continue;
+            }
+            seen.insert(hit.mid.clone(), songs.len());
+        }
+        songs.push(hit);
     }
     let count = songs.len();
     let detail = match page {
@@ -435,12 +692,12 @@ fn answer(request: &Request, doc: &Value) -> Result<Answer, String> {
         None => format!("{count} 首歌曲"),
     };
     Ok(Answer {
-        day_seconds: None,
         heading: heading.into(),
         detail,
         songs,
-        collections: Vec::new(),
-        more: has_more(doc, page),
+        durations,
+        more: has_more(doc, page, count),
+        ..Default::default()
     })
 }
 
@@ -452,7 +709,7 @@ mod tests {
     // client, operating system account, API key or remote request is needed.
     fn fixture(request: Request, doc: Value) -> Result<Answer, String> {
         let response = Response::new(Body::builder().data(doc.to_string()));
-        read_response(&request, response, &mut Instant::now())
+        read_response(&request, response, &mut Instant::now(), || Ok(()))
     }
 
     #[test]
@@ -496,6 +753,11 @@ mod tests {
                 json!({"topId":i32::MAX, "page":1}),
             ),
             (
+                Request::SearchAlbums(" 专辑 ".into(), 3),
+                "/discover/search",
+                json!({"keyword":"专辑", "type":"1", "page":3}),
+            ),
+            (
                 Request::SearchLists(" 测试 ".into(), 2),
                 "/discover/search",
                 json!({"keyword":"测试", "type":"2", "page":2}),
@@ -515,6 +777,12 @@ mod tests {
             Request::Search(" ".into(), 0),
             Request::Search("词".repeat(129), 0),
             Request::Search("词".into(), u32::MAX),
+            Request::SearchAlbums("词".into(), u32::MAX),
+            Request::SearchAlbums("词\u{202e}词".into(), 0),
+            Request::SearchAlbums("https://example.invalid".into(), 0),
+            Request::SearchAlbums("词 QMK-example".into(), 0),
+            Request::SearchAlbums("".into(), 0),
+            Request::SearchAlbums("词".repeat(129), 0),
             Request::SearchLists("词\n词".into(), 0),
             Request::SearchLists(" ".into(), 0),
             Request::SearchLists("词".repeat(129), 0),
@@ -528,6 +796,163 @@ mod tests {
         ] {
             assert!(request.payload().is_err());
         }
+    }
+
+    #[test]
+    fn paging_preserves_query_identity_and_requires_real_progress() {
+        let last = i32::MAX as u32;
+        for (first, second, field) in [
+            (
+                Request::Search("词".into(), 0),
+                Request::Search("词".into(), 1),
+                "songs",
+            ),
+            (
+                Request::SearchLists("乙".into(), 0),
+                Request::SearchLists("乙".into(), 1),
+                "playlists",
+            ),
+            (
+                Request::SearchAlbums("丙".into(), 0),
+                Request::SearchAlbums("丙".into(), 1),
+                "albums",
+            ),
+            (Request::Chart(27, 0), Request::Chart(27, 1), "trackList"),
+            (
+                Request::Playlist(55, 0),
+                Request::Playlist(55, 1),
+                "trackList",
+            ),
+        ] {
+            assert!(!first.is_continuation());
+            assert_eq!(first.next_page().as_ref(), Some(&second));
+            assert!(second.is_continuation());
+            let empty = fixture(first, json!({(field): [], "hasMore":true})).unwrap();
+            assert!(!empty.more);
+        }
+        for req in [
+            Request::Search("词".into(), last),
+            Request::SearchAlbums("词".into(), last),
+            Request::SearchLists("词".into(), last),
+            Request::Chart(1, last),
+            Request::Playlist(1, last),
+            Request::Radio,
+            Request::Daily,
+            Request::Charts,
+            Request::Report(Period::Week, Devices::Mobile),
+        ] {
+            assert!(req.next_page().is_none());
+        }
+        for invalid in [json!("true"), json!(1), Value::Null, json!({})] {
+            assert!(!has_more(&json!({"hasMore":invalid}), Some(0), 1));
+        }
+    }
+
+    #[test]
+    fn album_search_preserves_credits_but_cannot_emit_songs_or_urls() {
+        let req = Request::SearchAlbums("春".into(), 1);
+        let data = json!({
+            "hasMore":true,
+            "albums":[
+                {"albumMid":"A01","albumName":" 合成春日 ","singerName":"甲 & 乙","publicTime":"2026-02-10",
+                 "albumDesc":"PRIVATE","albumH5Url":"https://other.invalid/"},
+                {"albumMid":"A01","albumName":"重复记录"},
+                {"albumMid":"a01","albumName":"合成春日", "singerName":["甲", {"singerName":"丙"}],
+                 "publicTime":"https://other.invalid/2026"},
+                {"albumMid":"../B02","albumName":"坏路径"},
+                {"songMid":"C03","albumName":"错误标识"},
+                {"albumMid":"D04","albumName":"换\n行"},
+                {"albumMid":"E05","albumName":"qmk-PRIVATE"}
+            ],
+            "songs":[{"songMid":"F06","songName":"不应显示"}]
+        });
+        let a = fixture(req.clone(), data).unwrap();
+        assert!(a.more && a.songs.is_empty() && a.collections.is_empty() && a.durations.is_empty());
+        assert_eq!(a.albums.len(), 2);
+        assert_eq!(
+            a.albums[0],
+            Album {
+                mid: "A01".into(),
+                title: "合成春日".into(),
+                artist: "甲 & 乙".into(),
+                public_time: "2026-02-10".into()
+            }
+        );
+        assert_eq!(a.albums[1].mid, "a01");
+        assert_eq!(a.albums[1].artist, "甲 / 丙");
+        assert!(a.albums[1].public_time.is_empty());
+        for malformed in [
+            json!({"songs":[]}),
+            json!({"albums":[{"albumMid":"A","albumName":""}]}),
+            json!({"albums":vec![Value::Null;MAX_ROWS+1]}),
+        ] {
+            assert!(fixture(req.clone(), malformed).is_err());
+        }
+    }
+
+    #[test]
+    fn optional_metadata_preserves_versions_credits_ids_and_duration_units() {
+        let rows = json!([
+            {"songMid":"A", "songId":"9007199254740993", "songName":"甲", "songVersion":"Live",
+             "singerList":[{"name":"乙"}, "丙", {"singerName":"丁"}, "换\n行"],
+             "albumName":"专辑", "durationMs":"123456"},
+            {"songMid":"B", "songName":"甲（Live）", "versionName":"(live)", "durationSec":123.5,
+             "singerName":"乙 / 丙 & 丁", "songId":-5},
+            {"songMid":"C", "songName":"丙", "version":42, "sum":12, "listenTime":1000,
+             "duration":5000, "songId":1.5, "albumName":"https://example.invalid"},
+            {"songMid":"D", "songName":"丁", "songId":"+1", "durationMs":1500},
+            {"songMid":"A", "songName":"重复", "durationMs":4000},
+            {"songMid":false, "songName":"错误标识", "songH5Url":"https://i2.y.qq.com/a/song/X"}
+        ]);
+        let a = fixture(Request::Search("甲".into(), 0), json!({"songs":rows})).unwrap();
+        assert_eq!(a.songs.len(), 4);
+        assert_eq!(a.songs[0].title, "甲 (Live)");
+        assert_eq!(a.songs[0].artist, "乙 / 丙 / 丁");
+        assert_eq!(a.songs[0].album, "专辑");
+        assert_eq!(a.songs[0].numeric_id, Some(9_007_199_254_740_993));
+        assert_eq!(a.songs[1].title, "甲（Live）");
+        assert_eq!(a.songs[1].artist, "乙 / 丙 & 丁");
+        assert_eq!(a.songs[2].title, "丙");
+        assert!(a.songs[2].album.is_empty());
+        assert!(a.songs[1..].iter().all(|row| row.numeric_id.is_none()));
+        assert_eq!(a.durations["A"], 123.456);
+        assert_eq!(a.durations["B"], 123.5);
+        assert!(!a.durations.contains_key("C"));
+        assert_eq!(a.durations["D"], 1.5);
+        let b = fixture(Request::Playlist(55, 0), json!({"trackList":rows})).unwrap();
+        assert_eq!(b.songs.len(), 5);
+        assert_eq!(b.songs[4].mid, "A");
+        assert_eq!(b.durations["A"], 123.456);
+        for n in [
+            json!(-1),
+            json!(0),
+            json!("NaN"),
+            json!("1e99"),
+            json!(true),
+            json!(86_401),
+        ] {
+            assert!(duration_seconds(&json!({"durationSeconds":n})).is_none());
+        }
+    }
+
+    #[test]
+    fn duplicate_search_hits_fill_missing_metadata_without_reordering() {
+        let tracks = json!({"songs":[
+            {"songMid":"A","songName":"合成曲"},
+            {"songMid":"B","songName":"乙","songId":"18446744073709551616"},
+            {"songMid":"A","songName":"合成曲 (Live)","songId":u64::MAX.to_string(),
+             "album":{"name":"现场录音"},"singer":[{"name":"甲"},{"name":"乙"}],"durationSeconds":143}
+        ]});
+        let a = fixture(Request::Search("示例".into(), 0), tracks).unwrap();
+        assert_eq!(a.songs.len(), 2);
+        assert_eq!(a.songs[0].mid, "A");
+        assert_eq!(a.songs[0].numeric_id, Some(u64::MAX));
+        assert_eq!(a.songs[0].title, "合成曲 (Live)");
+        assert_eq!(a.songs[0].artist, "甲 / 乙");
+        assert_eq!(a.songs[0].album, "现场录音");
+        assert_eq!(a.durations["A"], 143.0);
+        assert_eq!(a.songs[1].mid, "B");
+        assert_eq!(a.songs[1].numeric_id, None);
     }
 
     #[test]
@@ -708,6 +1133,59 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_stops_old_tickets_and_does_not_keep_the_key_alive() {
+        let client = Client::new("qmk-offline-fixture").unwrap();
+        let previous = client.ticket();
+        let next = *client.transport.next.lock().unwrap();
+        assert!(previous.check().is_ok());
+        client.cancel();
+        // The payload itself is invalid too, so no I/O can occur even if
+        // the cancellation check were to regress.
+        let error = previous.query(&Request::Playlist(0, 0)).err().unwrap();
+        assert_eq!(error, CANCELLED);
+        assert_eq!(*client.transport.next.lock().unwrap(), next);
+        let current = client.ticket();
+        assert!(current.check().is_ok());
+        drop(client);
+        assert!(current.bearer.upgrade().is_none());
+        assert_eq!(current.check().unwrap_err(), CANCELLED);
+    }
+
+    #[test]
+    fn cancellation_interrupts_body_consumption_without_losing_the_cooldown() {
+        use std::cell::Cell;
+        let checks = Cell::new(0);
+        let response = Response::new(Body::builder().data("x".repeat(32 * 1024)));
+        let mut next = Instant::now();
+        let err = read_response(&Request::Daily, response, &mut next, || {
+            checks.set(checks.get() + 1);
+            if checks.get() > 1 {
+                Err(CANCELLED.into())
+            } else {
+                Ok(())
+            }
+        })
+        .err()
+        .unwrap();
+        assert_eq!(err, CANCELLED);
+        assert_eq!(checks.get(), 2);
+
+        let response = Response::builder()
+            .status(429)
+            .header("Retry-After", "60")
+            .body(Body::builder().data(""))
+            .unwrap();
+        let before = Instant::now();
+        assert!(
+            read_response(&Request::Daily, response, &mut next, || Err(
+                CANCELLED.into()
+            ))
+            .is_err()
+        );
+        assert!(next >= before + Duration::from_secs(60));
+    }
+
+    #[test]
     fn no_follow_or_retry_and_server_cooldown_is_honored() {
         for code in [302_u16, 307, 401, 403, 429, 500] {
             let response = Response::builder()
@@ -718,10 +1196,13 @@ mod tests {
                 .unwrap();
             let now = Instant::now();
             let mut next = now;
-            let error = read_response(&Request::Daily, response, &mut next)
+            let error = read_response(&Request::Daily, response, &mut next, || Ok(()))
                 .err()
                 .unwrap();
-            assert_eq!(error == AUTH_ERROR, matches!(code, 401 | 403));
+            assert_eq!(error == AUTH_ERROR, code == 401);
+            if code == 403 {
+                assert!(error.contains("保留授权"));
+            }
             if code == 429 {
                 assert!(next >= now + Duration::from_secs(45));
             }
@@ -729,7 +1210,7 @@ mod tests {
         let response = Response::new(Body::builder().data(r#"{"ret":1,"sub_ret":"429"}"#));
         let now = Instant::now();
         let mut next = now;
-        assert!(read_response(&Request::Daily, response, &mut next).is_err());
+        assert!(read_response(&Request::Daily, response, &mut next, || Ok(())).is_err());
         assert!(next >= now + Duration::from_secs(30));
     }
 

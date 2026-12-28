@@ -1,14 +1,16 @@
 //! Session-only OpenSubsonic account and asynchronous track selection.
-use crate::provider::{Server, Song, StreamCache, Transfer};
+use crate::{
+    progressive::Reader,
+    provider::{Server, Song, Transfer},
+};
 use egui::{
     Align, Button, Color32, Context, FontId, Id, Key, Label, Layout, Rect, RichText, ScrollArea,
     Stroke, TextEdit, Ui, UiBuilder, vec2,
 };
 use std::{
-    path::{Path, PathBuf},
     sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
+        Arc, Weak,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, Receiver, TryRecvError},
     },
     thread,
@@ -24,32 +26,113 @@ const KEY_ID: &str = "private-library-key";
 const ADDRESS_ID: &str = "private-library-address";
 const SEARCH_ID: &str = "private-library-search";
 
-type Selection = (Song, StreamCache, PathBuf);
+const DISCONNECTED: &str = "曲库连接已中断";
+
+pub(crate) struct Selection {
+    pub song: Song,
+    pub server_id: String,
+    pub stream: Playback,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SongAction {
+    Play,
+    PlayNext,
+}
+
+/// Owned by the player, including while paused or seeking. The page holds a
+/// weak reference so leaving the library never cuts off an accepted stream.
+pub(crate) struct Playback {
+    active: Arc<Active>,
+    completion: Option<Receiver<Reply>>,
+}
+
+struct Active {
+    audio: Audio,
+    transfer: Download,
+    finished: AtomicBool,
+    cancelled: AtomicBool,
+}
+
+impl Active {
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.transfer.progress.cancel();
+        self.audio.reader.cancel();
+    }
+}
+
+impl Playback {
+    pub(crate) fn reader(&self) -> Reader {
+        self.active.audio.reader.clone()
+    }
+
+    pub(crate) fn extension(&self) -> &'static str {
+        self.active.audio.extension
+    }
+
+    pub(crate) fn take_lyrics(&self) -> Option<String> {
+        self.active.transfer.progress.take_lyrics()
+    }
+
+    /// Called from the app tick even offscreen. Completion delivers optional
+    /// lyrics once. It never starts playback again or resets the seek position.
+    pub(crate) fn poll(&mut self) -> Option<Result<Option<String>, String>> {
+        let result = if self.active.cancelled.swap(false, Ordering::AcqRel) {
+            Err("已停止个人服务器播放".into())
+        } else {
+            match self.completion.as_ref()?.try_recv() {
+                Err(TryRecvError::Empty) => return None,
+                Ok(Ok(ResultData::Finished(lyrics))) => Ok(lyrics),
+                Ok(Err(message)) => Err(message),
+                _ => Err(DISCONNECTED.into()),
+            }
+        };
+        self.completion = None;
+        self.active.finished.store(true, Ordering::Release);
+        Some(result)
+    }
+}
+
+type Reply = Result<ResultData, String>;
 
 enum ResultData {
     Songs(Server, Vec<Song>),
-    Audio(Selection),
+    Ready(Audio),
+    Finished(Option<String>),
+}
+
+struct Audio {
+    reader: Reader,
+    extension: &'static str,
+}
+
+impl Drop for Audio {
+    fn drop(&mut self) {
+        // Also wakes a decoder blocked on a future byte when switching songs.
+        self.reader.cancel();
+    }
 }
 
 struct Pending {
     queued: Option<Box<dyn FnOnce() + Send>>,
-    rx: Receiver<Result<ResultData, String>>,
+    rx: Receiver<Reply>,
     message: String,
     transfer: Option<Download>,
 }
 
 struct Download {
-    song_id: String,
+    song: Song,
+    server_id: String,
+    from_queue: bool,
     progress: Arc<Transfer>,
 }
 
-impl Drop for Pending {
+impl Drop for Download {
     fn drop(&mut self) {
-        if let Some(transfer) = &self.transfer {
-            transfer.progress.cancel();
-        }
-        // An unclaimed reply owns the handles. A late send fails after this
-        // drop and releases the cache in the worker.
+        // Ownership moves from Pending to Playback on the first audio event.
+        // Cancel either an unclaimed selection or the player's old transfer.
+        self.progress.cancel();
     }
 }
 
@@ -62,7 +145,9 @@ pub struct Sources {
     qq_title: Option<String>,
     server: Option<Server>,
     songs: Vec<Song>,
+    next: Option<(String, Song)>,
     pending: Option<Pending>,
+    active: Weak<Active>,
     searched: bool,
     error: Option<String>,
     last_frame: Option<u64>,
@@ -70,20 +155,48 @@ pub struct Sources {
 }
 
 impl Sources {
-    /// Called when navigation hides this page. A search may finish offscreen,
-    /// but audio may only be handed off on the page where it was selected.
-    pub fn deactivate(&mut self) {
-        if self
-            .pending
+    pub(crate) fn server_id(&self) -> Option<&str> {
+        self.server.as_ref().map(Server::identifier)
+    }
+
+    /// A one-shot queue edit. Never pass a session client to the queue or
+    /// accept an old selection under another server's identity.
+    pub(crate) fn take_next(&mut self) -> Option<(String, Song)> {
+        let (id, song) = self.next.take()?;
+        (self.server_id() == Some(id.as_str())).then_some((id, song))
+    }
+
+    pub(crate) fn song_pending(&self) -> bool {
+        self.pending
             .as_ref()
             .is_some_and(|job| job.transfer.is_some())
-        {
+    }
+
+    pub(crate) fn queue_pending(&self) -> bool {
+        self.pending
+            .as_ref()
+            .and_then(|job| job.transfer.as_ref())
+            .is_some_and(|transfer| transfer.from_queue)
+    }
+
+    pub(crate) fn cancel_song(&mut self) {
+        if self.song_pending() {
             self.pending = None;
+        }
+    }
+
+    /// Unclaimed page requests expire on navigation. Explicit queue selections
+    /// and accepted playback belong to the player, even in immersive mode.
+    pub fn deactivate(&mut self) {
+        self.next = None;
+        if !self.queue_pending() {
+            self.cancel_song();
         }
         self.last_frame = None;
     }
 
     fn invalidate_results(&mut self) {
+        self.next = None;
         self.pending = None;
         self.error = None;
         self.songs.clear();
@@ -115,7 +228,7 @@ impl Sources {
         ctx.request_repaint();
     }
 
-    pub fn show(&mut self, ui: &mut Ui, rect: Rect, data_dir: &Path) -> Option<Selection> {
+    pub fn show(&mut self, ui: &mut Ui, rect: Rect) -> Option<Selection> {
         let frame = ui.ctx().cumulative_frame_nr();
         // A frame in which this page was not shown breaks the user's play intent.
         if self
@@ -142,7 +255,7 @@ impl Sources {
                         self.connection(ui);
                     });
             } else {
-                self.library(ui, data_dir);
+                self.library(ui);
             }
         });
         // Process cancel, logout, a changed query or a new selection before
@@ -155,8 +268,8 @@ impl Sources {
         ctx: &Context,
         message: String,
         transfer: Option<Download>,
-        task: impl FnOnce() -> Result<ResultData, String> + Send + 'static,
-    ) {
+        task: impl FnOnce(&mpsc::Sender<Reply>) -> Reply + Send + 'static,
+    ) -> Result<(), String> {
         self.pending = None;
         self.error = None;
         let (tx, rx) = mpsc::channel();
@@ -165,25 +278,24 @@ impl Sources {
             message,
             transfer,
             queued: Some(Box::new(move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task))
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| task(&tx)))
                     .unwrap_or_else(|_| Err("曲库请求失败，请重试".into()));
-                // Dropping the receiver on cancellation releases unclaimed handles.
                 let _ = tx.send(result);
             })),
         });
-        self.launch_pending(ctx);
         ctx.request_repaint();
+        self.launch_pending(ctx)
     }
 
     // Only the UI thread starts jobs. Keep at most two workers to allow one
     // cancelled read to finish while the most recent selection starts.
     // Replacing Pending drops a queued job before it can touch the network.
-    fn launch_pending(&mut self, ctx: &Context) {
+    fn launch_pending(&mut self, ctx: &Context) -> Result<(), String> {
         if self.running.load(Ordering::Acquire) >= 2 {
-            return;
+            return Ok(());
         }
         let Some(run) = self.pending.as_mut().and_then(|p| p.queued.take()) else {
-            return;
+            return Ok(());
         };
         let repaint = ctx.clone();
         let running = self.running.clone();
@@ -200,19 +312,43 @@ impl Sources {
         {
             self.running.fetch_sub(1, Ordering::AcqRel);
             self.pending = None;
-            self.error = Some("无法启动曲库任务，请稍后重试".into());
+            ctx.request_repaint();
+            return Err("无法启动曲库任务，请稍后重试".into());
         }
+        Ok(())
     }
 
     fn poll(&mut self, ctx: &Context) -> Option<Selection> {
-        self.launch_pending(ctx);
+        if self.queue_pending() {
+            return None;
+        }
+        match self.poll_response(ctx)? {
+            Ok(selection) => Some(selection),
+            Err(message) => {
+                self.error = Some(message);
+                None
+            }
+        }
+    }
+
+    pub(crate) fn poll_queue(&mut self, ctx: &Context) -> Option<Result<Selection, String>> {
+        if !self.queue_pending() {
+            return None;
+        }
+        self.poll_response(ctx)
+    }
+
+    fn poll_response(&mut self, ctx: &Context) -> Option<Result<Selection, String>> {
+        if let Err(message) = self.launch_pending(ctx) {
+            return Some(Err(message));
+        }
         let job = self.pending.as_ref()?;
         let result = match job.rx.try_recv() {
             Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => Err("曲库连接已中断".into()),
+            Err(TryRecvError::Disconnected) => Err(DISCONNECTED.into()),
             Ok(result) => result,
         };
-        self.pending = None;
+        let job = self.pending.take()?;
         ctx.request_repaint();
         match result {
             Ok(ResultData::Songs(server, songs)) => {
@@ -225,13 +361,42 @@ impl Sources {
                 self.searched = true;
                 self.reset_scroll = true;
             }
-            Ok(ResultData::Audio(audio)) => return Some(audio),
-            Err(message) => self.error = Some(message),
+            Ok(ResultData::Ready(audio)) => {
+                let transfer = job.transfer?;
+                // A transfer may have failed while the window was minimized.
+                // Don't replace the current song with an unusable stream.
+                if let Some(error) = audio.reader.error() {
+                    return Some(Err(match job.rx.try_recv() {
+                        Ok(Err(message)) => message,
+                        _ => error.to_string(),
+                    }));
+                }
+                let active = Arc::new(Active {
+                    audio,
+                    transfer,
+                    finished: AtomicBool::new(false),
+                    cancelled: AtomicBool::new(false),
+                });
+                self.active = Arc::downgrade(&active);
+                return Some(Ok(Selection {
+                    song: active.transfer.song.clone(),
+                    server_id: active.transfer.server_id.clone(),
+                    stream: Playback {
+                        active,
+                        completion: Some(job.rx),
+                    },
+                }));
+            }
+            Ok(ResultData::Finished(_)) => return Some(Err("曲库没有返回可播放的音频".into())),
+            Err(message) => return Some(Err(message)),
         }
         None
     }
 
     fn clear(&mut self, ctx: &Context) {
+        if let Some(active) = self.active.upgrade() {
+            active.cancel();
+        }
         *self = Self {
             running: self.running.clone(),
             ..Self::default()
@@ -239,6 +404,7 @@ impl Sources {
         for name in [ADDRESS_ID, KEY_ID, SEARCH_ID] {
             TextEdit::store_state(ctx, Id::new(name), Default::default());
         }
+        ctx.request_repaint();
     }
 
     fn connection(&mut self, ui: &mut Ui) {
@@ -307,29 +473,118 @@ impl Sources {
     fn search(&mut self, ctx: &Context, server: Server, message: &str) {
         self.invalidate_results();
         let query = self.query.clone();
-        self.start(ctx, message.to_owned(), None, move || {
+        if let Err(message) = self.start(ctx, message.to_owned(), None, move |_| {
             let songs = server.search(&query)?;
             Ok(ResultData::Songs(server, songs))
-        });
+        }) {
+            self.error = Some(message);
+        }
+    }
+
+    /// The queue only stores a song and its source identifier. Resolve the
+    /// session here, so a stale queue can never send its ID to a new server.
+    pub(crate) fn start_song(
+        &mut self,
+        ctx: &Context,
+        server_id: &str,
+        song: &Song,
+    ) -> Result<(), String> {
+        // Even a request that cannot be fulfilled supersedes the old choice.
+        self.cancel_song();
+        let Some(server) = self.server.clone().filter(|s| s.identifier() == server_id) else {
+            return Err("请先连接这首歌曲所属的个人服务器".into());
+        };
+        self.request_song(ctx, server, song.clone(), true)
+    }
+
+    fn request_song(
+        &mut self,
+        ctx: &Context,
+        server: Server,
+        song: Song,
+        from_queue: bool,
+    ) -> Result<(), String> {
+        let repaint = ctx.clone();
+        let progress = Arc::new(Transfer::notifying(move |delay| {
+            repaint.request_repaint_after(delay)
+        }));
+        let server = server.for_transfer(progress.clone());
+        let transfer = Download {
+            song: song.clone(),
+            server_id: server.identifier().to_owned(),
+            from_queue,
+            progress,
+        };
+        let repaint = ctx.clone();
+        self.start(ctx, song.title.clone(), Some(transfer), move |tx| {
+            let lyrics = server.fetch_progressive(&song, |reader, extension| {
+                let audio = Audio { reader, extension };
+                if tx.send(Ok(ResultData::Ready(audio))).is_ok() {
+                    // Wake immediately for the first playable bytes, independent
+                    // of throttled progress updates or the end of the request.
+                    repaint.request_repaint();
+                }
+            })?;
+            Ok(ResultData::Finished(lyrics))
+        })
+    }
+
+    fn choose_song(&mut self, ctx: &Context, action: SongAction, song: Song) {
+        let Some(server) = self.server.as_ref() else {
+            return;
+        };
+        match action {
+            SongAction::PlayNext => self.next = Some((server.identifier().to_owned(), song)),
+            SongAction::Play => {
+                if let Err(message) = self.request_song(ctx, server.clone(), song, false) {
+                    self.error = Some(message);
+                }
+            }
+        }
+    }
+
+    fn buffering(&self) -> Option<Arc<Active>> {
+        self.active
+            .upgrade()
+            .filter(|a| !a.finished.load(Ordering::Acquire))
     }
 
     fn status(&mut self, ui: &mut Ui) {
-        if let Some(job) = &self.pending {
-            let mut cancel = false;
-            let (message, progress) = if job.queued.is_some() {
+        let active = self.buffering();
+        let status = if let Some(job) = &self.pending {
+            Some(if job.queued.is_some() {
                 (format!("等待上一项取消 · {}", job.message), None)
             } else if let Some(transfer) = &job.transfer {
                 let (received, total) = transfer.progress.snapshot();
                 transfer_status(&job.message, received, total)
             } else {
                 (job.message.clone(), None)
-            };
+            })
+        } else {
+            active.as_ref().map(|a| {
+                let (received, total) = a.transfer.progress.snapshot();
+                let (text, fraction) = transfer_status(&a.transfer.song.title, received, total);
+                (format!("流式播放 · {text}"), fraction)
+            })
+        };
+        if let Some((message, progress)) = status {
+            let mut cancel = false;
             ui.horizontal(|ui| {
                 clipped(ui, &message, ui.available_width() - 76., MUTED);
-                cancel = ui.add(secondary("取消")).clicked();
+                cancel = ui
+                    .add(secondary(if self.pending.is_some() {
+                        "取消"
+                    } else {
+                        "停止"
+                    }))
+                    .clicked();
             });
             if cancel {
-                self.pending = None;
+                if self.pending.is_some() {
+                    self.pending = None;
+                } else if let Some(active) = active {
+                    active.cancel();
+                }
                 ui.ctx().request_repaint();
             } else if let Some(fraction) = progress {
                 ui.add(
@@ -345,7 +600,7 @@ impl Sources {
         }
     }
 
-    fn library(&mut self, ui: &mut Ui, data_dir: &Path) {
+    fn library(&mut self, ui: &mut Ui) {
         let mut clear = false;
         ui.horizontal(|ui| {
             let (dot, _) = ui.allocate_exact_size(vec2(8., 8.), egui::Sense::hover());
@@ -428,36 +683,30 @@ impl Sources {
             list = list.vertical_scroll_offset(0.);
         }
         let mut selected = None;
+        let active = self.buffering();
         list.show(ui, |ui| {
             for (index, song) in self.songs.iter().enumerate() {
-                ui.push_id(index, |ui| {
-                    let enabled = self.pending.as_ref().is_none_or(|job| {
-                        job.transfer.as_ref().is_some_and(|t| t.song_id != song.id)
-                    });
-                    if song_row(ui, song, enabled) {
-                        selected = Some(song.clone());
+                ui.push_id((index, &song.id), |ui| {
+                    let blocked = if active
+                        .as_ref()
+                        .is_some_and(|a| a.transfer.song.id == song.id)
+                    {
+                        Some("缓冲中")
+                    } else if self.pending.as_ref().is_some_and(|job| {
+                        job.transfer.as_ref().is_none_or(|t| t.song.id == song.id)
+                    }) {
+                        Some("准备中")
+                    } else {
+                        None
+                    };
+                    if let Some(action) = song_row(ui, song, blocked) {
+                        selected = Some((action, song.clone()));
                     }
                 });
             }
         });
-        if let Some(song) = selected
-            && let Some(server) = self.server.clone()
-        {
-            let data_dir = data_dir.to_owned();
-            let repaint = ui.ctx().clone();
-            let progress = Arc::new(Transfer::notifying(move |delay| {
-                repaint.request_repaint_after(delay)
-            }));
-            let server = server.for_transfer(progress.clone());
-            let transfer = Download {
-                song_id: song.id.clone(),
-                progress,
-            };
-            self.start(ui.ctx(), song.title.clone(), Some(transfer), move || {
-                let cache = server.fetch(&song, &data_dir)?;
-                let path = cache.path().to_owned();
-                Ok(ResultData::Audio((song, cache, path)))
-            });
+        if let Some((action, song)) = selected {
+            self.choose_song(ui.ctx(), action, song);
         }
     }
 }
@@ -472,17 +721,17 @@ fn transfer_status(title: &str, received: u64, total: Option<u64>) -> (String, O
     };
     if let Some(total) = total.filter(|&n| n > 0) {
         if received >= total {
-            return (format!("正在校验 · {title}"), Some(1.));
+            return (format!("已缓冲 · {title}"), Some(1.));
         }
         let percent = received.saturating_mul(100) / total;
         let text = format!(
-            "{percent}%    {} / {} · {title}",
+            "已缓冲 {percent}%    {} / {} · {title}",
             size(received),
             size(total)
         );
         (text, Some(received as f32 / total as f32))
     } else if received > 0 {
-        (format!("已接收 {} · {title}", size(received)), None)
+        (format!("已缓冲 {} · {title}", size(received)), None)
     } else {
         (format!("正在准备 · {title}"), None)
     }
@@ -499,11 +748,15 @@ fn query_part(value: &str) -> String {
         .collect()
 }
 
-fn song_row(ui: &mut Ui, song: &Song, enabled: bool) -> bool {
+fn song_row(ui: &mut Ui, song: &Song, blocked: Option<&'static str>) -> Option<SongAction> {
     ui.horizontal(|ui| {
         let width = ui.available_width();
-        let show_time = width >= 330.;
-        let details = (width - if show_time { 146. } else { 84. }).max(50.);
+        // Keep both actions separate and in fixed columns. Drop the duration
+        // before truncating the controls on narrow windows.
+        let gap = ui.spacing().item_spacing.x;
+        let actions = 96. + 64. + 2. * gap;
+        let show_time = width >= actions + gap + 52. + 180.;
+        let details = (width - actions - if show_time { 52. + gap } else { 0. }).max(1.);
         ui.allocate_ui_with_layout(vec2(details, 52.), Layout::top_down(Align::Min), |ui| {
             ui.set_width(details);
             ui.spacing_mut().item_spacing.y = 3.;
@@ -526,8 +779,23 @@ fn song_row(ui: &mut Ui, song: &Song, enabled: bool) -> bool {
             };
             clipped(ui, &label, 52., MUTED);
         }
-        ui.add_enabled(enabled, secondary(if enabled { "播放" } else { "准备中" }))
-            .clicked()
+        let next = ui
+            .add(secondary("下一首播放").min_size(vec2(96., 32.)))
+            .on_hover_text("加入播放队列，当前歌曲继续播放")
+            .clicked();
+        let play = ui
+            .add_enabled(
+                blocked.is_none(),
+                secondary(blocked.unwrap_or("播放")).fill(SURFACE),
+            )
+            .clicked();
+        if next {
+            Some(SongAction::PlayNext)
+        } else if play {
+            Some(SongAction::Play)
+        } else {
+            None
+        }
     })
     .inner
 }
@@ -600,10 +868,20 @@ fn secondary(text: &'static str) -> Button<'static> {
 }
 
 #[cfg(test)]
+impl Sources {
+    pub(crate) fn connect_fixture(&mut self, server: Server) {
+        self.server = Some(server);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::tests::{mock, scratch};
-    use std::time::{Duration, Instant};
+    use crate::{progressive, provider::tests::mock};
+    use std::{
+        io::{Read, Seek, SeekFrom, Write},
+        time::{Duration, Instant},
+    };
 
     fn search_server() -> (
         Server,
@@ -627,8 +905,116 @@ mod tests {
         }
     }
 
+    const SOURCE: &str = "https://music.example.com/rest/";
+
+    fn pending_song(page: &mut Sources, from_queue: bool) -> mpsc::Sender<Reply> {
+        let (tx, rx) = mpsc::channel();
+        page.pending = Some(Pending {
+            queued: None,
+            rx,
+            message: "准备中".into(),
+            transfer: Some(Download {
+                song: sample_song(),
+                server_id: SOURCE.into(),
+                from_queue,
+                progress: Arc::default(),
+            }),
+        });
+        tx
+    }
+
+    fn ready(reader: Reader) -> Reply {
+        Ok(ResultData::Ready(Audio {
+            reader,
+            extension: "wav",
+        }))
+    }
+
+    fn server_frame(
+        ctx: &Context,
+        page: &mut Sources,
+        width: f32,
+        click: Option<egui::Pos2>,
+    ) -> std::collections::HashMap<String, Rect> {
+        let area = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 334.));
+        let mut input = egui::RawInput {
+            screen_rect: Some(area),
+            ..Default::default()
+        };
+        if let Some(pos) = click {
+            input.events.push(egui::Event::PointerMoved(pos));
+            for pressed in [true, false] {
+                input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+        }
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    assert!(page.show(ui, area).is_none());
+                });
+        });
+        let mut labels = std::collections::HashMap::new();
+        for shape in output.shapes {
+            if let egui::Shape::Text(text) = shape.shape {
+                let bounds = text.visual_bounding_rect();
+                if shape.clip_rect.expand(3.).contains_rect(bounds) {
+                    labels.insert(text.galley.text().to_owned(), bounds);
+                }
+            }
+        }
+        labels
+    }
+
     #[test]
-    fn shows_known_size_unknown_size_and_validation_without_fake_percentages() {
+    fn next_and_play_are_distinct_and_queueing_never_starts_or_replaces_a_transfer() {
+        let (server, task) = search_server();
+        let mut songs = server.search("测试曲目").unwrap();
+        task.join().unwrap();
+        songs[0].title = "长标题".repeat(80);
+        for width in [320., 658.] {
+            let ctx = Context::default();
+            crate::design::setup(&ctx);
+            let mut page = Sources {
+                server: Some(server.clone()),
+                address: server.identifier().to_owned(),
+                songs: songs.clone(),
+                // Keep even a direct play request queued, without fetching audio.
+                running: Arc::new(AtomicUsize::new(2)),
+                ..Default::default()
+            };
+            let labels = server_frame(&ctx, &mut page, width, None);
+            let next = labels["下一首播放"];
+            let play = labels["播放"];
+            assert!(next.right() + 10. < play.left());
+            server_frame(&ctx, &mut page, width, Some(next.center()));
+            assert!(page.pending.is_none() && !page.song_pending());
+            let (id, song) = page.take_next().unwrap();
+            assert_eq!(id, server.identifier());
+            assert_eq!(song.id, "selected-by-user");
+            assert!(page.take_next().is_none());
+
+            server_frame(&ctx, &mut page, width, Some(play.center()));
+            assert!(page.song_pending() && !page.queue_pending());
+            assert!(page.take_next().is_none());
+            let busy = server_frame(&ctx, &mut page, width, None);
+            server_frame(&ctx, &mut page, width, Some(busy["下一首播放"].center()));
+            assert!(page.song_pending() && page.next.is_some());
+            page.clear(&ctx);
+            page.server = Some(server.clone());
+            assert!(page.take_next().is_none());
+            page.next = Some((SOURCE.into(), sample_song()));
+            assert!(page.take_next().is_none() && page.next.is_none());
+        }
+    }
+
+    #[test]
+    fn shows_buffered_bytes_without_assuming_an_unknown_total() {
         let (label, fraction) = transfer_status("示例", 512, Some(1024));
         assert!(label.contains("50%") && label.contains("示例"));
         assert_eq!(fraction, Some(0.5));
@@ -643,29 +1029,15 @@ mod tests {
     fn edit_or_page_exit_cancels_queued_audio_before_polling() {
         let ctx = Context::default();
         for leaving in [false, true] {
-            let dir = scratch();
-            let cache = StreamCache::create(dir.path(), ".wav").unwrap();
-            let path = cache.path().to_owned();
-            let (tx, rx) = mpsc::channel();
             let mut page = Sources {
                 searched: true,
                 songs: vec![sample_song()],
                 error: Some("旧错误".into()),
-                pending: Some(Pending {
-                    queued: None,
-                    rx,
-                    message: "准备中".into(),
-                    transfer: Some(Download {
-                        song_id: "previous".into(),
-                        progress: Arc::default(),
-                    }),
-                }),
                 ..Default::default()
             };
-            assert!(
-                tx.send(Ok(ResultData::Audio((sample_song(), cache, path.clone()))))
-                    .is_ok()
-            );
+            let tx = pending_song(&mut page, false);
+            let (mut writer, reader) = progressive::channel(None);
+            assert!(tx.send(ready(reader.clone())).is_ok());
             if leaving {
                 page.deactivate();
                 assert_eq!(page.songs.len(), 1);
@@ -674,8 +1046,7 @@ mod tests {
                 assert!(page.songs.is_empty() && !page.searched && page.error.is_none());
             }
             assert!(page.poll(&ctx).is_none());
-            assert!(!path.exists() && !path.with_extension("lrc").exists());
-            assert!(dir.path().is_dir());
+            assert!(reader.error().is_some() && writer.write_all(b"x").is_err());
             assert!(tx.send(Err("迟到的旧结果".into())).is_err());
         }
     }
@@ -696,6 +1067,7 @@ mod tests {
         };
         page.deactivate();
         page.search_from_qq(&ctx, "标题", "歌手");
+        assert!(!page.song_pending() && !page.queue_pending());
         assert!(tx.send(Err("原查询已结束".into())).is_ok());
         assert!(page.poll(&ctx).is_none());
         assert_eq!(page.error.as_deref(), Some("原查询已结束"));
@@ -704,29 +1076,104 @@ mod tests {
     #[test]
     fn logout_rejects_late_audio_without_waiting_for_a_worker() {
         let ctx = Context::default();
-        let dir = scratch();
-        let cache = StreamCache::create(dir.path(), ".wav").unwrap();
-        let path = cache.path().to_owned();
-        let (tx, rx) = mpsc::channel();
-        let mut page = Sources {
-            pending: Some(Pending {
-                queued: None,
-                rx,
-                message: "示例".into(),
-                transfer: Some(Download {
-                    song_id: "previous".into(),
-                    progress: Arc::default(),
-                }),
-            }),
-            ..Default::default()
-        };
+        let mut page = Sources::default();
+        let tx = pending_song(&mut page, false);
+        let (_writer, reader) = progressive::channel(None);
         page.clear(&ctx);
-        assert!(page.pending.is_none() && path.exists());
-        assert!(
-            tx.send(Ok(ResultData::Audio((sample_song(), cache, path.clone()))))
-                .is_err()
-        );
-        assert!(!path.exists() && !path.with_extension("lrc").exists());
+        assert!(page.pending.is_none() && reader.error().is_none());
+        assert!(tx.send(ready(reader.clone())).is_err());
+        assert!(reader.error().is_some());
+    }
+
+    #[test]
+    fn accepted_stream_seeks_before_completion_and_receives_lyrics_only_once() {
+        let ctx = Context::default();
+        let mut page = Sources::default();
+        let tx = pending_song(&mut page, false);
+        let (mut writer, reader) = progressive::channel(Some(4));
+        writer.write_all(b"ab").unwrap();
+        assert!(tx.send(ready(reader)).is_ok());
+        assert!(page.poll_queue(&ctx).is_none());
+        let mut selected = page.poll(&ctx).unwrap();
+        assert_eq!(selected.song.id, sample_song().id);
+        assert_eq!(selected.server_id, SOURCE);
+        assert_eq!(selected.stream.extension(), "wav");
+        assert!(selected.stream.poll().is_none());
+        assert!(selected.stream.take_lyrics().is_none());
+        assert!(page.poll(&ctx).is_none());
+        page.deactivate();
+        page.invalidate_results();
+        let mut cursor = selected.stream.reader();
+        cursor.seek(SeekFrom::Start(1)).unwrap();
+        let mut byte = [0];
+        cursor.read_exact(&mut byte).unwrap();
+        assert_eq!(&byte, b"b");
+        selected.stream.reader().read_exact(&mut byte).unwrap();
+        assert_eq!(&byte, b"a");
+        writer.write_all(b"cd").unwrap();
+        writer.finish().unwrap();
+        let text = Some("test".to_owned());
+        assert!(tx.send(Ok(ResultData::Finished(text.clone()))).is_ok());
+        assert_eq!(selected.stream.poll(), Some(Ok(text)));
+        assert!(selected.stream.poll().is_none());
+        cursor.read_exact(&mut byte).unwrap();
+        assert_eq!(&byte, b"c");
+        // Clearing an account must also stop a fully buffered track.
+        page.clear(&ctx);
+        assert!(matches!(selected.stream.poll(), Some(Err(_))));
+        assert!(selected.stream.poll().is_none());
+    }
+
+    #[test]
+    fn queue_selection_survives_navigation_and_drop_cancels_the_producer() {
+        let ctx = Context::default();
+        let mut page = Sources::default();
+        let tx = pending_song(&mut page, true);
+        let (mut writer, reader) = progressive::channel(None);
+        assert!(tx.send(ready(reader.clone())).is_ok());
+        page.deactivate();
+        assert!(page.song_pending() && page.queue_pending() && page.poll(&ctx).is_none());
+        let selected = page.poll_queue(&ctx).unwrap().unwrap();
+        assert!(!page.song_pending() && !page.queue_pending() && page.poll_queue(&ctx).is_none());
+        assert!(writer.write_all(b"a").is_ok());
+        drop(selected);
+        assert!(reader.error().is_some() && writer.write_all(b"b").is_err());
+        assert!(tx.send(Err("迟到的旧结果".into())).is_err());
+        assert!(page.active.upgrade().is_none());
+    }
+
+    #[test]
+    fn unavailable_queue_selection_still_invalidates_an_older_request() {
+        let ctx = Context::default();
+        let mut page = Sources::default();
+        let tx = pending_song(&mut page, true);
+        let (_writer, reader) = progressive::channel(None);
+        assert!(tx.send(ready(reader.clone())).is_ok());
+        assert!(page.start_song(&ctx, SOURCE, &sample_song()).is_err());
+        assert!(!page.queue_pending() && page.poll_queue(&ctx).is_none());
+        assert!(reader.error().is_some());
+    }
+
+    #[test]
+    fn failure_before_or_after_handoff_is_reported_once_to_the_correct_owner() {
+        let ctx = Context::default();
+        for accepted in [false, true] {
+            let mut page = Sources::default();
+            let tx = pending_song(&mut page, false);
+            let (writer, reader) = progressive::channel(None);
+            assert!(tx.send(ready(reader)).is_ok());
+            let selection = accepted.then(|| page.poll(&ctx).unwrap());
+            drop(writer);
+            assert!(tx.send(Err("未收到完整音频".into())).is_ok());
+            assert!(page.poll(&ctx).is_none());
+            if let Some(mut selected) = selection {
+                assert_eq!(selected.stream.poll(), Some(Err("未收到完整音频".into())));
+                assert!(selected.stream.poll().is_none() && page.error.is_none());
+            } else {
+                assert_eq!(page.error.as_deref(), Some("未收到完整音频"));
+                assert!(page.active.upgrade().is_none());
+            }
+        }
     }
 
     #[test]
@@ -738,27 +1185,12 @@ mod tests {
             if connected {
                 page.server = Some(server.clone());
             }
-            let stale = sample_song();
-            let pending_dir = scratch();
-            let cache = StreamCache::create(pending_dir.path(), ".flac").unwrap();
-            let path = cache.path().to_owned();
-            let (tx, rx) = mpsc::channel();
-            page.pending = Some(Pending {
-                queued: None,
-                rx,
-                message: "准备旧曲目".into(),
-                transfer: Some(Download {
-                    song_id: stale.id.clone(),
-                    progress: Arc::default(),
-                }),
-            });
-            assert!(
-                tx.send(Ok(ResultData::Audio((stale, cache, path.clone()))))
-                    .is_ok()
-            );
+            let tx = pending_song(&mut page, false);
+            let (_writer, reader) = progressive::channel(None);
+            assert!(tx.send(ready(reader.clone())).is_ok());
             drop(tx);
             page.search_from_qq(&ctx, " 测试曲目 ", "测试者");
-            assert!(!path.exists() && !path.with_extension("lrc").exists());
+            assert!(reader.error().is_some());
             assert_eq!(page.query, "测试曲目 测试者");
             assert!(!page.searched && page.songs.is_empty());
             if !connected {
@@ -774,6 +1206,9 @@ mod tests {
             assert_eq!(task.join().unwrap()["query"], "测试曲目 测试者");
             assert_eq!(page.songs.len(), 1);
             assert!(page.searched && page.poll(&ctx).is_none());
+            assert_ne!(page.server_id(), Some(SOURCE));
+            assert!(page.start_song(&ctx, SOURCE, &sample_song()).is_err());
+            assert!(page.pending.is_none());
         }
     }
 
@@ -787,19 +1222,21 @@ mod tests {
             let (unlock, wait) = mpsc::channel::<()>();
             gates.push(unlock);
             let started = started.clone();
-            page.start(&ctx, String::new(), None, move || {
+            page.start(&ctx, String::new(), None, move |_| {
                 let _ = started.send(id);
                 let _ = wait.recv_timeout(Duration::from_secs(5));
                 Err("旧选择".into())
-            });
+            })
+            .unwrap();
             assert_eq!(events.recv_timeout(Duration::from_secs(2)).unwrap(), id);
         }
         for id in 2..100 {
             let started = started.clone();
-            page.start(&ctx, String::new(), None, move || {
+            page.start(&ctx, String::new(), None, move |_| {
                 let _ = started.send(id);
                 Err("最后选择".into())
-            });
+            })
+            .unwrap();
         }
         assert_eq!(page.running.load(Ordering::Acquire), 2);
         assert!(events.try_recv().is_err());

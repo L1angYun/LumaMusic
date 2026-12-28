@@ -100,15 +100,18 @@ impl DxVisuals {
         mode: usize,
         time: f32,
         palette: [[f32; 3]; 4],
-        a: &Analysis,
+        a: Option<&Analysis>,
     ) {
-        if !rect.is_positive() || !painter.is_visible() || !painter.clip_rect().intersects(rect) {
-            return;
+        // Keep the full binding for pipeline compatibility but only queue the
+        // prefix read by this scene. Static frames must ignore stale slot data.
+        let mut data = [0.0; BANDS];
+        data[2] = time;
+        if let Some(a) = a {
+            data[3..8].copy_from_slice(&[a.energy, a.bass, a.mid, a.high, a.beat]);
         }
-        let mut data = [0.0; FLOATS];
-        data[2..8].copy_from_slice(&[time, a.energy, a.bass, a.mid, a.high, a.beat]);
         data[8] = mode as f32;
         data[9] = f32::from(self.srgb);
+        data[10] = f32::from(a.is_some() && mode != 0);
         for (dst, color) in data[12..BANDS]
             .as_chunks_mut::<4>()
             .0
@@ -117,8 +120,22 @@ impl DxVisuals {
         {
             dst[..3].copy_from_slice(&color);
         }
-        data[BANDS..WAVE].copy_from_slice(&a.bands);
-        data[WAVE..].copy_from_slice(&a.wave);
+        let Some(a) = a.filter(|_| mode != 0) else {
+            return self.submit(painter, rect, data);
+        };
+        let mut spectrum = [0.; WAVE];
+        spectrum[..BANDS].copy_from_slice(&data);
+        spectrum[BANDS..].copy_from_slice(&a.bands);
+        if mode != 1 {
+            return self.submit(painter, rect, spectrum);
+        }
+        let mut waveform = [0.; FLOATS];
+        waveform[..WAVE].copy_from_slice(&spectrum);
+        waveform[WAVE..].copy_from_slice(&a.wave);
+        self.submit(painter, rect, waveform);
+    }
+
+    fn submit<const N: usize>(&self, painter: &Painter, rect: Rect, data: [f32; N]) {
         painter.add(Callback::new_paint_callback(
             rect,
             Scene {
@@ -131,14 +148,14 @@ impl DxVisuals {
     }
 }
 
-struct Scene {
+struct Scene<const N: usize> {
     pipeline: wgpu::RenderPipeline,
     slot: Arc<Slot>,
     rect: Rect,
-    data: [f32; FLOATS],
+    data: [f32; N],
 }
 
-impl CallbackTrait for Scene {
+impl<const N: usize> CallbackTrait for Scene<N> {
     fn prepare(
         &self,
         _device: &wgpu::Device,

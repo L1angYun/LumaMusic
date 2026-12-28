@@ -15,18 +15,53 @@ fn valid_mid(mid: &str) -> bool {
 }
 
 fn is_separator(c: char) -> bool {
-    c.is_whitespace() || "，。！？；：、…“”‘’（）【】《》〈〉「」『』".contains(c)
+    c.is_whitespace() || "，。！？；：、…“”‘’（）【】《》〈〉「」『』〔〕［］".contains(c)
+}
+
+fn playlist(id: &str) -> Option<Share> {
+    if !id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    id.parse::<i64>()
+        .ok()
+        .filter(|&value| value > 0)
+        .map(Share::Playlist)
+}
+
+// 仅指定的移动详情页从查询串读取标识。重复键、转义键均不猜测，
+// 也不解码值或从嵌套链接中继续查找。
+fn detail_id<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    let mut found = None;
+    for field in query.split('&') {
+        let (name, value) = field.split_once('=').unwrap_or((field, ""));
+        if name.contains('%') {
+            return None;
+        }
+        if name.eq_ignore_ascii_case(key) && found.replace(value).is_some() {
+            return None;
+        }
+    }
+    found
 }
 
 fn parse_candidate(candidate: &str) -> Option<Share> {
+    // 支持从聊天记录或 Markdown 复制的链接。只处理链接外的排版字符。
+    let candidate = candidate.trim_matches(['\u{feff}', '\u{200b}', '`']);
     let candidate = candidate
+        .strip_prefix('[')
+        .and_then(|s| s.split_once("]("))
+        .filter(|(label, _)| !label.contains("://"))
+        .map_or(candidate, |(_, link)| link);
+    let candidate = candidate
+        .strip_suffix("(来自@QQ音乐)")
+        .unwrap_or(candidate)
         .trim_start_matches(|c: char| {
             matches!(c, '\u{3400}'..='\u{9fff}') || "([{<\"':".contains(c)
         })
         .trim_end_matches(|c: char| ")]}>\"'.,!;:".contains(c));
 
-    // 查询参数和片段不参与资源识别，也不会进入生成的链接。
-    let raw = candidate.split(['?', '#']).next()?;
+    let candidate = candidate.split('#').next()?;
+    let (raw, query) = candidate.split_once('?').unwrap_or((candidate, ""));
     let (scheme, rest) = raw.split_once("://")?;
 
     if !scheme.eq_ignore_ascii_case("https") {
@@ -45,35 +80,54 @@ fn parse_candidate(candidate: &str) -> Option<Share> {
         return None;
     }
 
-    let (route, id) = parsed.path().rsplit_once('/')?;
+    // 歌曲的数字 songid 与 MID 属于不同的标识，不能互相替代。
+    match (host, parsed.path()) {
+        ("i.y.qq.com", "/v8/playsong.html" | "/n2/m/share/details/song.html")
+        | ("i2.y.qq.com", "/n3/qqmusic-page/song/index.html")
+        | ("y.qq.com", "/n/m/detail/song/index.html") => {
+            let mid = detail_id(query, "songmid")?;
+            return valid_mid(mid).then(|| Share::Song(mid.to_owned()));
+        }
+        ("i.y.qq.com", "/n2/m/share/details/taoge.html")
+        | ("i2.y.qq.com", "/n3/qqmusic-page/playlist/index.html")
+        | ("y.qq.com", "/n/m/detail/taoge/index.html") => {
+            return playlist(detail_id(query, "id")?);
+        }
+        _ => {}
+    }
 
+    // 直达路径只使用路径中的标识，忽略所有附带参数。
+    let (route, id) = parsed.path().rsplit_once('/')?;
     match (host, route) {
-        ("y.qq.com", "/n/ryqq/songDetail") | ("i2.y.qq.com", "/a/song") => {
-            valid_mid(id).then(|| Share::Song(id.to_owned()))
-        }
-        ("y.qq.com", "/n/ryqq/albumDetail") | ("i2.y.qq.com", "/a/album") => {
-            valid_mid(id).then(|| Share::Album(id.to_owned()))
-        }
-        ("y.qq.com", "/n/ryqq/singer") | ("i2.y.qq.com", "/a/singer") => {
+        ("y.qq.com", "/n/ryqq/songDetail" | "/n/ryqq_v2/songDetail")
+        | ("i2.y.qq.com", "/a/song") => valid_mid(id).then(|| Share::Song(id.to_owned())),
+        ("y.qq.com", "/n/ryqq/albumDetail" | "/n/ryqq_v2/albumDetail")
+        | ("i2.y.qq.com", "/a/album") => valid_mid(id).then(|| Share::Album(id.to_owned())),
+        ("y.qq.com", "/n/ryqq/singer" | "/n/ryqq_v2/singer") | ("i2.y.qq.com", "/a/singer") => {
             valid_mid(id).then(|| Share::Singer(id.to_owned()))
         }
-        ("y.qq.com", "/n/ryqq/playlist") | ("i2.y.qq.com", "/a/playlist") => {
-            if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-
-            id.parse::<i64>()
-                .ok()
-                .filter(|&value| value > 0)
-                .map(Share::Playlist)
+        ("y.qq.com", "/n/ryqq/playlist" | "/n/ryqq_v2/playlist")
+        | ("i2.y.qq.com", "/a/playlist") => playlist(id),
+        ("y.qq.com", "/n/yqq/song") => {
+            let mid = id.strip_suffix(".html")?;
+            valid_mid(mid).then(|| Share::Song(mid.to_owned()))
         }
+        ("y.qq.com", "/n/yqq/playlist") => playlist(id.strip_suffix(".html")?),
         _ => None,
     }
 }
 
-/// 从分享文案中提取第一个符合白名单的官方链接。
+/// 以第一个官方链接确定资源类型。允许附带其他类型的链接或重复分享，
+/// 同一类型指向多个不同资源时不擅自选择。
 pub fn parse(input: &str) -> Option<Share> {
-    input.split(is_separator).find_map(parse_candidate)
+    let mut links = input.split(is_separator).filter_map(parse_candidate);
+    let first = links.next()?;
+    for other in links {
+        if std::mem::discriminant(&first) == std::mem::discriminant(&other) && first != other {
+            return None;
+        }
+    }
+    Some(first)
 }
 
 impl Share {
@@ -123,6 +177,10 @@ mod tests {
             let mobile = format!("https://i2.y.qq.com/a/{h5}/{id}");
 
             assert_eq!(parse(&canonical), Some(expected.clone()));
+            assert_eq!(
+                parse(&format!("{BASE}_v2/{web}/{id}")),
+                Some(expected.clone())
+            );
             assert_eq!(parse(&mobile), Some(expected.clone()));
             assert_eq!(expected.url(), canonical);
             assert_eq!(Share::parse(&expected.url()), Some(expected));
@@ -138,11 +196,59 @@ mod tests {
             "分享给你https://y.qq.com/n/ryqq/songDetail/Ab123！",
             "  (https://i2.y.qq.com/a/song/Ab123).  ",
             "【分享】\nhttps://i2.y.qq.com/a/song/Ab123",
+            "\u{feff}`https://i2.y.qq.com/a/song/Ab123`\u{200b}",
+            "[QQ音乐](https://i2.y.qq.com/a/song/Ab123)",
+            "分享歌曲:https://i2.y.qq.com/a/song/Ab123(来自@QQ音乐)",
             "HTTPS://Y.QQ.COM/n/ryqq/songDetail/Ab123",
         ];
 
         for input in cases {
             assert_eq!(parse(input), Some(Share::Song("Ab123".into())), "{input}");
+        }
+    }
+
+    #[test]
+    fn canonicalizes_mobile_and_legacy_links_without_mixing_id_types() {
+        for input in [
+            "https://i.y.qq.com/v8/playsong.html?songid=123&songmid=00Ab3",
+            "https://i.y.qq.com/n2/m/share/details/song.html?songmid=00Ab3#player",
+            "https://i2.y.qq.com/n3/qqmusic-page/song/index.html?songmid=00Ab3&songid=42",
+            "https://y.qq.com/n/m/detail/song/index.html?from=share&songMid=00Ab3",
+            "https://y.qq.com/n/yqq/song/00Ab3.html?from=share",
+        ] {
+            assert_eq!(
+                parse(input).unwrap().url(),
+                format!("{BASE}/songDetail/00Ab3")
+            );
+        }
+        for input in [
+            "https://i.y.qq.com/n2/m/share/details/taoge.html?id=0042&from=share",
+            "https://i2.y.qq.com/n3/qqmusic-page/playlist/index.html?from=share&id=42",
+            "歌单：https://y.qq.com/n/m/detail/taoge/index.html?id=42#list",
+            "https://y.qq.com/n/yqq/playlist/42.html",
+        ] {
+            assert_eq!(parse(input), Some(Share::Playlist(42)), "{input}");
+        }
+    }
+
+    #[test]
+    fn rejects_missing_ambiguous_and_nested_mobile_ids() {
+        for input in [
+            "https://i.y.qq.com/v8/playsong.html?songid=123",
+            "https://i.y.qq.com/v8/playsong.html?songmid=A&songMid=B",
+            "https://i.y.qq.com/v8/playsong.html?songmid=A&%73ongmid=B",
+            "https://i.y.qq.com/v8/playsong.html?songmid=%41",
+            "https://i.y.qq.com/v8/playsong.html#?songmid=A",
+            "https://i.y.qq.com/v8/playsong.html?next=https://y.qq.com/?songmid=A",
+            "https://i.y.qq.com/n2/m/share/details/taoge.html?id=Ab3",
+            "https://y.qq.com/n/m/detail/taoge/index.html?id=42&id=84",
+            "https://y.qq.com/n/m/detail/taoge/index.html?id=+42",
+            "https://i.y.qq.com/other?songmid=A",
+            "https://c.y.qq.com/base/fcgi-bin/u?__=short&songmid=A",
+            "https://i.y.qq.com:443/v8/playsong.html?songmid=A",
+            "https://i2.y.qq.com/a/song/Ab\u{200b}123",
+        ] {
+            assert_eq!(parse(input), None, "{input}");
         }
     }
 
@@ -259,6 +365,20 @@ mod tests {
                      https://i2.y.qq.com/a/song/Cd456";
 
         assert_eq!(parse(input), Some(Share::Album("Ab123".into())));
+    }
+
+    #[test]
+    fn distinguishes_duplicate_links_from_conflicting_pastes() {
+        let link = "https://i2.y.qq.com/a/playlist/0012";
+        assert_eq!(
+            parse(&format!("{link}，{BASE}/playlist/12?from=x")),
+            Some(Share::Playlist(12))
+        );
+        assert_eq!(parse(&format!("{link}\n{BASE}/playlist/13")), None);
+        assert_eq!(
+            parse(&format!("{BASE}/songDetail/A {BASE}/songDetail/B")),
+            None
+        );
     }
 
     #[test]

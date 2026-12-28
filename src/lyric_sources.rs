@@ -4,7 +4,10 @@
 
 use serde_json::Value;
 use std::{
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use ureq::{Agent, http::HeaderMap};
@@ -74,7 +77,7 @@ fn check_status(
     }
 }
 
-fn get(url: &str, kind: Kind) -> Result<Option<Vec<u8>>, String> {
+fn get(url: &str, kind: Kind, active: &AtomicBool) -> Result<Option<Vec<u8>>, String> {
     let json = !matches!(kind, Kind::Ttml);
     let gate = if json { &NEXT_LRC } else { &NEXT_AMLL };
     let mut next = gate.try_lock().map_err(|_| "请等待上一次歌词查询完成")?;
@@ -86,6 +89,11 @@ fn get(url: &str, kind: Kind) -> Result<Option<Vec<u8>>, String> {
         if !remaining.is_zero() {
             std::thread::sleep(remaining);
         }
+    }
+    // An in-flight blocking call can finish after its dialog was closed.
+    // Do not start another call after a throttle delay or a MID miss.
+    if !active.load(Ordering::Relaxed) {
+        return Err("已取消查询".into());
     }
     let agent: Agent = Agent::config_builder()
         .https_only(true)
@@ -139,27 +147,37 @@ fn get(url: &str, kind: Kind) -> Result<Option<Vec<u8>>, String> {
     Ok(Some(body.map_err(|_| "歌词响应过大或读取失败")?))
 }
 
-pub fn amll(mid: &str, id: Option<u64>) -> Result<String, String> {
-    amll_with(mid, id, |url| get(url, Kind::Ttml))
+/// Only an actual miss on all available identifiers is an unlisted version.
+pub fn amll(mid: &str, id: Option<u64>, active: &AtomicBool) -> Result<Option<String>, String> {
+    amll_with(mid, id, |url| get(url, Kind::Ttml, active))
 }
 
 fn amll_with(
     mid: &str,
     id: Option<u64>,
     mut fetch: impl FnMut(&str) -> Result<Option<Vec<u8>>, String>,
-) -> Result<String, String> {
-    if !(1..=64).contains(&mid.len()) || !mid.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        return Err("请提供有效的 QQ 音乐歌曲 MID".into());
-    }
+) -> Result<Option<String>, String> {
     let numeric = id.filter(|n| *n > 0).map(|n| n.to_string());
-    for key in [Some(mid), numeric.as_deref().filter(|s| *s != mid)]
-        .into_iter()
-        .flatten()
+    if (mid.is_empty() && numeric.is_none())
+        || mid.len() > 64
+        || !mid.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return Err("请提供有效的 QQ 音乐歌曲标识".into());
+    }
+    for key in [
+        (!mid.is_empty()).then_some(mid),
+        numeric.as_deref().filter(|s| *s != mid),
+    ]
+    .into_iter()
+    .flatten()
     {
         let Some(bytes) = fetch(&format!("{AMLL}/{key}.ttml"))? else {
             continue; // Only an HTTP 404 permits trying the other identifier.
         };
-        let text = String::from_utf8(bytes).map_err(|_| INVALID)?;
+        let mut text = String::from_utf8(bytes).map_err(|_| INVALID)?;
+        if text.starts_with('\u{feff}') {
+            text.remove(0);
+        }
         let valid = text.len() <= MAX_BYTES
             && roxmltree::Document::parse_with_options(
                 &text,
@@ -172,13 +190,16 @@ fn amll_with(
         if !valid || crate::ttml::parse(&text).is_empty() {
             return Err("AMLL 未返回可用的 TTML 歌词".into());
         }
-        return Ok(text);
+        return Ok(Some(text));
     }
-    Err("AMLL 暂未收录这首歌的歌词".into())
+    Ok(None)
 }
 
 fn search_url(title: &str, artist: &str) -> Result<String, String> {
     let (title, artist) = (title.trim(), artist.trim());
+    if crate::qqview::contains_key(title) || crate::qqview::contains_key(artist) {
+        return Err("请勿在歌词搜索框中输入授权信息".into());
+    }
     if title.is_empty() {
         return Err("请输入歌曲名称".into());
     }
@@ -196,9 +217,11 @@ fn search_url(title: &str, artist: &str) -> Result<String, String> {
     Ok(format!("{SEARCH}?{}", query.finish()))
 }
 
-pub fn search(title: &str, artist: &str) -> Result<Vec<Candidate>, String> {
+pub fn search(title: &str, artist: &str, active: &AtomicBool) -> Result<Vec<Candidate>, String> {
     let url = search_url(title, artist)?;
-    let bytes = get(&url, Kind::Summary)?.ok_or("LRCLIB 未找到匹配曲目")?;
+    let Some(bytes) = get(&url, Kind::Summary, active)? else {
+        return Ok(Vec::new());
+    };
     candidates(&bytes)
 }
 
@@ -243,11 +266,11 @@ fn candidates(bytes: &[u8]) -> Result<Vec<Candidate>, String> {
     Ok(results)
 }
 
-pub fn lrc(id: u64) -> Result<String, String> {
+pub fn lrc(id: u64, active: &AtomicBool) -> Result<String, String> {
     if id == 0 {
         return Err("请选择有效的歌词版本".into());
     }
-    let bytes = get(&format!("{RECORD}/{id}"), Kind::Record)?.ok_or("所选歌词已不可用")?;
+    let bytes = get(&format!("{RECORD}/{id}"), Kind::Record, active)?.ok_or("所选歌词已不可用")?;
     record(&bytes, id)
 }
 
@@ -291,8 +314,11 @@ mod tests {
 
     #[test]
     fn amll_trusts_only_alphanumeric_keys_and_uses_numeric_id_after_404() {
-        for bad in ["", "x/y", "../a", "x?z", "甲", " x", &"x".repeat(65)] {
+        for bad in ["x/y", "../a", "x?z", "甲", " x", &"x".repeat(65)] {
             assert!(amll_with(bad, Some(42), |_| panic!("invalid MID")).is_err());
+        }
+        for id in [None, Some(0)] {
+            assert!(amll_with("", id, |_| panic!("missing ID")).is_err());
         }
         let xml = r#"<tt><body><p begin="1s"><span begin="1.1s">甲</span></p></body></tt>"#;
         let mut seen = Vec::new();
@@ -300,20 +326,41 @@ mod tests {
             seen.push(url.to_owned());
             Ok((seen.len() == 2).then(|| xml.as_bytes().to_vec()))
         });
-        assert_eq!(result.unwrap(), xml);
+        assert_eq!(result.unwrap().as_deref(), Some(xml));
         assert_eq!(
             seen,
             [format!("{AMLL}/aB02.ttml"), format!("{AMLL}/42.ttml")]
         );
         let mut calls = 0;
-        assert!(
+        assert_eq!(
             amll_with("42", Some(42), |_| {
                 calls += 1;
                 Ok(None)
             })
-            .is_err()
+            .unwrap(),
+            None
         );
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn numeric_only_qq_links_and_bom_ttml_are_usable_without_an_empty_mid_lookup() {
+        let xml = r#"<tt><body><p begin="1s">甲</p></body></tt>"#;
+        let found = amll_with("", Some(73), |url| {
+            assert_eq!(url, format!("{AMLL}/73.ttml"));
+            Ok(Some(format!("\u{feff}{xml}").into_bytes()))
+        });
+        assert_eq!(found.unwrap().as_deref(), Some(xml));
+        let mut seen = Vec::new();
+        let miss = amll_with("A77", Some(77), |url| {
+            seen.push(url.to_owned());
+            Ok(None)
+        });
+        assert_eq!(miss.unwrap(), None);
+        assert_eq!(
+            seen,
+            [format!("{AMLL}/A77.ttml"), format!("{AMLL}/77.ttml")]
+        );
     }
 
     #[test]

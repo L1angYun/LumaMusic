@@ -2,6 +2,7 @@
 in vec2 uv;
 out vec4 frag;
 uniform int mode;
+uniform bool reactive;
 uniform vec4 frame;   // viewport px, time in seconds, overall energy
 uniform vec4 levels;  // bass, mids, treble, beat
 uniform vec3 palette[4];
@@ -44,6 +45,7 @@ float line(float d, float width) {
 // Four-channel uniform packing keeps even the 256-sample waveform comfortably
 // below the minimum fragment uniform budget. Blend adjacent samples for HiDPI.
 float spectrum(float x) {
+    if (!reactive) return 0.0;
     float n = 63.0 * sat(x);
     int a = int(n);
     int b = min(63, a + 1);
@@ -51,6 +53,7 @@ float spectrum(float x) {
                smoothstep(0.0, 1.0, fract(n)));
 }
 float signalAt(float x) {
+    if (!reactive) return 0.0;
     float n = 255.0 * sat(x);
     int a = int(n);
     int b = min(255, a + 1);
@@ -68,18 +71,20 @@ vec3 flow() {
     vec2 q = uv;
     float drift = 0.16 * t;
     q += vec2(0.16, 0.19) * sin(4.2 * q.yx + vec2(drift, -drift * 0.91));
-    q += vec2(0.08, 0.13 + 0.028 * bass)
+    // Displace the color field locally. A kick should never change the
+    // exposure of the whole screen behind the lyrics.
+    q += vec2(0.08 + 0.009 * energy, 0.13 + 0.014 * bass)
        * cos(5.4 * q.yx + vec2(0.63, 0.87) * drift + vec2(0.0, 1.8));
-    q += 0.032 * sin(9.4 * q.xy + 2.7 * q.yx - drift);
+    q += (0.032 + 0.004 * beat) * sin(9.4 * q.xy + 2.7 * q.yx - drift);
 
     float a = 0.5 + 0.5 * sin(dot(q, vec2(4.4, -3.8)) - drift * 0.83);
     float b = 0.5 + 0.5 * cos(dot(q, vec2(3.5, 4.3)) + drift * 0.71);
-    float shade = 0.5 + 0.5 * cos(dot(q, vec2(5.1, 1.9)) - drift + 0.13 * mid);
+    float shade = 0.5 + 0.5 * cos(dot(q, vec2(5.1, 1.9)) - drift + 0.055 * mid);
     vec3 tint = mix(mix(palette[0], palette[1], a),
                     mix(palette[2], palette[3], a), b);
     vec3 color = mix(tint, hue(tint), 0.39);
     color = max(vec3(0.0), mix(vec3(dot(color, vec3(0.21, 0.72, 0.07))), color, 1.14));
-    color *= (0.41 + 0.42 * shade + 0.05 * energy + 0.024 * beat);
+    color *= 0.43 + 0.42 * shade;
     color += vec3(0.042, 0.048, 0.068) * (0.55 + 0.7 * shade);
     color *= 1.0 - 0.19 * smoothstep(0.32, 0.64, uv.x);
     float luma = dot(color, vec3(0.21, 0.72, 0.07));
@@ -170,7 +175,8 @@ vec3 orbit(vec2 p) {
        * edge(-corona) * smoothstep(0.004, 0.013, d);
     c += light * (0.16 + 0.26 * eq) * halo(corona, 0.004);
     c += light * (0.8 + 0.34 * plasma) * halo(d, 0.009);
-    c = mix(vec3(0.006, 0.008, 0.021), c, edge(d));
+    float visible = edge(d);
+    c = mix(vec3(0.006, 0.008, 0.021), c, visible);
     c += warm * (1.38 * line(d, 0.0011) + 0.87 * halo(d, 0.0028));
 
     vec2 q = mat2(0.978, -0.208, 0.208, 0.978) * p;
@@ -185,10 +191,10 @@ vec3 orbit(vec2 p) {
                          + 0.11 * sin(strands * 503.0) * (1.0 - smoothstep(1.2, PI, aa * 503.0));
     float disc = halo(ring - 0.315 - 0.028 * mid, 0.066)
                * smoothstep(0.18, 0.26, ring) * (1.0 - smoothstep(0.45, 0.69, ring));
-    disc *= (q.y > 0.0 ? edge(d) : 1.0);
+    disc *= (q.y > 0.0 ? visible : 1.0);
     c += disc * (light * (0.26 + 1.24 * threads + 0.19 * energy)
                + warm * sq(sq(threads)) * 0.54);
-    c += warm * halo(q.y, 0.021) * halo(d - 0.105, 0.091) * 0.6 * edge(d);
+    c += warm * halo(q.y, 0.021) * halo(d - 0.105, 0.091) * 0.6 * visible;
     return 1.0 - exp(-1.35 * c);
 }
 
@@ -207,7 +213,7 @@ vec3 mountains(vec2 p) {
     float glow = halo(sunD, 0.25);
     float height = sat(1.0 - (p.y + 0.05) * 2.22);
     vec3 c = mix(sky, mist, sq(height));
-    c += sun * (0.58 + energy * 0.19) * glow;
+    c += sun * (0.61 + 0.08 * energy * glow) * glow;
     c += vec3(0.75, 0.80, 1.0) * dust(p, 40.0, 0.05)
        * smoothstep(0.11, 0.38, p.y) * (0.51 + highLevel * 0.36);
     c = mix(c, sun + vec3(0.1, 0.09, 0.07), edge(0.096 + 0.006 * bass - sunD));

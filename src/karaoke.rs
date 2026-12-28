@@ -18,6 +18,13 @@ pub struct Karaoke {
     browsing_until: f64,
     previous_time: f32,
     was_playing: bool,
+    pressed_time: Option<f32>,
+    // The slice lives in App until a lyric file is replaced. Never carry a
+    // pending click or an old scroll anchor across that boundary.
+    source: Option<(usize, usize)>,
+    // Latest explicit end among the rows preceding the current group.
+    covered: usize,
+    held_until: f32,
 }
 
 impl Karaoke {
@@ -28,6 +35,41 @@ impl Karaoke {
         self.velocity = 0.0;
         self.offset = 0.0;
         self.browsing_until = 0.0;
+        self.pressed_time = None;
+    }
+
+    fn cue(&mut self, lines: &[Line], position: f32) -> Cue {
+        let source = (lines.as_ptr() as usize, lines.len());
+        if self.source != Some(source) {
+            *self = Self {
+                source: Some(source),
+                ..Default::default()
+            };
+        }
+        let mut cue = active_group(lines, position);
+        if self.covered > cue.first {
+            self.covered = 0;
+            self.held_until = 0.0;
+        }
+        // Earlier vocals can extend across several short responses. Scan each
+        // finished group once during playback, not on every frame of a rest.
+        for line in &lines[self.covered..cue.first] {
+            if let Some(end) = explicit_phrase_end(line) {
+                self.held_until = self.held_until.max(end);
+            }
+        }
+        self.covered = cue.first;
+        if let Some(wait) = &mut cue.wait
+            && cue.end > 0
+        {
+            wait.start = wait.start.max(self.held_until);
+            if wait.start > position || wait.end - wait.start < 4.0 {
+                cue.wait = None;
+            } else {
+                cue.first = cue.end;
+            }
+        }
+        cue
     }
 
     pub fn show(
@@ -39,11 +81,26 @@ impl Karaoke {
         playing: bool,
         reduced: bool,
     ) -> Option<f32> {
-        if lines.is_empty() || rect.width() < 40.0 || rect.height() < 40.0 {
+        let (now, dt, focused, minimized) = ui.input(|i| {
+            (
+                i.time,
+                i.stable_dt.min(0.065),
+                i.focused,
+                i.viewport().minimized == Some(true),
+            )
+        });
+        if lines.is_empty() {
+            *self = Self::default();
             return None;
         }
+        if minimized || rect.width() < 40.0 || rect.height() < 40.0 || !ui.is_rect_visible(rect) {
+            self.pressed_time = None;
+            self.velocity = 0.0;
+            return None;
+        }
+        let reduced = reduced || !focused;
         let timed = lines[0].time >= 0.0;
-        let cue = cue_at(lines, position);
+        let cue = self.cue(lines, position);
         let active = cue.first;
         let painter = ui.painter().with_clip_rect(rect);
         let size = (rect.width() / 14.0)
@@ -62,16 +119,15 @@ impl Karaoke {
         // so opening a large lyric file doesn't rasterize its entire alphabet.
         let layout = |index: usize| {
             let job = lyric_job(&lines[index], size, width);
-            let main_only = job.sections.len() == 1;
             let galley = painter.layout_job(job);
             // On a two-line lyric, avoid leaving just the final syllable on
             // the second row. Preserve whole words and the original row count.
-            if main_only && galley.rows.len() == 2 && galley.rows[1].size.x < width * 0.44 {
+            if two_main_rows(&galley) && galley.rows[1].size.x < width * 0.44 {
                 let mut balanced = (*galley.job).clone();
                 balanced.wrap.max_width =
                     0.5 * (galley.rows[0].size.x + galley.rows[1].size.x) + 0.75 * size;
                 let candidate = painter.layout_job(balanced);
-                if candidate.rows.len() == 2 {
+                if two_main_rows(&candidate) && candidate.rows.len() == galley.rows.len() {
                     return candidate;
                 }
             }
@@ -79,7 +135,6 @@ impl Karaoke {
         };
         let pitch = |index| layout(index).size().y + gap;
         let response = ui.interact(rect, ui.id().with("karaoke"), Sense::click_and_drag());
-        let (now, dt) = ui.input(|i| (i.time, i.stable_dt.min(0.065)));
         let elapsed = position - self.previous_time;
         let jump = !(-0.025..=0.8).contains(&elapsed) || (!playing && elapsed.abs() > 0.025);
         if timed && (jump || (playing && !self.was_playing && self.browsing_until > 0.0)) {
@@ -136,7 +191,7 @@ impl Karaoke {
                 let overflow = focus + pitch(anchor) - rect.bottom();
                 self.offset = self.offset.max(-overflow.max(0.0));
             }
-            if timed && playing {
+            if timed && playing && focused {
                 ui.ctx()
                     .request_repaint_after(Duration::from_secs_f64(self.browsing_until - now));
             }
@@ -154,7 +209,9 @@ impl Karaoke {
                     height += pitch(i);
                 }
                 let progress = if height > rect.height() * 0.73 {
-                    reading_progress(&lines[active], position, cue.until)
+                    let line = &lines[active];
+                    let fraction = reading_progress(line, position, cue.until);
+                    layout_progress(&first, height, fraction, !line.words.is_empty(), reduced)
                 } else {
                     0.0
                 };
@@ -210,8 +267,10 @@ impl Karaoke {
             first -= 1;
             top -= pitch(first) + extra_gap(first);
         }
-        let pointer = response.hover_pos();
-        let mut seek = None;
+        let pointer = response
+            .interact_pointer_pos()
+            .or_else(|| response.hover_pos());
+        let mut pointed_time = None;
         for (index, line) in lines.iter().enumerate().skip(first) {
             if top > rect.bottom() + gap {
                 break;
@@ -233,18 +292,16 @@ impl Karaoke {
                 vec2(rect.width(), height + gap * 0.52),
             )
             .intersect(rect);
-            let hover = timed && response.hovered() && pointer.is_some_and(|p| hit.contains(p));
+            let hover = timed
+                && (response.hovered() || response.clicked())
+                && pointer.is_some_and(|p| hit.contains(p));
             if hover {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 painter.rect_filled(hit, size * 0.38, Color32::from_white_alpha(15));
-                if response.clicked() {
-                    self.follow_position();
-                    seek = Some(line.time);
-                    ui.ctx().request_repaint();
-                }
+                pointed_time = Some(line.time);
             }
 
-            let selected = (cue.first..cue.end).contains(&index);
+            let selected = cue.selected(index, line, position);
             let focus_amount = if browsing || cue.first == cue.end || reduced {
                 f32::from(selected)
             } else {
@@ -271,7 +328,7 @@ impl Karaoke {
                 size * 0.064 * smooth((distance.abs() - 0.57) / 2.1)
             };
             let cursor = if selected && !line.words.is_empty() {
-                Some(sung_chars(line, position, cue.until))
+                Some(sweep_at(line, position, cue.until))
             } else {
                 None
             };
@@ -294,11 +351,34 @@ impl Karaoke {
                 },
             );
         }
-        if playing && timed && !reduced {
-            ui.ctx().request_repaint_after(Duration::from_millis(16));
+        // Latch on press so a moving line cannot turn a click into a seek to
+        // its neighbour. A drag, discarded press, or replaced file cancels it.
+        if ui.input(|i| i.pointer.primary_pressed()) {
+            self.pressed_time = pointed_time;
         }
-        seek
+        if response.dragged() || shift != 0.0 || !focused {
+            self.pressed_time = None;
+        }
+        if response.clicked() && pointer.is_some_and(|p| rect.contains(p)) {
+            let seek = self.pressed_time.take();
+            if seek.is_some() {
+                self.follow_position();
+                ui.ctx().request_repaint();
+            }
+            return seek;
+        }
+        if !response.is_pointer_button_down_on() {
+            self.pressed_time = None;
+        }
+        // The playback clock in App::tick schedules frames for the sweep.
+        // Only a moving foreground spring needs to ask for another frame here.
+        None
     }
+}
+
+fn two_main_rows(galley: &Galley) -> bool {
+    matches!(&galley.rows[..], [a, b, rest @ ..]
+        if !a.ends_with_newline && (b.ends_with_newline || rest.is_empty()))
 }
 
 fn smooth(x: f32) -> f32 {
@@ -374,7 +454,14 @@ struct Cue {
     wait: Option<Wait>,
 }
 
-fn cue_at(lines: &[Line], position: f32) -> Cue {
+impl Cue {
+    fn selected(&self, index: usize, line: &Line, position: f32) -> bool {
+        (self.first..self.end).contains(&index)
+            || (index < self.first && explicit_phrase_end(line).is_some_and(|end| position < end))
+    }
+}
+
+fn active_group(lines: &[Line], position: f32) -> Cue {
     let mut cue = Cue {
         first: 0,
         end: 0,
@@ -407,7 +494,6 @@ fn cue_at(lines: &[Line], position: f32) -> Cue {
         {
             let start = group.iter().map(phrase_end).fold(begin, f32::max);
             if position >= start && next.time - start >= 4.0 {
-                cue.first = end;
                 cue.wait = Some(Wait {
                     start,
                     end: next.time,
@@ -494,7 +580,7 @@ fn draw_wait(p: &Painter, origin: Pos2, size: f32, wait: Wait, position: f32, re
 fn reading_progress(line: &Line, position: f32, next: f32) -> f32 {
     if !line.words.is_empty() {
         let n = split_translation(&line.text).0.chars().count().max(1);
-        return (sung_chars(line, position, next) / n as f32).clamp(0.0, 1.0);
+        return (sweep_at(line, position, next).chars / n as f32).clamp(0.0, 1.0);
     }
     let end = if let Some(end) = declared_line_end(line) {
         end.min(next)
@@ -504,6 +590,49 @@ fn reading_progress(line: &Line, position: f32, next: f32) -> f32 {
         phrase_end(line)
     };
     ((position - line.time) / (end - line.time).max(0.001)).clamp(0.0, 1.0)
+}
+
+// A long translation can be taller than its original. Keep the live sweep on
+// screen by measuring its position in the wrapped *original* rows. In reduced
+// motion mode, move only when the reading position crosses a row boundary.
+fn layout_progress(
+    galley: &Galley,
+    height: f32,
+    fraction: f32,
+    timed_words: bool,
+    reduced: bool,
+) -> f32 {
+    let Some(first) = galley.rows.first() else {
+        return 0.0;
+    };
+    let travel = (height - first.height()).max(1.0);
+    if !timed_words {
+        return if reduced {
+            (fraction * travel / first.height()).round() * first.height() / travel
+        } else {
+            fraction
+        };
+    }
+    let main = &galley.rows[..galley
+        .rows
+        .iter()
+        .position(|r| r.ends_with_newline)
+        .map_or(galley.rows.len(), |i| i + 1)];
+    let n: usize = main.iter().map(|row| row.glyphs.len()).sum();
+    let mut cursor = fraction * n as f32;
+    for (i, row) in main.iter().enumerate() {
+        let len = row.glyphs.len() as f32;
+        if cursor < len || i + 1 == main.len() {
+            let within = if reduced {
+                0.0
+            } else {
+                (cursor / len.max(1.0)).clamp(0.0, 1.0)
+            };
+            return ((row.min_y() + within * row.height()) / travel).clamp(0.0, 1.0);
+        }
+        cursor -= len;
+    }
+    0.0
 }
 
 fn reading_offset(rect: Rect, focus: f32, first_height: f32, height: f32, progress: f32) -> f32 {
@@ -522,10 +651,30 @@ fn reading_offset(rect: Rect, focus: f32, first_height: f32, height: f32, progre
 
 // Work in Unicode scalar units, the same coordinate system as egui's glyphs.
 // This preserves inter-word spaces and words split across two visual rows.
-fn sung_chars(line: &Line, position: f32, next: f32) -> f32 {
+#[derive(Clone, Copy, Debug)]
+struct Sweep {
+    chars: f32,
+    moving: bool,
+}
+
+impl Sweep {
+    fn display_chars(self, reduced: bool) -> f32 {
+        if reduced && self.moving {
+            // Show a sustained syllable at its onset. Waiting for the next
+            // whole character would leave a one-note phrase dim until it ends.
+            self.chars.floor() + 1.0
+        } else {
+            self.chars
+        }
+    }
+}
+
+fn sweep_at(line: &Line, position: f32, next: f32) -> Sweep {
     let mut count = 0.0;
     let line_end = declared_line_end(line);
-    let limit = line_end.unwrap_or(f32::INFINITY).min(next);
+    // A new vocal may start before this one finishes. Keep the explicitly
+    // timed tail, but never stretch an untimed syllable over another line.
+    let limit = explicit_phrase_end(line).unwrap_or(next);
     let mut words = line
         .words
         .iter()
@@ -556,17 +705,23 @@ fn sung_chars(line: &Line, position: f32, next: f32) -> f32 {
             .unwrap_or_else(|| *start + (len * 0.21).max(1.2))
             .min(boundary);
         if position < end {
-            return count + len * (position - start) / (end - start).max(0.001);
+            return Sweep {
+                chars: count + len * (position - start) / (end - start).max(0.001),
+                moving: true,
+            };
         }
         count += len;
     }
-    count
+    Sweep {
+        chars: count,
+        moving: false,
+    }
 }
 
 struct LineStyle {
     alpha: f32,
     blur: f32,
-    cursor: Option<f32>,
+    cursor: Option<Sweep>,
     reduced: bool,
     playing: bool,
     fade: f32,
@@ -576,11 +731,13 @@ fn draw_line(painter: &Painter, origin: Pos2, mut galley: Arc<Galley>, style: Li
     let LineStyle {
         alpha,
         blur,
-        mut cursor,
+        cursor,
         reduced,
         playing,
         fade,
     } = style;
+    let lifting = playing && !reduced && cursor.is_some_and(|s| s.moving);
+    let mut cursor = cursor.map(|s| s.display_chars(reduced));
     let clip = painter.clip_rect();
     let scale = galley.pixels_per_point;
     let snapped = (origin.to_vec2() * scale).round() / scale;
@@ -646,8 +803,9 @@ fn draw_line(painter: &Painter, origin: Pos2, mut galley: Arc<Galley>, style: Li
                 // Keep unsung words on the paused line legible, especially
                 // immediately after seeking to the first syllable.
                 let floor = if playing { 0.56 } else { 0.78 };
-                opacity *= floor + (1.0 - floor) * smooth(0.5 + phase * 1.5);
-                if !reduced && playing {
+                let softness = if lifting { 1.5 } else { 16.0 };
+                opacity *= floor + (1.0 - floor) * smooth(0.5 + phase * softness);
+                if lifting {
                     vertex.pos.y -= 0.055 * height * (-phase * phase * 0.82).exp();
                 }
             }
@@ -684,11 +842,181 @@ fn draw_line(painter: &Painter, origin: Pos2, mut galley: Arc<Galley>, style: Li
 mod tests {
     use super::*;
 
+    fn cue_at(lines: &[Line], position: f32) -> Cue {
+        Karaoke::default().cue(lines, position)
+    }
+
+    fn sung_chars(line: &Line, position: f32, next: f32) -> f32 {
+        sweep_at(line, position, next).chars
+    }
+
     fn line(time: f32, text: &str) -> Line {
         Line {
             time,
             text: text.into(),
             ..Default::default()
+        }
+    }
+
+    fn test_context() -> egui::Context {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let fallback = fonts.families[&FontFamily::Proportional].clone();
+        for name in ["Bold", "Medium"] {
+            fonts
+                .families
+                .insert(FontFamily::Name(name.into()), fallback.clone());
+        }
+        ctx.set_fonts(fonts);
+        ctx
+    }
+
+    #[test]
+    fn overlapping_vocals_keep_their_own_clock_and_postpone_the_rest() {
+        let lines = crate::qrc::parse(
+            "[1000,8000]甲(1000,8000)\n[2000,1000]乙(2000,1000)\n[4000,1000]丙(4000,1000)\n[15000,1000]丁(15000,1000)",
+        );
+        let mut state = Karaoke::default();
+        assert_eq!(sung_chars(&lines[0], 1.5, 2.), 0.0625);
+        let cue = state.cue(&lines, 4.5);
+        assert!(cue.selected(0, &lines[0], 4.5));
+        assert!(!cue.selected(1, &lines[1], 4.5));
+        assert!(cue.selected(2, &lines[2], 4.5));
+        assert_eq!(sung_chars(&lines[0], 5., cue.until), 0.5);
+        assert!(state.cue(&lines, 6.).wait.is_none());
+        assert_eq!(state.cue(&lines, 9.).wait.unwrap().start, 9.);
+        assert_eq!(state.cue(&lines, 15.).first, 3);
+        assert_eq!(state.cue(&lines, 0.5).end, 0);
+        assert_eq!(state.held_until, 0.);
+        assert_eq!(state.cue(&lines, 5.5).first, 2);
+    }
+
+    #[test]
+    fn a_held_cursor_does_not_lift_an_unsung_syllable() {
+        let lines = crate::qrc::parse("[1000,6000]甲(2000,1000)乙(5000,1500)");
+        let at = |t| sweep_at(&lines[0], t, 9.);
+        assert!(!at(1.5).moving);
+        assert!(at(2.5).moving);
+        assert_eq!(at(2.).display_chars(true), 1.);
+        assert_eq!(at(2.5).display_chars(false), 0.5);
+        assert_eq!(at(3.).chars, 1.);
+        assert!(!at(4.999).moving);
+        assert_eq!(at(4.999).display_chars(true), 1.);
+        assert!(at(5.).moving);
+        assert_eq!(at(5.).display_chars(true), 2.);
+        assert!(!at(6.5).moving);
+        assert_eq!(at(8.).chars, 2.);
+    }
+
+    #[test]
+    fn extra_translation_rows_do_not_pull_the_live_syllable_offscreen() {
+        let ctx = test_context();
+        let mut verse = line(0., &"甲乙丙丁".repeat(32));
+        verse.translation = "译文".repeat(300);
+        verse.romanization = "jia yi bing ding ".repeat(32);
+        let _ = ctx.run(Default::default(), |ctx| {
+            let galley = ctx.fonts(|fonts| fonts.layout_job(lyric_job(&verse, 24., 180.)));
+            let height = galley.size().y;
+            let first_height = galley.rows[0].height();
+            let rect = Rect::from_min_size(Pos2::ZERO, vec2(220., 240.));
+            let main_end = galley
+                .rows
+                .iter()
+                .position(|r| r.ends_with_newline)
+                .unwrap();
+            assert!(main_end > 2);
+            let mut cursor = 0;
+            for row in &galley.rows[..=main_end] {
+                let fraction = (cursor as f32 + 0.5) / 128.;
+                let progress = layout_progress(&galley, height, fraction, true, false);
+                let y = 90. + reading_offset(rect, 90., first_height, height, progress);
+                assert!(y + row.min_y() >= 25. && y + row.max_y() <= 215.);
+                let reduced = |frac| layout_progress(&galley, height, frac, true, true);
+                assert_eq!(reduced(fraction), reduced(fraction + 0.25 / 128.));
+                cursor += row.glyphs.len();
+            }
+            assert_eq!(cursor, 128);
+        });
+    }
+
+    #[test]
+    fn click_keeps_the_pressed_row_across_a_cue_change_and_cancels_on_replacement() {
+        use egui::{CentralPanel, Event, Frame, PointerButton, RawInput};
+        let ctx = test_context();
+        let mut state = Karaoke::default();
+        let area = Rect::from_min_size(Pos2::ZERO, vec2(400., 500.));
+        let lines = [line(1., "A"), line(2., "B"), line(3., "C")];
+        let press = |pressed| Event::PointerButton {
+            pos: pos2(50., 215.),
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let mut frame = |lines: &[Line], time, events| {
+            let mut seek = None;
+            let input = RawInput {
+                screen_rect: Some(area),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    seek = state.show(ui, area, lines, time, true, true);
+                });
+            });
+            seek
+        };
+        frame(&lines, 1.8, vec![Event::PointerMoved(pos2(50., 215.))]);
+        assert_eq!(frame(&lines, 1.95, vec![press(true)]), None);
+        assert_eq!(frame(&lines, 2.04, vec![press(false)]), Some(1.));
+        assert_eq!(frame(&lines, 2.1, vec![press(true)]), None);
+        let replacement = [line(0., "X"), line(1.5, "Y"), line(3., "Z")];
+        assert_eq!(frame(&replacement, 2.2, vec![press(false)]), None);
+        assert_eq!(
+            frame(&replacement, 2.3, vec![press(true), press(false)]),
+            Some(1.5)
+        );
+    }
+
+    #[test]
+    fn paused_reduced_and_background_views_do_not_run_the_scroll_spring() {
+        let ctx = test_context();
+        let area = Rect::from_min_size(Pos2::ZERO, vec2(400., 500.));
+        let lines = [line(1., "A"), line(2., "B")];
+        for (playing, reduced, focused, minimized) in [
+            (false, false, true, false),
+            (true, true, true, false),
+            (true, false, false, false),
+            (true, false, false, true),
+        ] {
+            let mut state = Karaoke::default();
+            state.cue(&lines, 1.99);
+            state.anchor = Some(0);
+            state.previous_time = 1.99;
+            state.was_playing = true;
+            state.velocity = -200.;
+            let mut input = egui::RawInput {
+                screen_rect: Some(area),
+                focused,
+                ..Default::default()
+            };
+            input
+                .viewports
+                .entry(input.viewport_id)
+                .or_default()
+                .minimized = Some(minimized);
+            let out = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    state.show(ui, area, &lines, 2.01, playing, reduced);
+                });
+            });
+            assert_eq!(state.velocity, 0.);
+            assert_eq!(state.anchor, Some(usize::from(!minimized)));
+            let text_visible = out
+                .shapes
+                .iter()
+                .any(|s| matches!(s.shape, egui::Shape::Text(_)));
+            assert_eq!(text_visible, !minimized);
         }
     }
 

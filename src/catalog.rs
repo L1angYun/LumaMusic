@@ -402,7 +402,13 @@ impl App {
             .id_salt(("catalog-scroll", page_id))
             .max_height(body.height())
             .auto_shrink([false, false]);
-        if reset {
+        let diagnostic = self
+            .capture
+            .as_ref()
+            .and_then(|c| c.scroll_request(ui.ctx()));
+        if let Some((_, offset)) = diagnostic {
+            scroll = scroll.vertical_scroll_offset(offset);
+        } else if reset {
             scroll = scroll.vertical_scroll_offset(0.);
         }
         let playback = self.engine.is_playing().then(|| {
@@ -415,7 +421,7 @@ impl App {
         let active_slot = self.back.slot.filter(|&n| {
             matches!(self.page, Page::List(_)) && rows.get(n).copied() == self.current
         });
-        scroll.show_rows(&mut list, row_height, rows.len(), |ui, range| {
+        let area = scroll.show_rows(&mut list, row_height, rows.len(), |ui, range| {
             for pos in range {
                 let index = rows[pos];
                 let (_, slot) = ui.allocate_space(vec2(ui.available_width(), row_height));
@@ -515,6 +521,12 @@ impl App {
                 }
             }
         });
+        if let Some((frame, _)) = diagnostic
+            && let Some(capture) = &mut self.capture
+        {
+            let range = (area.content_size.y - area.inner_rect.height()).max(0.);
+            capture.scroll_applied(frame, area.state.offset.y, range);
+        }
         if let Some(slot) = play {
             // Playback owns its queue independently of later filtering or sorting.
             self.start_at(slot, rows.as_ref().clone());
