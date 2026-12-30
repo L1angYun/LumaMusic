@@ -300,6 +300,7 @@ impl PlayerTrial {
 pub(super) struct Capture {
     pub(super) out: PathBuf,
     strict: bool,
+    consecutive: bool,
     scroll: Option<ScrollTrial>,
     scenes: Option<SceneTrial>,
     player: Option<PlayerTrial>,
@@ -332,10 +333,18 @@ impl Capture {
         Self {
             out,
             strict,
+            consecutive: strict,
             observe: Duration::from_secs(seconds.min(25)),
             probe: Probe::new(frames),
             ..Self::default()
         }
+    }
+
+    // Background diagnostics can request consecutive renders without
+    // taking focus. Only foreground tests control window activation.
+    pub(super) fn sample_updates(mut self, enabled: bool) -> Self {
+        self.consecutive = self.strict || enabled;
+        self
     }
 
     pub(super) fn scenarios(
@@ -599,7 +608,7 @@ impl Capture {
         if elapsed < WARMUP {
             return Ok(Action::Wait(WARMUP - elapsed));
         }
-        if self.strict && *self.size.get_or_insert(tick.size) != tick.size {
+        if self.consecutive && *self.size.get_or_insert(tick.size) != tick.size {
             return Err("resized");
         }
         if let Some(scenes) = &self.scenes {
@@ -695,17 +704,16 @@ impl Capture {
                 return Ok(Action::Complete(image));
             }
         }
-        if self.requested >= self.probe.target || (!self.strict && !self.pending.is_empty()) {
+        if self.requested >= self.probe.target || (!self.consecutive && !self.pending.is_empty()) {
             return Ok(Action::Readback(None));
         }
-        // Only the foreground diagnostic needs one request every frame. Keep
-        // the backlog bounded even if the GPU stops returning screenshots.
+        // Keep the backlog bounded even if the GPU stops returning screenshots.
         if self.pending.len() >= MAX_PENDING {
             return Err("readback_backlog");
         }
         if let Some(previous) = self.last_request {
             self.skipped += tick.frame.saturating_sub(previous + 1);
-            if self.strict && self.skipped > 0 {
+            if self.consecutive && self.skipped > 0 {
                 return Err("skipped_update");
             }
         }
@@ -748,7 +756,7 @@ impl Capture {
                 " raw_updates={} observed_ms={}\nvalid={} reason={} sample_window={}",
                 " target={} requested={} received={} foreground_samples={} skipped_updates={}",
                 " first_request_frame={:?} last_request_frame={:?} last_return_frame={:?}",
-                " readback_ms={} max_readback_ms={:.3}"
+                " readback_ms={} max_readback_ms={:.3} consecutive={}"
             ),
             self.probe.stats(),
             stats,
@@ -772,6 +780,7 @@ impl Capture {
             self.first_request
                 .map_or(0, |r| now.duration_since(r.1).as_millis()),
             self.max_latency.as_secs_f64() * 1000.0,
+            self.consecutive,
         );
         if let Some(s) = &self.scenes {
             report.push_str(&format!(
@@ -1270,6 +1279,45 @@ mod tests {
         }
         let next = tick(start, 2 + MAX_PENDING as u64, 2000);
         assert_eq!(c.advance(next, false, &[]).unwrap_err(), "readback_backlog");
+    }
+
+    #[test]
+    fn consecutive_background_samples_reject_gaps_without_requesting_focus() {
+        let start = Instant::now();
+        let background = |frame, ms| Tick {
+            focused: false,
+            ..tick(start, frame, ms)
+        };
+        let first = || {
+            let mut c = Capture::new(PathBuf::new(), 0, 2, false).sample_updates(true);
+            assert!(matches!(
+                c.advance(background(0, 0), false, &[]),
+                Ok(Action::Wait(_))
+            ));
+            assert!(matches!(
+                c.advance(background(1, 1550), false, &[]),
+                Ok(Action::Readback(Some(_)))
+            ));
+            c
+        };
+        let mut c = first();
+        assert!(matches!(
+            c.advance(background(2, 1566), false, &[]),
+            Ok(Action::Readback(Some(_)))
+        ));
+        let end = background(3, 1582);
+        assert!(matches!(
+            c.advance(end, false, &[reply(2, 30), reply(1, 30)]),
+            Ok(Action::Complete(_))
+        ));
+        let report = c.summary(end.now, "ok");
+        assert!(report.contains("valid=true reason=ok sample_window=false"));
+        assert!(report.contains("foreground_samples=0 skipped_updates=0"));
+        assert!(report.contains("consecutive=true"));
+        assert_eq!(
+            first().advance(end, false, &[]).unwrap_err(),
+            "skipped_update"
+        );
     }
 
     #[test]

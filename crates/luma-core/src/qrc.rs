@@ -1,12 +1,23 @@
-//! Plain-text QRC exports only. All timestamps are absolute milliseconds.
+//! Plain-text QRC exports only. Each marker is an absolute start and a
+//! duration in milliseconds. A file offset applies to all marker boundaries.
 
 use crate::lyrics::Line;
 use roxmltree::{Document, ParsingOptions};
 
 struct Marker {
-    start: f32,
-    end: Option<f32>,
+    start: u32,
+    end: Option<u32>,
     len: usize,
+}
+
+impl Marker {
+    fn times(&self, offset: i32) -> (f32, Option<f32>) {
+        // Shift each boundary before clamping. A phrase crossing the origin
+        // keeps only its audible tail, rather than restarting its duration.
+        let seconds = |ms: u32| ((i64::from(ms) - i64::from(offset)).max(0) as f64 / 1000.) as f32;
+        let start = seconds(self.start);
+        (start, self.end.map(seconds).filter(|&end| end > start))
+    }
 }
 
 // Bound each look-ahead so a string of unmatched brackets stays inexpensive.
@@ -17,17 +28,14 @@ fn marker(tail: &str, end: u8) -> Option<Marker> {
     let duration = duration.trim().parse::<u32>().ok()?;
     // Add in integer milliseconds before rounding to the playback clock.
     // A zero or overflowing duration doesn't invalidate the start or text.
-    let seconds = |ms: u32| (ms as f64 / 1000.) as f32;
-    let end = start.checked_add(duration).map(seconds);
-    let start = seconds(start);
     Some(Marker {
         start,
-        end: end.filter(|&t| t > start),
+        end: start.checked_add(duration),
         len: close + 1,
     })
 }
 
-fn row(header: Marker, body: &str) -> Option<Line> {
+fn row(header: Marker, body: &str, offset: i32) -> Option<Line> {
     let body = body.trim();
     let mut words: Vec<(f32, String)> = Vec::new();
     let mut word_ends = Vec::new();
@@ -46,8 +54,9 @@ fn row(header: Marker, body: &str) -> Option<Line> {
             last.push_str(&part[..part.len() - syllable.len()]);
         }
         if !syllable.is_empty() {
-            words.push((mark.start, syllable.to_owned()));
-            word_ends.push(mark.end);
+            let (start, end) = mark.times(offset);
+            words.push((start, syllable.to_owned()));
+            word_ends.push(end);
         }
         cursor = i + 1 + mark.len;
     }
@@ -62,9 +71,10 @@ fn row(header: Marker, body: &str) -> Option<Line> {
     } else {
         tail.trim().to_owned()
     };
+    let (time, end) = header.times(offset);
     (!text.is_empty()).then_some(Line {
-        time: header.start,
-        end: header.end,
+        time,
+        end,
         text,
         words,
         word_ends,
@@ -72,7 +82,29 @@ fn row(header: Marker, body: &str) -> Option<Line> {
     })
 }
 
+// Like LRC, a positive [offset] advances playback. XML may put several
+// metadata tags on one line. Stop before the first timed row so bracketed
+// text inside a lyric cannot retime the file.
+fn file_offset(content: &str) -> i32 {
+    for line in content.split(['\r', '\n']) {
+        let mut rest = line.trim_start();
+        while let Some((tag, after)) = rest.strip_prefix('[').and_then(|s| s.split_once(']')) {
+            let Some((name, value)) = tag.split_once(':') else {
+                break;
+            };
+            if name.trim().eq_ignore_ascii_case("offset")
+                && let Ok(offset) = value.trim().parse()
+            {
+                return offset;
+            }
+            rest = after.trim_start();
+        }
+    }
+    0
+}
+
 fn lines(content: &str) -> Vec<Line> {
+    let offset = file_offset(content);
     let mut result = Vec::new();
     for line in content.split(['\r', '\n']) {
         // Literal newlines in XML attributes may have been normalized to spaces.
@@ -83,13 +115,16 @@ fn lines(content: &str) -> Vec<Line> {
         while let Some((i, header)) = headers.next() {
             let begin = i + 1 + header.len;
             let end = headers.peek().map_or(line.len(), |h| h.0);
-            if let Some(parsed) = row(header, &line[begin..end]) {
-                result.push(parsed);
+            let start = header.start;
+            if let Some(parsed) = row(header, &line[begin..end], offset) {
+                result.push((start, parsed));
             }
         }
     }
-    result.sort_by(|a, b| a.time.total_cmp(&b.time));
-    result
+    // Keep exact source order at ties, including long recordings where
+    // multiple millisecond values can round to the same playback second.
+    result.sort_by_key(|(start, _)| *start);
+    result.into_iter().map(|(_, line)| line).collect()
 }
 
 pub fn parse(text: &str) -> Vec<Line> {
@@ -137,6 +172,49 @@ mod tests {
         assert_eq!(v[0].text, "甲乙丙");
         assert_eq!(v[0].word_ends, [None, None, Some(3.5)]);
         assert_eq!(v[0].word_ends.len(), v[0].words.len());
+    }
+
+    #[test]
+    fn offset_advances_all_boundaries_and_keeps_overlapping_tails() {
+        let v = parse(
+            "[100,900]甲(100,100)乙(200,450)丙(650,350)\n[800,500]丁(800,500)\n[offset:+250]",
+        );
+        assert_eq!(v.len(), 2);
+        assert_eq!((v[0].time, v[0].end), (0., Some(0.75)));
+        assert_eq!(
+            v[0].words,
+            [(0., "甲".into()), (0., "乙".into()), (0.4, "丙".into())]
+        );
+        assert_eq!(v[0].word_ends, [None, Some(0.4), Some(0.75)]);
+        assert_eq!((v[1].time, v[1].end), (0.55, Some(1.05)));
+        assert_eq!(v[1].word_ends, [Some(1.05)]);
+    }
+
+    #[test]
+    fn each_xml_track_has_its_own_offset_and_lyrics_cannot_set_it() {
+        let v = parse(
+            r#"<QrcInfos><Lyric_1 LyricContent="[offset:500]"/>
+            <Lyric_2 LyricContent="[ti:甲]
+            [OFFSET: -150] [1000,800]乙(1200,300)[offset:999]"/></QrcInfos>"#,
+        );
+        assert_eq!(v.len(), 1);
+        assert_eq!((v[0].time, v[0].end), (1.15, Some(1.95)));
+        assert_eq!(v[0].words, [(1.35, "乙[offset:999]".into())]);
+        assert_eq!(v[0].word_ends, [Some(1.65)]);
+        let v = parse("[offset:oops]\n[500,100]甲[offset:250](500,100)");
+        assert_eq!(v[0].time, 0.5);
+        assert_eq!(v[0].text, "甲[offset:250]");
+    }
+
+    #[test]
+    fn long_recording_order_does_not_depend_on_rounded_seconds() {
+        let v = parse("[16384002,50]丙[16384001,50]甲[16384001,60]乙");
+        assert_eq!(v.len(), 3);
+        assert_eq!(v[0].time, v[2].time);
+        assert_eq!(
+            v.iter().map(|l| l.text.as_str()).collect::<String>(),
+            "甲乙丙"
+        );
     }
 
     #[test]

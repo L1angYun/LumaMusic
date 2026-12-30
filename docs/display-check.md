@@ -1,6 +1,10 @@
 # Windows 前台整窗闪烁复测
 
-Windows 新用户默认开启「稳定刷新」。已保存的开关状态会保留。非沉浸页面在前台获得焦点时，即使暂停也跟随垂直同步刷新。失焦、最小化或开启「减少动态效果」时暂停这项策略。[0.2.0 验证记录](https://github.com/L1angYun/LumaMusic/blob/v0.2.0/docs/verification.md)中的三组曲库样本都没有焦点，新版[前台测试结果](verification-04.md)只统计有效样本。
+Windows 新用户默认开启「稳定刷新」。已保存的开关状态会保留。非沉浸页面在前台获得焦点时，即使暂停也跟随垂直同步刷新。失焦、最小化或开启「减少动态效果」时暂停这项策略。[0.2.0 验证记录](https://github.com/L1angYun/LumaMusic/blob/v0.2.0/docs/verification.md)中的三组曲库样本都没有焦点，[0.4.0](verification-04.md) 和 [0.5.0](verification-05.md) 的前台测试只统计有效样本。
+
+## 不切换当前窗口的快速检查
+
+用 `LumaMusic.exe --snapshot .\library.png --sample-updates --frames 180 --compact` 在后台采集曲库首页。另加 `--gl` 可用 OpenGL 复测。未指定 `--local` 时使用空曲库。程序不请求焦点，按连续渲染更新采样。查看报告中的 `consecutive=true`、`valid=true`、`requested=180`、`received=180` 和 `skipped_updates=0`。漏帧、调整尺寸或回读积压会中止本次测试。该模式仍显示 `sample_window=false`，无法据此判断前台刷新和显示器最终输出。
 
 ## 先复现，再采样
 

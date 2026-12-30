@@ -5,6 +5,7 @@ use crate::{
     qq_share::Share,
     qqmeta::Hit,
 };
+use chrono::NaiveDate;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -25,7 +26,10 @@ const VERSION: &str = "0.0.5";
 const MAX_BODY: u64 = 2 * 1024 * 1024;
 const MAX_ROWS: usize = 500;
 const INVALID_KEY: &str = "请输入以 qmk- 开头的个人 QQ 音乐 Skills Key";
-pub(crate) const AUTH_ERROR: &str = "个人授权无效或权限不足，请检查 QQ 音乐 Skills Key";
+// Only an HTTP 401 requires the caller to reconnect. The service does not
+// document business codes as equivalent to HTTP authentication failures.
+pub(crate) const AUTH_ERROR: &str = "QQ 音乐未接受个人授权，请检查 Skills Key 后重新连接";
+const QUERY_FORBIDDEN: &str = "此项查询未获许可，已保留授权。请稍后重试或切换查询。";
 const INVALID_DATA: &str = "QQ 音乐助手返回的数据不完整或过大";
 const CANCELLED: &str = "已取消查询";
 
@@ -48,6 +52,7 @@ pub enum Request {
     Radio,
     Playlist(i64, u32),
     Report(Period, Devices),
+    ReportAt(Period, Devices, NaiveDate),
 }
 
 #[derive(Clone, Debug)]
@@ -77,6 +82,10 @@ pub struct Answer {
     pub durations: HashMap<String, f32>,
     pub albums: Vec<Album>,
     pub collections: Vec<Collection>,
+    /// Server total for the entire playlist, independent of this page's size.
+    pub playlist_total: Option<u64>,
+    /// Invalid playlist entries omitted from this individual page.
+    pub playlist_skipped: usize,
     pub more: bool,
 }
 
@@ -217,6 +226,18 @@ impl Ticket {
 }
 
 impl Request {
+    /// None as the target date means the service selects the current period.
+    /// The caller must also compare the device scope before reusing a reading.
+    pub fn report_scope(&self) -> Option<(Period, Devices, Option<NaiveDate>)> {
+        match self {
+            Self::Report(period, devices) => Some((*period, *devices, None)),
+            Self::ReportAt(period, devices, date) => {
+                Some((*period, *devices, qq_report::report_date(*period, *date)))
+            }
+            _ => None,
+        }
+    }
+
     fn page(&self) -> Option<u32> {
         match self {
             Self::Search(_, page)
@@ -293,7 +314,7 @@ impl Request {
                     json!({"dissId":id, "page":page}),
                 )
             }
-            Self::Report(period, devices) => {
+            Self::Report(period, devices) | Self::ReportAt(period, devices, _) => {
                 let time = match period {
                     Period::Day => "d",
                     Period::Week => "w",
@@ -305,10 +326,13 @@ impl Request {
                     Devices::Mobile => &[1],
                     Devices::Standard => &[1, 3],
                 };
-                (
-                    "https://a.y.qq.com/me/report",
-                    json!({"timeKey":time, "deviceList":list}),
-                )
+                let mut params = json!({"timeKey":time, "deviceList":list});
+                if let Self::ReportAt(_, _, selected) = self
+                    && *period != Period::Month
+                {
+                    params["startTime"] = qq_report::report_start_time(*period, *selected)?.into();
+                }
+                ("https://a.y.qq.com/me/report", params)
             }
         };
         Ok((
@@ -328,7 +352,7 @@ fn read_response(
         200 => {}
         300..=399 => return Err("QQ 音乐助手返回了重定向，已取消请求".into()),
         401 => return Err(AUTH_ERROR.into()),
-        403 => return Err("此项查询未获许可，已保留授权。请稍后重试或切换查询。".into()),
+        403 => return Err(QUERY_FORBIDDEN.into()),
         429 => {
             let seconds = response
                 .headers()
@@ -497,6 +521,7 @@ fn song(item: &Value) -> Option<(Hit, Option<f32>)> {
         value => valid_mid(value)?.to_owned(),
     };
     let hit = Hit {
+        album_mid: String::new(),
         numeric_id: positive_number(&item["songId"]),
         mid,
         title: song_title(item)?,
@@ -517,8 +542,7 @@ fn rows(value: &Value) -> Result<&[Value], String> {
         .ok_or_else(|| INVALID_DATA.into())
 }
 
-fn parsed_rows<T>(value: &Value, parse: fn(&Value) -> Option<T>) -> Result<Vec<T>, String> {
-    let items = rows(value)?;
+fn parsed_rows<T>(items: &[Value], parse: fn(&Value) -> Option<T>) -> Result<Vec<T>, String> {
     let valid: Vec<_> = items.iter().filter_map(parse).collect();
     if !items.is_empty() && valid.is_empty() {
         return Err(INVALID_DATA.into());
@@ -530,12 +554,15 @@ fn collection_label(value: &Value) -> Option<&str> {
     label(value).filter(|s| s.chars().count() <= 96)
 }
 
+fn unsigned_number(value: &Value) -> Option<u64> {
+    match value.as_str() {
+        Some(s) if s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit()) => s.parse().ok(),
+        _ => value.as_u64(),
+    }
+}
+
 fn positive_number(value: &Value) -> Option<u64> {
-    let id = match value.as_str() {
-        Some(s) if s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit()) => s.parse().ok()?,
-        _ => value.as_u64()?,
-    };
-    (id > 0).then_some(id)
+    unsigned_number(value).filter(|&id| id > 0)
 }
 
 fn positive_id(value: &Value) -> Option<i64> {
@@ -579,26 +606,36 @@ fn answer(request: &Request, doc: &Value) -> Result<Answer, String> {
     }
     let page = request.page();
     let (heading, field) = match request {
-        Request::Report(period, _) => {
-            let report = qq_report::parse(doc, *period)?;
-            if report.songs.len() > MAX_ROWS {
-                return Err(INVALID_DATA.into());
-            }
-            let detail = if report.secondary.is_empty() {
+        Request::Report(period, _) | Request::ReportAt(period, _, _) => {
+            let mut report = qq_report::parse(doc, *period)?;
+            let heading = match request.report_scope().and_then(|(_, _, date)| date) {
+                Some(monday) if *period == Period::Week => {
+                    format!("{monday} 当周 · {}", report.heading)
+                }
+                Some(day) => format!("{day} · {}", report.heading),
+                None => report.heading,
+            };
+            let mut detail = if report.secondary.is_empty() {
                 report.primary
             } else {
                 format!("{} · {}", report.primary, report.secondary)
             };
+            if report.songs.len() > MAX_ROWS {
+                // Reports have no pagination. A long month can exceed the
+                // display limit even when all aggregate data is valid.
+                report.songs.truncate(MAX_ROWS);
+                detail.push_str(&format!(" · 歌曲仅显示前 {MAX_ROWS} 首"));
+            }
             return Ok(Answer {
                 day_seconds: report.day_seconds,
-                heading: report.heading,
+                heading,
                 detail,
                 songs: report.songs,
                 ..Default::default()
             });
         }
         Request::SearchAlbums(_, index) => {
-            let mut albums = parsed_rows(&doc["albums"], album)?;
+            let mut albums = parsed_rows(rows(&doc["albums"])?, album)?;
             let mut seen = HashSet::new();
             albums.retain(|row| seen.insert(row.mid.clone()));
             let count = albums.len();
@@ -611,7 +648,7 @@ fn answer(request: &Request, doc: &Value) -> Result<Answer, String> {
             });
         }
         Request::SearchLists(_, index) => {
-            let mut collections = parsed_rows(&doc["playlists"], playlist)?;
+            let mut collections = parsed_rows(rows(&doc["playlists"])?, playlist)?;
             let mut seen = HashSet::new();
             collections
                 .retain(|row| matches!(&row.request, Request::Playlist(id, _) if seen.insert(*id)));
@@ -659,7 +696,14 @@ fn answer(request: &Request, doc: &Value) -> Result<Answer, String> {
             "trackList",
         ),
     };
-    let entries = parsed_rows(&doc[field], song)?;
+    let source = rows(&doc[field])?;
+    let entries = parsed_rows(source, song)?;
+    let (playlist_total, playlist_skipped) = if matches!(request, Request::Playlist(..)) {
+        let total = unsigned_number(&doc["totalNum"]).filter(|&n| n <= i64::MAX as u64);
+        (total, source.len() - entries.len())
+    } else {
+        (None, 0)
+    };
     let mut songs: Vec<Hit> = Vec::with_capacity(entries.len());
     let mut durations = HashMap::new();
     let mut seen = HashMap::<String, usize>::new();
@@ -696,6 +740,8 @@ fn answer(request: &Request, doc: &Value) -> Result<Answer, String> {
         detail,
         songs,
         durations,
+        playlist_total,
+        playlist_skipped,
         more: has_more(doc, page, count),
         ..Default::default()
     })
@@ -1057,6 +1103,128 @@ mod tests {
     }
 
     #[test]
+    fn historical_reports_send_local_midnight_seconds_and_label_the_requested_period() {
+        let day = NaiveDate::from_ymd_opt(2021, 1, 3).unwrap();
+        let monday = NaiveDate::from_ymd_opt(2020, 12, 28).unwrap();
+        for (period, key, start, field) in [
+            (Period::Day, "d", day, "dayData"),
+            (Period::Week, "w", monday, "weekData"),
+        ] {
+            let request = Request::ReportAt(period, Devices::Pc, day);
+            let (url, body) = request.payload().unwrap();
+            assert_eq!(url, "https://a.y.qq.com/me/report");
+            let midnight = start
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_local_timezone(chrono::Local)
+                .single()
+                .unwrap();
+            assert_eq!(
+                body["params"],
+                json!({
+                    "timeKey":key, "deviceList":[2], "startTime":midnight.timestamp()
+                })
+            );
+            assert_eq!(
+                request.report_scope(),
+                Some((period, Devices::Pc, Some(start)))
+            );
+            assert_eq!(request.next_page(), None);
+            let a = fixture(request, json!({(field):{"listenTime":123}})).unwrap();
+            assert!(a.heading.starts_with(&start.to_string()));
+            assert_eq!(a.day_seconds, (period == Period::Day).then_some(123));
+            assert!(!a.more);
+        }
+        let all = Request::ReportAt(Period::Day, Devices::All, day);
+        assert_ne!(
+            all.report_scope(),
+            Request::ReportAt(Period::Day, Devices::Pc, day).report_scope()
+        );
+        assert_ne!(
+            all.report_scope(),
+            Request::Report(Period::Day, Devices::All).report_scope()
+        );
+        assert_eq!(Request::Daily.report_scope(), None);
+        for period in [Period::Day, Period::Week] {
+            assert!(
+                Request::ReportAt(period, Devices::All, NaiveDate::MAX)
+                    .payload()
+                    .is_err()
+            );
+        }
+        let month = Request::ReportAt(Period::Month, Devices::Mobile, NaiveDate::MAX);
+        assert_eq!(
+            month.report_scope(),
+            Some((Period::Month, Devices::Mobile, None))
+        );
+        assert_eq!(
+            month.payload().unwrap(),
+            Request::Report(Period::Month, Devices::Mobile)
+                .payload()
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn long_month_keeps_its_aggregate_and_marks_the_display_limit() {
+        let tracks: Vec<_> = (0..=MAX_ROWS)
+            .map(|i| json!({"songMid":format!("M{i}"), "songName":"合成曲"}))
+            .collect();
+        let a = fixture(Request::Report(Period::Month, Devices::All), json!({
+            "monthData":{"monthDetailList":[{"dataTime":"202603","listenCount":750,"songs":tracks}]}
+        })).unwrap();
+        assert_eq!(a.songs.len(), MAX_ROWS);
+        assert!(a.detail.contains("750 次"));
+        assert!(a.detail.contains(&format!("仅显示前 {MAX_ROWS} 首")));
+        assert!(a.day_seconds.is_none() && !a.more);
+    }
+
+    #[test]
+    fn playlist_totals_are_optional_and_skips_do_not_count_intentional_repeats() {
+        let request = Request::Playlist(11, 0);
+        let rows = json!([
+            {"songMid":"A", "songName":"甲"},
+            {"songMid":"../invalid", "songName":"无效"},
+            {"songMid":"A", "songName":"甲"},
+            {"songName":"缺少标识"}
+        ]);
+        let reply = fixture(
+            request.clone(),
+            json!({
+                "dissId":11, "trackList":rows, "totalNum":"9007199254740993", "hasMore":true
+            }),
+        )
+        .unwrap();
+        assert_eq!(reply.playlist_total, Some(9_007_199_254_740_993));
+        assert_eq!(reply.playlist_skipped, 2);
+        assert_eq!(reply.songs.len(), 2);
+        assert!(reply.more);
+        let chart = fixture(
+            Request::Chart(11, 0),
+            json!({"trackList":rows,"totalNum":4}),
+        )
+        .unwrap();
+        assert_eq!((chart.playlist_total, chart.playlist_skipped), (None, 0));
+        for (value, expected) in [
+            (json!(0), Some(0)),
+            (json!("0"), Some(0)),
+            (json!(i64::MAX), Some(i64::MAX as u64)),
+            (json!("9223372036854775808"), None),
+            (json!(-1), None),
+            (json!(1.25), None),
+            (json!("+2"), None),
+            (json!(false), None),
+            (Value::Null, None),
+        ] {
+            let a = fixture(request.clone(), json!({"trackList":[],"totalNum":value})).unwrap();
+            assert_eq!((a.playlist_total, a.playlist_skipped), (expected, 0));
+        }
+        let a = fixture(request.clone(), json!({"trackList":rows})).unwrap();
+        assert_eq!((a.playlist_total, a.playlist_skipped), (None, 2));
+        assert!(fixture(request, json!({"trackList":[{}]})).is_err());
+    }
+
+    #[test]
     fn periods_devices_and_legitimate_zeroes() {
         for (period, key, devices, list) in [
             (Period::Day, "d", Devices::All, json!([1, 2, 3])),
@@ -1183,6 +1351,36 @@ mod tests {
             .is_err()
         );
         assert!(next >= before + Duration::from_secs(60));
+    }
+
+    #[test]
+    fn only_http_unauthorized_invalidates_the_connection() {
+        for (code, expected) in [(401, AUTH_ERROR), (403, QUERY_FORBIDDEN)] {
+            let response = Response::builder()
+                .status(code)
+                .body(Body::builder().data(r#"{"msg":"PRIVATE","ret":401}"#))
+                .unwrap();
+            let mut gate = Instant::now();
+            let initial = gate;
+            let message = read_response(&Request::Daily, response, &mut gate, || Ok(()))
+                .err()
+                .unwrap();
+            assert_eq!(message, expected);
+            assert!(!message.contains("PRIVATE"));
+            assert_eq!(gate, initial);
+        }
+        for code in [json!(401), json!(403), json!("401"), json!("403")] {
+            for field in ["ret", "sub_ret"] {
+                let error = fixture(
+                    Request::Daily,
+                    json!({(field):code, "msg":"PRIVATE", "songlist":[]}),
+                )
+                .err()
+                .unwrap();
+                assert_ne!(error, AUTH_ERROR);
+                assert!(!error.contains("PRIVATE"));
+            }
+        }
     }
 
     #[test]

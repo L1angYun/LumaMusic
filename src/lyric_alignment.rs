@@ -56,6 +56,220 @@ fn word_timed(body: &str) -> bool {
     })
 }
 
+fn timed_list(
+    ui: &mut Ui,
+    list: Rect,
+    id: &'static str,
+    locate: Option<usize>,
+) -> (Ui, ScrollArea) {
+    ui.painter().rect(
+        list,
+        12,
+        BASE,
+        Stroke::new(1_f32, pale(24)),
+        StrokeKind::Inside,
+    );
+    let inner = list.shrink(5.);
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .max_rect(inner)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    child.set_clip_rect(ui.clip_rect().intersect(inner));
+    child.spacing_mut().item_spacing.y = 0.;
+    let mut scroll = ScrollArea::vertical()
+        .id_salt(id)
+        .max_height(inner.height())
+        .auto_shrink([false, false]);
+    if let Some(row) = locate {
+        let center = (row as f32 + 0.5) * 40.;
+        scroll = scroll.vertical_scroll_offset((center - inner.height() / 2.).max(0.));
+    }
+    (child, scroll)
+}
+
+fn anchor_button(ui: &mut Ui, at: Pos2, row: usize, which: usize, chosen: bool, tip: &str) -> bool {
+    let button = rect(at.x + which as f32 * 48., at.y - 15., 40., 30.);
+    let mark = hit(ui, button, ("lyric-anchor", row, which));
+    let bg = if chosen {
+        ACC
+    } else if mark.hovered() || mark.has_focus() {
+        pale(43)
+    } else {
+        pale(20)
+    };
+    ui.painter().rect_filled(button, 15, bg);
+    txt(
+        ui,
+        button.center(),
+        Align2::CENTER_CENTER,
+        ["A", "B"][which],
+        14.,
+        1,
+        if chosen { BASE } else { FG },
+        32.,
+    );
+    mark.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, chosen, tip));
+    mark.on_hover_text(tip).clicked()
+}
+
+impl Editor {
+    pub(super) fn loop_panel(
+        &mut self,
+        ui: &mut Ui,
+        r: Rect,
+        position: Option<f32>,
+        device: f32,
+    ) -> Option<Clip> {
+        let picker = self.picker.as_mut()?;
+        let mut play = None;
+        let audition = self.audition;
+        let delay = preview_delay(self.delay, device);
+        let cue = |line: &Line| preview_time(line.time, delay);
+        let current =
+            position.and_then(|t| picker.lines.partition_point(|l| cue(l) <= t).checked_sub(1));
+        let locate = position.is_some()
+            && pill(
+                ui,
+                rect(r.right() - 94., r.top() - 3., 94., 32.),
+                None,
+                "定位当前",
+                false,
+            );
+        let locate = (std::mem::take(&mut picker.locate) || locate).then_some(current.unwrap_or(0));
+        let x = r.left();
+        let top = r.top() + 122.;
+        let status = r.bottom() - 76.;
+        label(ui, x + 14., top, "起唱时间", 13., 0, DIM, 86.);
+        label(ui, x + 110., top, "歌词", 13., 0, DIM, 80.);
+        label(ui, r.right() - 95., top, "循环选段", 13., 0, DIM, 86.);
+        let list = Rect::from_min_max(pos2(x, top + 18.), pos2(r.right(), status - 23.));
+        let (mut child, scroll) = timed_list(ui, list, "lyric-loop-list", locate);
+        scroll.show_rows(&mut child, 40., picker.lines.len(), |ui, range| {
+            for row in range {
+                let (_, slot) = ui.allocate_space(vec2(ui.available_width(), 40.));
+                if !ui.is_rect_visible(slot) {
+                    continue;
+                }
+                let y = slot.center().y;
+                let buttons = pos2(r.right() - 108., y);
+                let area = rect(slot.left(), y - 19., buttons.x - slot.left() - 5., 38.);
+                let response = hit(ui, area, ("lyric-loop-line", row));
+                let line = &picker.lines[row];
+                let selected =
+                    audition.is_some_and(|a| (a.clip.first..=a.clip.last).contains(&row));
+                if selected || response.hovered() || response.has_focus() {
+                    let fill = if selected {
+                        ACC.gamma_multiply(0.14)
+                    } else {
+                        pale(16)
+                    };
+                    ui.painter().rect_filled(area, 8, fill);
+                }
+                let color = if current == Some(row) { ACC } else { FG };
+                label(ui, x + 14., y, clock(cue(line)), 13., 0, DIM, 92.);
+                label(
+                    ui,
+                    x + 110.,
+                    y,
+                    &line.text,
+                    15.,
+                    1,
+                    color,
+                    area.right() - x - 118.,
+                );
+                response.widget_info(|| {
+                    WidgetInfo::selected(
+                        WidgetType::Button,
+                        true,
+                        selected,
+                        format!("循环第 {} 句", row + 1),
+                    )
+                });
+                if response
+                    .on_hover_ui(|ui| {
+                        ui.set_max_width(360.);
+                        ui.label(line.text.chars().take(200).collect::<String>());
+                        ui.weak("循环试听这一句");
+                    })
+                    .clicked()
+                {
+                    picker.anchor = None;
+                    play = Some(picker.selection(row, row));
+                }
+                let segment = audition.map(|a| a.clip).filter(|c| c.first != c.last);
+                let a = picker.anchor.or(segment.map(|c| c.first));
+                let b = segment.filter(|_| picker.anchor.is_none()).map(|c| c.last);
+                if anchor_button(
+                    ui,
+                    buttons,
+                    row,
+                    0,
+                    a == Some(row),
+                    "选择循环起点，再次点击取消",
+                ) {
+                    picker.anchor = (picker.anchor != Some(row)).then_some(row);
+                    self.error = None;
+                }
+                if anchor_button(ui, buttons, row, 1, b == Some(row), "循环至这一句结束") {
+                    if let Some(first) = a {
+                        picker.anchor = None;
+                        play = Some(picker.selection(first, row));
+                    } else {
+                        self.error = Some("请先点起始行的 A，再点结束行的 B".into());
+                    }
+                }
+            }
+        });
+        let summary = if let Some(a) = picker.anchor {
+            format!("A 已选第 {} 句，点另一行的 B 确定选段", a + 1)
+        } else if let Some(active) = audition {
+            active.status()
+        } else {
+            "选择要反复试听的歌词".to_owned()
+        };
+        label(ui, x, status, summary, 14., 1, ACC, r.width());
+        let y = r.bottom() - 19.;
+        let hint = self
+            .error
+            .as_deref()
+            .unwrap_or("空格播放或暂停，拖出选段停止循环。返回编辑后可继续试听。");
+        label(
+            ui,
+            x,
+            y,
+            hint,
+            13.,
+            0,
+            if self.error.is_some() { HEART } else { DIM },
+            r.width() - 246.,
+        );
+        if audition.is_some()
+            && pill(
+                ui,
+                rect(r.right() - 230., y - 19., 104., 38.),
+                None,
+                "停止循环",
+                false,
+            )
+        {
+            self.audition = None;
+            picker.anchor = None;
+            self.error = None;
+        }
+        if pill(
+            ui,
+            rect(r.right() - 116., y - 19., 116., 38.),
+            None,
+            "返回编辑",
+            true,
+        ) {
+            self.leave_picker();
+        }
+        play
+    }
+}
+
 impl Alignment {
     pub(super) fn new(source: &str, delay: i32) -> Result<Self, String> {
         if source.len() > MAX_BYTES {
@@ -134,6 +348,16 @@ impl Alignment {
     pub(super) fn clear(&mut self) {
         self.points = [None; 2];
         self.preview = None;
+    }
+
+    pub(super) fn sync_delay(&mut self, delay: i32) -> bool {
+        if self.delay == i64::from(delay) {
+            return false;
+        }
+        let had_marks = self.points.iter().any(Option::is_some);
+        self.delay = i64::from(delay);
+        self.clear();
+        had_marks
     }
 
     pub(super) fn into_preview(self) -> Option<String> {
@@ -259,25 +483,6 @@ impl Alignment {
         label(ui, after, top, "校准后", 13., 0, DIM, step);
         label(ui, lyric, top, "歌词", 13., 0, DIM, 80.);
         label(ui, r.right() - 95., top, "标记时间", 13., 0, DIM, 86.);
-        ui.painter().rect(
-            list,
-            12,
-            BASE,
-            Stroke::new(1_f32, pale(24)),
-            StrokeKind::Inside,
-        );
-        let inner = list.shrink(5.);
-        let mut child = ui.new_child(
-            UiBuilder::new()
-                .max_rect(inner)
-                .layout(Layout::top_down(Align::Min)),
-        );
-        child.set_clip_rect(ui.clip_rect().intersect(inner));
-        child.spacing_mut().item_spacing.y = 0.;
-        let mut scroll = ScrollArea::vertical()
-            .id_salt("lyric-alignment-list")
-            .max_height(inner.height())
-            .auto_shrink([false, false]);
         let current_row = position.and_then(|t| {
             let ms = (f64::from(t) * 1000.).round() as i64;
             self.rows
@@ -293,10 +498,9 @@ impl Alignment {
                 "定位当前",
                 false,
             );
-        if std::mem::take(&mut self.reset_scroll) || locate {
-            let center = (current_row.unwrap_or(0) as f32 + 0.5) * 40.;
-            scroll = scroll.vertical_scroll_offset((center - inner.height() / 2.).max(0.));
-        }
+        let locate =
+            (std::mem::take(&mut self.reset_scroll) || locate).then_some(current_row.unwrap_or(0));
+        let (mut child, scroll) = timed_list(ui, list, "lyric-alignment-list", locate);
         scroll.show_rows(&mut child, 40., self.rows.len(), |ui, range| {
             for row in range {
                 let (_, slot) = ui.allocate_space(vec2(ui.available_width(), 40.));
@@ -361,31 +565,9 @@ impl Alignment {
                     listen.right() - lyric - 6.,
                 );
                 for (which, name) in ["A", "B"].iter().enumerate() {
-                    let button = rect(buttons + which as f32 * 48., y - 15., 40., 30.);
                     let chosen = self.points[which].is_some_and(|p| p.row == row);
-                    let mark = hit(ui, button, ("lyric-anchor", row, which));
-                    let bg = if chosen {
-                        ACC
-                    } else if mark.hovered() || mark.has_focus() {
-                        pale(43)
-                    } else {
-                        pale(20)
-                    };
-                    ui.painter().rect_filled(button, 15, bg);
-                    txt(
-                        ui,
-                        button.center(),
-                        Align2::CENTER_CENTER,
-                        name,
-                        14.,
-                        1,
-                        if chosen { BASE } else { FG },
-                        32.,
-                    );
-                    if mark
-                        .on_hover_text(format!("将这句的开始时间标记为当前播放时间（{name}）"))
-                        .clicked()
-                    {
+                    let tip = format!("将这句的开始时间标记为当前播放时间（{name}）");
+                    if anchor_button(ui, pos2(buttons, y), row, which, chosen, &tip) {
                         action = Some(Action::Mark(which, row));
                     }
                 }
@@ -514,6 +696,23 @@ mod tests {
         a.clear();
         assert_eq!(a.at(1), 20_200);
         assert!(a.into_preview().is_none());
+    }
+
+    #[test]
+    fn device_delay_changes_the_preview_clock_but_never_the_saved_correction() {
+        let source = "[offset:+200]\n[00:10]甲\n[00:20]乙";
+        let mut a = Alignment::new(source, preview_delay(500, 0.25)).unwrap();
+        assert_eq!(a.original(0), 10_550);
+        a.mark(source, 0, 0, 11.55).unwrap();
+        a.mark(source, 1, 1, 21.55).unwrap();
+        let expected = "[offset:+200]\n[00:11.000]甲\n[00:21.000]乙";
+        assert_eq!(a.preview.as_ref().unwrap().text, expected);
+        assert!(!a.sync_delay(750));
+        assert!(a.sync_delay(preview_delay(500, -0.25)));
+        assert!(a.preview.is_none() && a.points.iter().all(Option::is_none));
+        a.mark(source, 0, 0, 11.05).unwrap();
+        a.mark(source, 1, 1, 21.05).unwrap();
+        assert_eq!(a.into_preview().unwrap(), expected);
     }
 
     #[test]

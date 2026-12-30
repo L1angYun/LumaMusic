@@ -7,6 +7,8 @@ mod app;
 mod artwork;
 mod audio;
 mod colors;
+#[cfg(test)]
+mod daily_playback_tests;
 mod design;
 #[cfg(test)]
 mod device_test;
@@ -17,23 +19,34 @@ mod json_export;
 mod karaoke;
 mod library;
 mod lyric_drop;
+mod lyric_overlay;
 mod lyric_sources;
 mod lyric_store;
 mod pacing;
 mod playlist;
 mod provider;
 mod qq_assistant;
+mod qq_catalog_port;
+mod qq_cover;
+mod qq_discovery;
+mod qq_feed;
 #[cfg(windows)]
 mod qq_grant;
+mod qq_lineup;
+mod qq_local_words;
+mod qq_native;
 mod qq_report;
+mod qq_stream;
+mod qq_text_import;
 mod qqmeta;
 mod qqview;
 mod reactive;
 mod redraw_stats;
 mod relocate;
-mod report;
 mod scenes;
+mod source_key;
 mod sources;
+mod system_media;
 mod transcode;
 mod vinyl;
 mod visuals;
@@ -52,6 +65,9 @@ fn main() -> eframe::Result<()> {
             std::process::exit(2)
         }
         return Ok(());
+    }
+    if args.get(1).is_some_and(|s| s == "--catalog-stdio") {
+        qq_catalog_port::init();
     }
     let gl = args.iter().any(|arg| arg == "--gl") || !cfg!(target_os = "windows");
     let mut wgpu_options = egui_wgpu::WgpuConfiguration {
@@ -75,6 +91,8 @@ fn main() -> eframe::Result<()> {
         .with_decorations(false);
     if diagnostic && args.iter().any(|s| s == "--sample-window") {
         viewport = viewport.with_always_on_top();
+    } else if diagnostic {
+        viewport = viewport.with_active(false);
     }
     let options = eframe::NativeOptions {
         renderer: if gl {

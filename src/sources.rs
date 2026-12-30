@@ -17,6 +17,9 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+#[path = "server_resolver.rs"]
+mod server_resolver;
+
 const TEXT: Color32 = Color32::from_rgb(241, 244, 249);
 const MUTED: Color32 = Color32::from_rgb(163, 173, 191);
 const BLUE: Color32 = Color32::from_rgb(137, 180, 255);
@@ -144,6 +147,8 @@ pub struct Sources {
     query: String,
     qq_title: Option<String>,
     server: Option<Server>,
+    connection_generation: u64,
+    versions: server_resolver::Resolver,
     songs: Vec<Song>,
     next: Option<(String, Song)>,
     pending: Option<Pending>,
@@ -155,6 +160,24 @@ pub struct Sources {
 }
 
 impl Sources {
+    fn change_connection(&mut self, server: Option<Server>) {
+        // Even an identical URL and account represent a new authorization.
+        // Clearing an unconnected form does not change the session.
+        if self.server.is_some() || server.is_some() {
+            self.connection_generation = self.connection_generation.wrapping_add(1);
+        }
+        if let Some(active) = std::mem::take(&mut self.active).upgrade() {
+            active.cancel();
+        }
+        self.invalidate_results();
+        self.versions.reset();
+        self.server = server;
+    }
+
+    pub(crate) fn connection_generation(&self) -> u64 {
+        self.connection_generation
+    }
+
     pub(crate) fn server_id(&self) -> Option<&str> {
         self.server.as_ref().map(Server::identifier)
     }
@@ -355,7 +378,7 @@ impl Sources {
                 if self.server.is_none() {
                     self.key = Default::default();
                     TextEdit::store_state(ctx, Id::new(KEY_ID), Default::default());
-                    self.server = Some(server);
+                    self.change_connection(Some(server));
                 }
                 self.songs = songs;
                 self.searched = true;
@@ -394,11 +417,12 @@ impl Sources {
     }
 
     fn clear(&mut self, ctx: &Context) {
-        if let Some(active) = self.active.upgrade() {
-            active.cancel();
-        }
+        self.change_connection(None);
         *self = Self {
             running: self.running.clone(),
+            connection_generation: self.connection_generation,
+            // Retain the worker limits even if an old socket is still closing.
+            versions: std::mem::take(&mut self.versions),
             ..Self::default()
         };
         for name in [ADDRESS_ID, KEY_ID, SEARCH_ID] {
@@ -870,7 +894,7 @@ fn secondary(text: &'static str) -> Button<'static> {
 #[cfg(test)]
 impl Sources {
     pub(crate) fn connect_fixture(&mut self, server: Server) {
-        self.server = Some(server);
+        self.change_connection(Some(server));
     }
 }
 
@@ -928,6 +952,68 @@ mod tests {
             reader,
             extension: "wav",
         }))
+    }
+
+    #[test]
+    fn same_account_reconnect_invalidates_picker_results_and_pending_audio() {
+        let ctx = Context::default();
+        let (server, task) = search_server();
+        let mut page = Sources::default();
+        page.clear(&ctx);
+        assert_eq!(page.connection_generation(), 0);
+        page.connect_fixture(server.clone());
+        let first = page.connection_generation();
+        assert_eq!(first, 1);
+        page.find_version(&ctx, "测试曲目".into()).unwrap();
+        task.join().unwrap();
+        page.deactivate();
+        page.invalidate_results();
+        assert_eq!(page.connection_generation(), first);
+
+        let item = page.register_version(sample_song()).unwrap();
+        page.restore_versions(&ctx, vec![item.clone()]).unwrap();
+        page.songs.push(sample_song());
+        page.next = Some((server.identifier().to_owned(), sample_song()));
+        let old = pending_song(&mut page, true);
+        let (_writer, reader) = progressive::channel(None);
+        assert!(old.send(ready(reader.clone())).is_ok());
+        page.connect_fixture(server.clone());
+        assert_eq!(page.connection_generation(), first + 1);
+        assert!(page.version_result().is_none() && page.restore_status().is_none());
+        assert!(page.version(&item.key).is_none() && page.ready_versions().is_empty());
+        assert!(page.songs.is_empty() && page.take_next().is_none());
+        assert!(page.pending.is_none() && reader.error().is_some());
+        assert!(old.send(Err("迟到的回复".into())).is_err());
+
+        page.clear(&ctx);
+        page.clear(&ctx);
+        assert_eq!(page.connection_generation(), first + 2);
+        page.connect_fixture(server);
+        assert_eq!(page.connection_generation(), first + 3);
+    }
+
+    #[test]
+    fn only_the_first_successful_search_opens_a_session() {
+        let ctx = Context::default();
+        let (server, _listener) = crate::provider::tests::listener();
+        let mut page = Sources::default();
+        for connected in [false, true] {
+            let (tx, rx) = mpsc::channel();
+            page.pending = Some(Pending {
+                queued: None,
+                rx,
+                message: String::new(),
+                transfer: None,
+            });
+            assert_eq!(page.server_id().is_some(), connected);
+            assert!(
+                tx.send(Ok(ResultData::Songs(server.clone(), vec![sample_song()])))
+                    .is_ok()
+            );
+            assert!(page.poll(&ctx).is_none());
+            assert_eq!(page.connection_generation(), 1);
+            assert_eq!(page.songs.len(), 1);
+        }
     }
 
     fn server_frame(

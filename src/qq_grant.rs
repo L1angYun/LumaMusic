@@ -1,5 +1,5 @@
-//! Optional Windows-user protection for the Skills credential supplied to
-//! this application. No login cookies or other applications' state are read.
+//! Optional Windows-user protection for this application's own grants.
+//! Music sign-in and Skills use different files and DPAPI purposes.
 use std::{
     fs::{self, File},
     io::{Read, Write},
@@ -43,12 +43,12 @@ fn blob(bytes: &[u8]) -> CRYPT_INTEGER_BLOB {
     }
 }
 
-fn process(bytes: &[u8], protect: bool) -> Option<Zeroizing<Vec<u8>>> {
+fn process(bytes: &[u8], protect: bool, purpose: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     if bytes.is_empty() || bytes.len() > LIMIT {
         return None;
     }
     let input = blob(bytes);
-    let domain = blob(DOMAIN);
+    let domain = blob(purpose);
     let mut output = Output(CRYPT_INTEGER_BLOB::default());
     // SAFETY: DPAPI only reads the input and optional application entropy.
     // Buffers are live for the entire call. No system-wide sharing flag,
@@ -118,12 +118,15 @@ impl Store {
         if !self.path.is_absolute() || key.len() > 512 || !key.starts_with("qmk-") {
             return Err(SAVE_ERROR.into());
         }
-        let payload = process(key.as_bytes(), true).ok_or(SAVE_ERROR)?;
+        let payload = process(key.as_bytes(), true, DOMAIN).ok_or(SAVE_ERROR)?;
+        self.write(&payload)
+    }
+    fn write(&mut self, payload: &[u8]) -> Result<(), String> {
         let dir = self.path.parent().ok_or(SAVE_ERROR)?;
         let save = || -> std::io::Result<()> {
             fs::create_dir_all(dir)?;
             let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-            tmp.write_all(&payload)?;
+            tmp.write_all(payload)?;
             tmp.as_file().sync_all()?;
             tmp.persist_noclobber(&self.path)?;
             Ok(())
@@ -132,7 +135,7 @@ impl Store {
         save().map_err(|_| SAVE_ERROR.to_owned())
     }
 
-    pub(crate) fn load(&mut self) -> Result<Zeroizing<Vec<u8>>, String> {
+    fn read(&mut self) -> Result<Vec<u8>, String> {
         self.present = None;
         if !self.path.is_absolute()
             || !self
@@ -146,7 +149,10 @@ impl Store {
         File::open(&self.path)
             .and_then(|f| f.take(LIMIT as u64 + 1).read_to_end(&mut payload))
             .map_err(|_| LOAD_ERROR)?;
-        process(&payload, false)
+        Ok(payload)
+    }
+    pub(crate) fn load(&mut self) -> Result<Zeroizing<Vec<u8>>, String> {
+        process(&self.read()?, false, DOMAIN)
             .filter(|k| k.len() <= 512 && k.starts_with(b"qmk-"))
             .ok_or_else(|| LOAD_ERROR.to_owned())
     }
@@ -164,10 +170,64 @@ impl Store {
     }
 }
 
+const LOGIN_PURPOSE: &[u8] = b"LumaMusic\0QQMusicLogin\0v1";
+pub(crate) struct LoginStore(Store);
+
+impl Default for LoginStore {
+    fn default() -> Self {
+        Self::in_dir(&crate::library::data_dir())
+    }
+}
+impl LoginStore {
+    fn in_dir(dir: &std::path::Path) -> Self {
+        Self(Store {
+            path: dir.join("qq-login.v1.dpapi"),
+            present: None,
+        })
+    }
+    pub(crate) fn exists(&mut self) -> bool {
+        self.0.present()
+    }
+    pub(crate) fn forget(&mut self) -> Result<(), String> {
+        self.0.forget()
+    }
+    pub(crate) fn remember(&mut self, grant: &qqmusic_api::Credential) -> Result<(), String> {
+        if !self.0.path.is_absolute() {
+            return Err(SAVE_ERROR.to_owned());
+        }
+        let bytes = Zeroizing::new(serde_json::to_vec(grant).map_err(|_| SAVE_ERROR)?);
+        let payload = process(&bytes, true, LOGIN_PURPOSE).ok_or(SAVE_ERROR)?;
+        self.0.write(&payload)
+    }
+    pub(crate) fn load(&mut self) -> Result<qqmusic_api::Credential, String> {
+        let bytes = process(&self.0.read()?, false, LOGIN_PURPOSE).ok_or(LOAD_ERROR)?;
+        serde_json::from_slice(&bytes).map_err(|_| LOAD_ERROR.to_owned())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn provider_and_skills_are_separate_even_when_the_files_are_swapped() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut login = LoginStore::in_dir(dir.path());
+        let mut skills = Store::isolated(dir.path());
+        assert!(!login.exists());
+        let fixture = qqmusic_api::Credential::default();
+        login.remember(&fixture).unwrap();
+        assert!(login.exists() && login.load().is_ok());
+        assert!(login.remember(&fixture).is_err());
+        skills.save("qmk-local-test-only").unwrap();
+        let sealed = fs::read(&login.0.path).unwrap();
+        assert!(serde_json::from_slice::<serde_json::Value>(&sealed).is_err());
+        fs::copy(&skills.path, &login.0.path).unwrap();
+        fs::write(&skills.path, sealed).unwrap();
+        assert!(login.load().is_err() && skills.load().is_err());
+        login.forget().unwrap();
+        assert!(!login.exists() && skills.present());
+    }
     #[test]
     fn user_protected_roundtrip_rejects_corruption_and_other_slots() {
         let tmp = tempfile::tempdir().unwrap();

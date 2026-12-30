@@ -1,10 +1,14 @@
 //! User-invoked QQ Music Skills personal queries. No background sync.
+#[path = "qq_report_date.rs"]
+mod report_date;
+
 use super::*;
 use crate::{
     qq_assistant::{AUTH_ERROR, Answer, Client, Devices, Request as Ask},
-    qq_report::{DEVICES, DayComparison, Period, device_title},
+    qq_report::{DEVICES, DayComparison, Period, device_title, report_date as period_start},
 };
 use chrono::{Local, NaiveDate, NaiveTime};
+use report_date::ReportDate;
 use std::{
     collections::HashSet,
     time::{Duration, Instant},
@@ -14,8 +18,20 @@ use zeroize::Zeroize;
 const KEY_ID: &str = "qq-personal-input";
 const QUERY_ID: &str = "qq-personal-query";
 const SKILL_URL: &str = "https://y.qq.com/n/ryqq_v2/qqmusic_skills";
-const REPORT_DOC: &str = "https://github.com/tencentmusic/qqmusic-skills/blob/main/qqmusic/me.md";
 type Reply = Result<Answer, String>;
+
+const PERIODS: [Period; 3] = [Period::Day, Period::Week, Period::Month];
+// A click authorizes a bounded sequence for one already-open playlist only.
+// The UI dispatches each page, so a hidden view cannot start new requests.
+const LOAD_LIMIT: usize = 100;
+const LOAD_INTERVAL: Duration = Duration::from_millis(1200);
+
+struct LoadAll {
+    next: Ask,
+    remaining: usize,
+    ready: Instant,
+}
+
 #[derive(Default)]
 pub(super) struct Personal {
     client: Option<Client>,
@@ -24,11 +40,15 @@ pub(super) struct Personal {
     period: usize,
     device: usize,
     active: Option<(Ask, Receiver<Reply>)>,
+    load_all: Option<LoadAll>,
     assistant: Tab,
     parent: Option<Tab>,
     report: Tab,
     comparison: DayComparison,
-    day_requested: Option<NaiveDate>,
+    report_date: ReportDate,
+    // When the result was obtained, independent of the selected listening day.
+    observed: Option<NaiveDate>,
+    requested_on: Option<NaiveDate>,
     auth_error: Option<String>,
     started: Option<Instant>,
     verified: bool,
@@ -50,7 +70,8 @@ struct Tab {
     retry: Option<Ask>,
     matches: Vec<Option<(usize, PathBuf)>>,
     indexed: usize,
-    last_page_size: usize,
+    playlist_pages: Vec<std::ops::Range<usize>>,
+    note: Option<&'static str>,
     reset: bool,
 }
 impl Tab {
@@ -80,7 +101,7 @@ impl Tab {
 
     fn next(&self) -> Option<Ask> {
         let (last, answer) = self.result.as_ref()?;
-        if !answer.more {
+        if !answer.more || self.retry.as_ref().is_some_and(|r| !r.is_continuation()) {
             return None;
         }
         last.next_page()
@@ -94,10 +115,19 @@ impl Tab {
             }
             self.error = None;
             self.retry = None;
-        } else {
+            self.note = None;
+        } else if !self.retrying_playlist(req) {
             *self = Self::default();
         }
         true
+    }
+
+    // A restart prompted by a changed total or a replay begins at page 0.
+    // Keep the partial list available until a replacement actually arrives.
+    fn retrying_playlist(&self, req: &Ask) -> bool {
+        self.retry.as_ref() == Some(req)
+            && matches!((req, self.result.as_ref()),
+                (Ask::Playlist(id, 0), Some((Ask::Playlist(old, _), _))) if id == old)
     }
 
     fn fail(&mut self, req: Ask, message: String) {
@@ -105,13 +135,74 @@ impl Tab {
         self.retry = Some(req);
     }
 
+    // Validate a whole page before mutating the saved prefix. Compare ordered
+    // pages, never a set of songs: the same song can occur anywhere in a list.
+    fn check_playlist(&self, page: &mut Answer) -> Result<usize, String> {
+        let Some((_, previous)) = &self.result else {
+            return Ok(0);
+        };
+        if let (Some(old), Some(new)) = (previous.playlist_total, page.playlist_total)
+            && old != new
+        {
+            return Err(format!(
+                "歌单总数从 {old} 变为 {new} 首，已停止。请重新加载。"
+            ));
+        }
+        if page.songs.is_empty() {
+            return Err("QQ 音乐返回了空页，已停止加载并保留之前的结果。".into());
+        }
+        page.playlist_total = page.playlist_total.or(previous.playlist_total);
+        page.playlist_skipped = page
+            .playlist_skipped
+            .saturating_add(previous.playlist_skipped);
+        let start = previous.songs.len();
+        let received = start
+            .saturating_add(page.songs.len())
+            .saturating_add(page.playlist_skipped) as u64;
+        if page.playlist_total.is_some_and(|total| received > total) {
+            return Err("返回的歌曲数量超过歌单总数，已停止。请重新加载。".into());
+        }
+        // A genuine final page can duplicate another one exactly. Accept it
+        // only when the service's total independently confirms the boundary.
+        if (page.more || page.playlist_total != Some(received))
+            && self.playlist_pages.iter().any(|range| {
+                range.len() == page.songs.len()
+                    && previous.songs[range.clone()]
+                        .iter()
+                        .map(|s| &s.mid)
+                        .eq(page.songs.iter().map(|s| &s.mid))
+            })
+        {
+            return Err("QQ 音乐返回了重复页，已停止加载并保留之前的结果。".into());
+        }
+        Ok(start)
+    }
+
     fn accept(&mut self, req: Ask, mut answer: Answer) {
-        let page_size = answer.songs.len();
         let mut repeated = false;
-        if req.is_continuation() {
-            if self.next().as_ref() != Some(&req) {
-                return;
+        if req.is_continuation() && self.next().as_ref() != Some(&req) {
+            return;
+        }
+        if let Ask::Playlist(id, page) = req {
+            if page == 0 {
+                self.playlist_pages.clear();
             }
+            let start = if page == 0 {
+                Ok(0)
+            } else {
+                self.check_playlist(&mut answer)
+            };
+            match start {
+                Ok(offset) => self
+                    .playlist_pages
+                    .push(offset..offset + answer.songs.len()),
+                Err(message) => {
+                    self.fail(Ask::Playlist(id, 0), message);
+                    return;
+                }
+            }
+        }
+        if req.is_continuation() {
             if let Some((_, mut prev)) = self.result.take() {
                 // Rankings can overlap as they change. Playlist entries may repeat by design.
                 let nonempty = has_rows(&answer);
@@ -133,22 +224,6 @@ impl Tab {
                             })
                             .collect();
                         answer.collections.retain(|entry| matches!(entry.request, Ask::Playlist(id, _) if !seen.contains(&id)));
-                    }
-                    // Some responses claim another page but replay the preceding
-                    // one. Keep intentional repeated songs and genuine final pages.
-                    Ask::Playlist(..)
-                        if answer.more
-                            && page_size > 0
-                            && self.last_page_size == page_size
-                            && prev
-                                .songs
-                                .iter()
-                                .rev()
-                                .take(page_size)
-                                .map(|h| &h.mid)
-                                .eq(answer.songs.iter().rev().map(|h| &h.mid)) =>
-                    {
-                        answer.songs.clear();
                     }
                     Ask::Search(..) | Ask::Chart(..) => {
                         // Enrich a previous hit in place without changing its rank.
@@ -186,15 +261,31 @@ impl Tab {
                 answer.albums = prev.albums;
                 answer.heading = prev.heading;
             }
-        } else {
+        } else if !matches!(req, Ask::Playlist(..)) {
             answer.more &= has_rows(&answer);
         }
-        self.last_page_size = page_size;
+        self.note = None;
+        self.error = repeated.then(|| "QQ 音乐返回了重复页，已停止加载并保留之前的结果。".into());
+        self.retry = None;
+        if let Ask::Playlist(id, _) = req {
+            let received = answer.songs.len().saturating_add(answer.playlist_skipped) as u64;
+            let mismatch = answer.playlist_total.is_some_and(|total| {
+                if answer.more {
+                    received >= total
+                } else {
+                    received != total
+                }
+            });
+            if mismatch || (answer.more && answer.songs.is_empty()) {
+                self.fail(
+                    Ask::Playlist(id, 0),
+                    "歌单数量与分页信息不符，已停止。请重新加载。".into(),
+                );
+            }
+        }
         self.reset = !req.is_continuation();
         self.result = Some((req, answer));
         self.matches.clear();
-        self.error = repeated.then(|| "QQ 音乐返回了重复页，已停止加载并保留之前的结果。".into());
-        self.retry = None;
     }
 }
 fn has_rows(answer: &Answer) -> bool {
@@ -266,14 +357,16 @@ fn requested_query(input: &str, kind: Option<SearchKind>) -> Result<Ask, String>
 }
 
 fn is_report(ask: &Ask) -> bool {
-    matches!(ask, Ask::Report(..))
+    ask.report_scope().is_some()
 }
 fn result_title(ask: &Ask, answer: &Answer) -> String {
     match ask {
         Ask::SearchLists(keyword, _) => format!("歌单 · {keyword}"),
         Ask::SearchAlbums(keyword, _) => format!("专辑 · {keyword}"),
         Ask::Search(keyword, _) => format!("搜索 · {keyword}"),
-        Ask::Report(_, dev) => format!("{}    ·    {}", answer.heading, device_title(*dev)),
+        Ask::Report(_, dev) | Ask::ReportAt(_, dev, _) => {
+            format!("{}    ·    {}", answer.heading, device_title(*dev))
+        }
         _ => answer.heading.clone(),
     }
 }
@@ -296,6 +389,14 @@ fn song_metadata(answer: &Answer, report: bool) -> Vec<QqSong> {
         .collect()
 }
 
+fn partial_list(answer: &Answer) -> bool {
+    answer.more
+        || answer.playlist_skipped > 0
+        || answer
+            .playlist_total
+            .is_some_and(|total| total != answer.songs.len() as u64)
+}
+
 fn loaded_playlist(ask: &Ask, answer: &Answer) -> Option<QqList> {
     if is_report(ask) || answer.songs.is_empty() {
         return None;
@@ -305,7 +406,7 @@ fn loaded_playlist(ask: &Ask, answer: &Answer) -> Option<QqList> {
         Ask::Playlist(id, _) if *id > 0 => Some(*id),
         _ => None,
     };
-    list.partial = answer.more;
+    list.partial = partial_list(answer);
     Some(list)
 }
 
@@ -331,12 +432,18 @@ fn result_description(ask: &Ask, answer: &Answer, matched: usize) -> String {
         parts.push(format!("已查询 {} 页", u64::from(*index) + 1));
     }
     if !answer.songs.is_empty() {
+        if let Some(total) = answer.playlist_total {
+            parts.push(format!("已加载 {} / {total} 首", answer.songs.len()));
+        }
+        if answer.playlist_skipped != 0 {
+            parts.push(format!("跳过 {} 条无效记录", answer.playlist_skipped));
+        }
         parts.push(format!("本地匹配 {matched} 首"));
-        if answer.more {
+        if partial_list(answer) {
             parts.push("仅保存已加载的歌曲".into());
         }
     } else if !answer.albums.is_empty() {
-        parts.push("在 QQ 音乐官网查看专辑曲目".into());
+        parts.push("选择专辑即可搜索相关歌曲".into());
     } else {
         parts.push("选择列表查看歌曲".into());
     }
@@ -389,23 +496,102 @@ impl Personal {
             &mut self.assistant
         }
     }
+    fn busy(&self) -> bool {
+        self.active.is_some() || self.load_all.is_some()
+    }
+    fn pending(&self, report: bool) -> bool {
+        (!report && self.load_all.is_some())
+            || self
+                .active
+                .as_ref()
+                .is_some_and(|(req, _)| is_report(req) == report)
+    }
+    fn queue_all(&mut self, now: Instant) -> bool {
+        if self.busy() || !self.verified || self.client.is_none() {
+            return false;
+        }
+        let Some(next @ Ask::Playlist(_, _)) = self.assistant.next() else {
+            return false;
+        };
+        self.assistant.note = None;
+        self.load_all = Some(LoadAll {
+            next,
+            remaining: LOAD_LIMIT,
+            ready: self.started.map_or(now, |last| last + LOAD_INTERVAL),
+        });
+        true
+    }
+
+    // At most one page can own the receiver. Never schedule on an old query,
+    // an expired grant, an exhausted budget, or after a failed request.
+    fn due_page(&mut self, now: Instant) -> Option<Result<Ask, Duration>> {
+        let batch = self.load_all.as_ref()?;
+        if !self.verified
+            || self.client.is_none()
+            || self.assistant.next().as_ref() != Some(&batch.next)
+        {
+            self.load_all = None;
+            return None;
+        }
+        if self.active.is_some() {
+            return None;
+        }
+        if now < batch.ready {
+            return Some(Err(batch.ready - now));
+        }
+        Some(Ok(batch.next.clone()))
+    }
+    fn advance(&mut self, ctx: &Context) {
+        match self.due_page(Instant::now()) {
+            Some(Ok(next)) => {
+                self.ask(ctx, next);
+                if self.active.is_none() {
+                    self.load_all = None;
+                }
+            }
+            Some(Err(wait)) => ctx.request_repaint_after(wait),
+            None => {}
+        }
+    }
+    fn page_received(&mut self, now: Instant) {
+        let Some(batch) = self.load_all.take() else {
+            return;
+        };
+        if self.assistant.error.is_some() {
+            return;
+        }
+        let Some(next @ Ask::Playlist(_, _)) = self.assistant.next() else {
+            return;
+        };
+        if batch.next.next_page().as_ref() != Some(&next) {
+            return;
+        }
+        if batch.remaining <= 1 {
+            self.assistant.note = Some("本次已加载 100 页，可继续加载");
+            return;
+        }
+        self.load_all = Some(LoadAll {
+            next,
+            remaining: batch.remaining - 1,
+            ready: now + LOAD_INTERVAL,
+        });
+    }
     fn cancel_request(&mut self) {
+        if self.load_all.take().is_some() {
+            self.assistant.note = Some("已停止加载");
+        }
         if self.active.take().is_some()
             && let Some(client) = &self.client
         {
             client.cancel();
         }
-        self.day_requested = None;
+        self.requested_on = None;
     }
     fn invalidate(&mut self, report: bool) {
         if !report {
             self.parent = None;
         }
-        if self
-            .active
-            .as_ref()
-            .is_some_and(|(req, _)| is_report(req) == report)
-        {
+        if self.pending(report) {
             self.cancel_request();
         }
         *self.tab(report) = Tab::default();
@@ -477,7 +663,9 @@ impl Personal {
         self.invalidate(false);
         self.invalidate(true);
         self.comparison = DayComparison::default();
-        self.day_requested = None;
+        self.report_date = ReportDate::default();
+        self.observed = None;
+        self.requested_on = None;
         self.client = None;
         self.verified = false;
         self.auth_error = None;
@@ -507,6 +695,7 @@ impl Personal {
         }
     }
     fn fail(&mut self, req: Ask, message: String) {
+        self.load_all = None;
         if self.client.is_some() && !self.verified {
             self.auth_error = Some(message);
         } else {
@@ -515,7 +704,13 @@ impl Personal {
     }
     fn begin(&mut self, req: &Ask, now: Instant) -> bool {
         let report = is_report(req);
-        if self.active.is_some() || !self.tab(report).begin(req) {
+        if self.active.is_some()
+            || self
+                .load_all
+                .as_ref()
+                .is_some_and(|batch| batch.next != *req)
+            || !self.tab(report).begin(req)
+        {
             return false;
         }
         if self
@@ -525,8 +720,7 @@ impl Personal {
             self.fail(req.clone(), "请稍候一秒再查询".into());
             return false;
         }
-        self.day_requested =
-            matches!(req, Ask::Report(Period::Day, _)).then(|| Local::now().date_naive());
+        self.requested_on = report.then(|| Local::now().date_naive());
         self.started = Some(now);
         true
     }
@@ -560,16 +754,37 @@ impl Personal {
             self.fail(req, "未能启动个人查询".into());
         }
     }
+    fn report_request(&self, today: NaiveDate) -> Result<Ask, String> {
+        let period = PERIODS[self.period];
+        let device = DEVICES[self.device];
+        Ok(match self.report_date.selected(period, today)? {
+            Some(day) => Ask::ReportAt(period, device, day),
+            None => Ask::Report(period, device),
+        })
+    }
+    fn stale_report(&self, req: &Ask, observed: Option<NaiveDate>, today: NaiveDate) -> bool {
+        let Some((period, _, day)) = req.report_scope() else {
+            return false;
+        };
+        let requested = day.or_else(|| period_start(period, observed.unwrap_or(today)));
+        self.report_date.selected(period, today) != Ok(requested)
+    }
     fn expire_day(&mut self, today: NaiveDate) {
-        if self.comparison.date.is_some_and(|d| d != today) {
+        // The current day/week can move even without an edit. A pinned date
+        // remains valid, but observation times must not straddle midnight.
+        let previous = self
+            .report
+            .result
+            .as_ref()
+            .map(|(req, _)| req)
+            .or(self.report.retry.as_ref());
+        if previous.is_some_and(|req| self.stale_report(req, self.observed, today)) {
+            self.report = Tab::default();
+            self.report.error = Some("日期已变更，请重新查询报告".into());
+        }
+        if self.observed.is_some_and(|d| d != today) {
             self.comparison = DayComparison::default();
-            if matches!(
-                self.report.result.as_ref(),
-                Some((Ask::Report(Period::Day, _), _))
-            ) {
-                self.report = Tab::default();
-                self.report.error = Some("日期已变更，请重新查询日报".into());
-            }
+            self.observed = None;
         }
     }
     fn poll(&mut self, ctx: &Context) {
@@ -581,9 +796,23 @@ impl Personal {
         };
         let (req, _) = self.active.take().unwrap();
         let report = is_report(&req);
+        let requested_on = self.requested_on.take();
+        let now = Local::now().naive_local();
+        if report
+            && answer.as_ref().err().is_none_or(|e| e != AUTH_ERROR)
+            && self.stale_report(&req, requested_on, now.date())
+        {
+            let message = "日期已变更，请重新查询报告".to_owned();
+            if self.verified {
+                self.report = Tab::default();
+                self.report.error = Some(message);
+            } else {
+                self.auth_error = Some(message);
+            }
+            return;
+        }
         match answer {
             Err(e) => {
-                self.day_requested = None;
                 if e == AUTH_ERROR {
                     if self.verified {
                         // Only the dedicated disconnect and forget buttons
@@ -599,27 +828,29 @@ impl Personal {
                 }
             }
             Ok(answer) => {
-                if matches!(req, Ask::Report(Period::Day, _)) && answer.day_seconds.is_none() {
-                    self.fail(req, "日报缺少有效的听歌时长".into());
-                    self.day_requested = None;
-                    return;
-                }
-                if let (Ask::Report(Period::Day, dev), Some(day), Some(seconds)) =
-                    (&req, self.day_requested.take(), answer.day_seconds)
-                {
-                    let now = Local::now().naive_local();
-                    if day != now.date() {
-                        self.comparison = DayComparison::default();
-                        self.fail(req, "日期已变更，请重新查询日报".into());
+                if let Some((Period::Day, dev, selected)) = req.report_scope() {
+                    let Some(seconds) = answer.day_seconds else {
+                        self.fail(req, "日报缺少有效的听歌时长".into());
                         return;
-                    }
-                    self.comparison.record(day, now.time(), *dev, seconds);
+                    };
+                    self.comparison.record(
+                        selected.unwrap_or(now.date()),
+                        now.time(),
+                        dev,
+                        seconds,
+                    );
+                }
+                if report {
+                    self.observed = Some(now.date());
                 }
                 if self.client.is_some() && verifies_access(&req) {
                     self.verified = true;
                     self.auth_error = None;
                 }
                 self.tab(report).accept(req, answer);
+                if !report {
+                    self.page_received(Instant::now());
+                }
             }
         }
     }
@@ -688,7 +919,7 @@ impl Personal {
                             RichText::new(if report {
                                 "暂无日报时，可切换到个人助手，用每日推荐重新验证。"
                             } else {
-                                "也可以切换到听歌报告，用全部设备的日报重新验证。"
+                                "请确认个人授权仍可用，再重新验证。"
                             })
                             .size(13.)
                             .color(DIM),
@@ -738,9 +969,6 @@ impl Personal {
                         {
                             self.connect(ui.ctx(), true, report);
                         }
-                        if report && ui.link("设备范围说明").clicked() {
-                            out = Some(Action::Open(REPORT_DOC.into()));
-                        }
                     });
                     if self.edit_key {
                         ui.horizontal_wrapped(|ui| {
@@ -784,12 +1012,16 @@ impl Personal {
         out
     }
     pub fn show(&mut self, ui: &mut Ui, r: Rect, tracks: &[Track], report: bool) -> Option<Action> {
-        self.expire_day(Local::now().date_naive());
+        let today = Local::now().date_naive();
+        self.expire_day(today);
         self.poll(ui.ctx());
         if self.client.is_none() || !self.verified {
             return self.auth(ui, r, report);
         }
-        if report && self.period == 0 && self.comparison.date.is_some() {
+        if report
+            && (self.comparison.date.is_some()
+                || self.report_date.is_current(PERIODS[self.period], today))
+        {
             let now = Local::now().naive_local();
             let tomorrow = now
                 .date()
@@ -807,12 +1039,10 @@ impl Personal {
         let mut request = None;
         let mut exit = false;
         let mut back = false;
-        let busy = self.active.is_some();
-        let pending = self
-            .active
-            .as_ref()
-            .is_some_and(|(req, _)| is_report(req) == report);
+        let busy = self.busy();
+        let pending = self.pending(report);
         let mut controls_end = y;
+        let compact = report && r.height() < 380.;
         ui.scope_builder(
             UiBuilder::new()
                 .id_salt("qq-assistant-controls")
@@ -820,19 +1050,19 @@ impl Personal {
                 .layout(Layout::top_down(Align::Min)),
             |ui| {
                 ui.set_clip_rect(r.intersect(ui.clip_rect()));
-                ui.spacing_mut().item_spacing = vec2(10., 9.);
-                ui.spacing_mut().interact_size.y = 34.;
+                ui.spacing_mut().item_spacing = vec2(10., if compact { 5. } else { 9. });
+                ui.spacing_mut().interact_size.y = if compact { 30. } else { 34. };
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(if self.saved_session {"Skills 已连接  ·  已保存  ·  只读"} else {"Skills 已连接  ·  本次只读查询"})
                             .font(font(14., 1))
                             .color(ACC),
                     )
-                    .on_hover_text("可查询推荐、搜索结果和听歌报告。保存歌单仅写入本地。");
+                    .on_hover_text("可查询推荐、歌曲、专辑和歌单。保存歌单仅写入本地。");
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         exit = ui
                             .button("断开连接")
-                            .on_hover_text("清除当前授权及其本机副本、报告和查询结果，保留已保存的歌单")
+                            .on_hover_text("清除当前授权及其本机副本和查询结果，保留已保存的歌单")
                             .clicked();
                         #[cfg(windows)]
                         if !self.from_env && !self.saved_session && !self.grant.present()
@@ -843,7 +1073,9 @@ impl Personal {
                             back = ui.button("返回列表").clicked();
                         }
                         if busy {
-                            let cancel = if pending {
+                            let cancel = if self.load_all.is_some() {
+                                "停止加载"
+                            } else if pending {
                                 "取消查询"
                             } else if report {
                                 "取消助手查询"
@@ -861,7 +1093,7 @@ impl Personal {
                 }
                 ui.add_enabled_ui(!pending, |ui| {
                     if report {
-                        let periods = [Period::Day, Period::Week, Period::Month];
+                        let mut fetch = false;
                         let devices = DEVICES;
                         let before = (self.period, self.device);
                         ui.horizontal_wrapped(|ui| {
@@ -876,25 +1108,34 @@ impl Personal {
                                         ui.selectable_value(&mut self.device, i, device_title(dev));
                                     }
                                 });
-                            if ui.add_enabled(!busy, Button::new("查询报告")).clicked() {
-                                request =
-                                    Some(Ask::Report(periods[self.period], devices[self.device]))
-                            }
+                            fetch = ui.add_enabled(!busy && self.report_request(today).is_ok(), Button::new("查询报告")).clicked();
                         });
-                        if before != (self.period, self.device) {
+                        let period = PERIODS[self.period];
+                        let changed = self.report_date.show(ui, period, today);
+                        if changed || before != (self.period, self.device) {
                             self.invalidate(true);
                         }
-                        if self.period == 0
+                        if changed && period == Period::Day {
+                            self.comparison = DayComparison::default();
+                        }
+                        if period == Period::Day
+                            && let Ok(Some(day)) = self.report_date.selected(period, today)
                             && let Some(dev) = self.comparison.show(
                                 ui,
-                                Local::now().date_naive(),
+                                day,
                                 devices[self.device],
                                 !busy,
                             )
                             && let Some(index) = devices.iter().position(|&d| d == dev)
                         {
                             self.device = index;
-                            request = Some(Ask::Report(Period::Day, dev));
+                            fetch = true;
+                        }
+                        if fetch {
+                            match self.report_request(today) {
+                                Ok(req) => request = Some(req),
+                                Err(message) => self.report.error = Some(message),
+                            }
                         }
                         ui.label(
                             RichText::new(
@@ -972,7 +1213,7 @@ impl Personal {
                         });
                     }
                 });
-                controls_end = ui.min_rect().bottom() + 14.;
+                controls_end = ui.min_rect().bottom() + if compact { 6. } else { 14. };
             },
         );
         if exit {
@@ -983,6 +1224,8 @@ impl Personal {
             self.back_to_lists();
             return None;
         }
+        // Dispatch only after handling stop, disconnect and navigation.
+        self.advance(ui.ctx());
         if let Some(req) = request {
             if !report {
                 self.parent = None;
@@ -990,11 +1233,9 @@ impl Personal {
             self.ask(ui.ctx(), req)
         }
         let top = controls_end;
-        let busy = self.active.is_some();
-        let pending = self
-            .active
-            .as_ref()
-            .is_some_and(|(req, _)| is_report(req) == report);
+        let busy = self.busy();
+        let pending = self.pending(report);
+        let loading_all = !report && self.load_all.is_some();
         let tab = self.tab(report);
         if pending && tab.result.is_none() {
             ui.place(
@@ -1034,13 +1275,17 @@ impl Personal {
             return None;
         };
         let next = tab.next();
+        let can_load_all = !busy && matches!(next, Some(Ask::Playlist(..)));
+        let next = next.or_else(|| tab.retry.clone());
         let albums = matches!(ask, Ask::SearchAlbums(..));
         let grouped = albums || matches!(ask, Ask::Charts | Ask::SearchLists(..));
         let right_gap = if grouped {
             if next.is_some() { 100. } else { 0. }
         } else if report {
             0.
-        } else if next.is_some() {
+        } else if can_load_all {
+            320.
+        } else if next.is_some() && !busy {
             221.
         } else {
             124.
@@ -1057,21 +1302,80 @@ impl Personal {
         };
         label(ui, x, top + 16., heading, 19., 2, FG, w - right_gap);
         let summary = result_description(ask, a, tab.matches.iter().flatten().count());
-        let (detail, color) = if pending {
-            ("正在加载下一页…", DIM)
+        if report && a.songs.is_empty() {
+            // Monthly reports can contain only a summary. Render every field
+            // even when a long sentence doesn't fit in the usual single line.
+            let body = rect(x, top + 36., w, (r.bottom() - top - 36.).max(1.));
+            ui.scope_builder(
+                UiBuilder::new()
+                    .max_rect(body)
+                    .layout(Layout::top_down(Align::Min)),
+                |ui| {
+                    ui.set_clip_rect(ui.clip_rect().intersect(body));
+                    ScrollArea::vertical()
+                        .id_salt("qq-report-summary")
+                        .show(ui, |ui| {
+                            ui.add(
+                                Label::new(RichText::new(summary).font(font(14., 0)).color(DIM))
+                                    .wrap(),
+                            );
+                        });
+                },
+            );
+            return None;
+        }
+        let (detail, color) = if loading_all {
+            let count = a.songs.len();
+            let total = a
+                .playlist_total
+                .map_or(String::new(), |n| format!(" / {n}"));
+            let page = match ask {
+                Ask::Playlist(_, page) => u64::from(*page) + 2,
+                _ => 0,
+            };
+            (
+                format!(
+                    "正在加载第 {page} 页    ·    已加载 {count}{total} 首    ·    本次最多 100 页"
+                ),
+                DIM,
+            )
+        } else if pending {
+            let status = if tab
+                .retry
+                .as_ref()
+                .is_some_and(|req| tab.retrying_playlist(req))
+            {
+                "正在重新加载歌单…"
+            } else {
+                "正在加载下一页…"
+            };
+            (status.to_owned(), DIM)
         } else if let Some(e) = &tab.error {
-            (e.as_str(), HEART)
+            (e.clone(), HEART)
+        } else if let Some(note) = tab.note {
+            (format!("{note}    ·    {summary}"), DIM)
         } else {
-            (summary.as_str(), DIM)
+            (summary, DIM)
         };
-        label(ui, x, top + 46., detail, 14., 0, color, w);
+        label(ui, x, top + 46., &detail, 14., 0, color, w);
+        ui.interact(
+            rect(x, top + 33., w, 26.),
+            ui.make_persistent_id("qq-query-detail"),
+            Sense::hover(),
+        )
+        .on_hover_text(detail);
+        let partial = partial_list(a) || tab.error.is_some();
         if !report
             && !a.songs.is_empty()
             && pill(
                 ui,
                 rect(end - 117., top, 117., 32.),
                 None,
-                "保存到歌单",
+                if partial {
+                    "保存已加载"
+                } else {
+                    "保存到歌单"
+                },
                 false,
             )
         {
@@ -1082,13 +1386,22 @@ impl Personal {
                 Action::Save(list)
             });
         }
+        if can_load_all && pill(ui, rect(end - 315., top, 91., 32.), None, "加载全部", true) {
+            if self.queue_all(Instant::now()) {
+                self.advance(ui.ctx());
+                ui.ctx().request_repaint();
+            }
+            return None;
+        }
         if !busy
             && let Some(n) = next
             && pill(
                 ui,
                 rect(end - if grouped { 91. } else { 216. }, top, 91., 32.),
                 None,
-                if tab.retry.is_some() {
+                if !n.is_continuation() {
+                    "重新加载"
+                } else if tab.retry.is_some() {
                     "重试此页"
                 } else {
                     "加载更多"
@@ -1123,7 +1436,15 @@ impl Personal {
                             .filter(|s| !s.is_empty())
                             .collect::<Vec<_>>()
                             .join("    ·    ");
-                        (album.title.as_str(), subtitle, "官网专辑")
+                        (
+                            album.title.as_str(),
+                            subtitle,
+                            if album.mid.is_empty() {
+                                "搜索歌曲"
+                            } else {
+                                "查看专辑"
+                            },
+                        )
                     } else {
                         let entry = &a.collections[i];
                         (entry.name.as_str(), entry.subtitle.clone(), "查看歌曲")
@@ -1171,8 +1492,15 @@ impl Personal {
             );
             if let Some(index) = selected {
                 if albums {
-                    let url = Share::Album(a.albums[index].mid.clone()).url();
-                    return (!url.is_empty()).then_some(Action::Open(url));
+                    let album = &a.albums[index];
+                    if !album.mid.is_empty() {
+                        return Some(Action::Browse(
+                            crate::qq_share::Share::Album(album.mid.clone()),
+                            album.title.clone(),
+                        ));
+                    }
+                    let query = format!("{} {}", album.title, album.artist);
+                    return Some(Action::Search(query.trim().to_owned()));
                 }
                 let request = a.collections[index].request.clone();
                 self.parent = Some(std::mem::take(&mut self.assistant));
@@ -1198,7 +1526,8 @@ impl Personal {
                     &a.songs[i],
                     i,
                     tab.matches[i].as_ref().map(|m| m.0),
-                    0,
+                    ResultKind::Song,
+                    || song_metadata(a, report),
                 )
                 .map(|a| a.in_queue(i, tab.matches.iter().map(|m| m.as_ref().map(|m| m.0))))
             },
@@ -1219,6 +1548,7 @@ mod tests {
             heading: "示例".to_owned(),
             detail: String::new(),
             songs: vec![Hit {
+                album_mid: String::new(),
                 numeric_id: None,
                 title: title.to_owned(),
                 artist: "示例歌手".to_owned(),
@@ -1226,6 +1556,7 @@ mod tests {
                 album: String::new(),
             }],
             more,
+            ..Default::default()
         }
     }
 
@@ -1341,6 +1672,7 @@ mod tests {
                 let mid = format!("MID{i}");
                 a.durations.insert(mid.clone(), 120.25 + i as f32);
                 a.songs.push(Hit {
+                    album_mid: String::new(),
                     numeric_id: None,
                     title: format!("第 {i} 首"),
                     artist: "歌手".into(),
@@ -1563,6 +1895,445 @@ mod tests {
         assert_eq!(saved.songs[0].album, "现场");
         assert_eq!(saved.songs[0].duration, 185.);
         assert_eq!(saved.songs[1].mid, "B2");
+    }
+
+    fn playlist_page(mids: &[&str], total: Option<u64>, more: bool) -> Answer {
+        let mut a = answer("曲目", more);
+        let sample = a.songs.pop().unwrap();
+        a.songs = mids
+            .iter()
+            .map(|mid| Hit {
+                mid: mid.to_string(),
+                ..sample.clone()
+            })
+            .collect();
+        a.playlist_total = total;
+        a
+    }
+
+    fn open_list() -> Personal {
+        let mut p = Personal::default();
+        p.from_env = true; // Screen fixtures must never look for a saved grant.
+        p.client = Some(Client::new("qmk-test-fixture").unwrap());
+        deliver(&mut p, Ask::Daily, Ok(answer("推荐", false)));
+        deliver(
+            &mut p,
+            Ask::Playlist(17, 0),
+            Ok(playlist_page(&["a", "a"], None, true)),
+        );
+        p
+    }
+
+    #[test]
+    fn personal_album_opens_its_native_tracklist() {
+        let mut p = open_list();
+        let result = Answer {
+            albums: vec![crate::qq_assistant::Album {
+                mid: "A7".into(),
+                title: "新专辑".into(),
+                artist: "歌手甲".into(),
+                public_time: String::new(),
+            }],
+            ..Default::default()
+        };
+        deliver(&mut p, Ask::SearchAlbums("专辑".into(), 0), Ok(result));
+        let action =
+            crate::qqview::tests::click_label("查看专辑", 0, |ui, r| p.show(ui, r, &[], false));
+        assert!(
+            matches!(action, Action::Browse(crate::qq_share::Share::Album(mid), title) if mid == "A7" && title == "新专辑")
+        );
+    }
+
+    #[test]
+    fn online_play_uses_all_loaded_pages_and_the_selected_occurrence() {
+        let mut p = open_list();
+        let mut page = playlist_page(&["", "a", "b"], Some(5), false);
+        page.songs[1].album = "现场专辑".into();
+        page.durations.insert("a".into(), 185.25);
+        deliver(&mut p, Ask::Playlist(17, 1), Ok(page));
+        let action =
+            crate::qqview::tests::click_label("QQ 播放", 2, |ui, r| p.show(ui, r, &[], false));
+        let Action::OnlineSong { songs, slot } = action else {
+            panic!("expected QQ playback")
+        };
+        assert_eq!(slot, 3);
+        assert_eq!(
+            songs.iter().map(|s| s.mid.as_str()).collect::<Vec<_>>(),
+            ["a", "a", "", "a", "b"]
+        );
+        assert_eq!(songs[slot].duration, 185.25);
+        assert_eq!(songs[slot].album, "现场专辑");
+        assert_eq!(songs[slot].artist, "示例歌手");
+    }
+
+    #[test]
+    fn explicit_load_all_is_serial_rate_limited_and_preserves_order() {
+        let now = Instant::now();
+        let mut p = open_list();
+        p.started = Some(now);
+        assert!(p.queue_all(now));
+        assert!(p.busy() && p.pending(false) && !p.pending(true));
+        assert!(!p.queue_all(now));
+        assert_eq!(p.due_page(now), Some(Err(LOAD_INTERVAL)));
+        let next = Ask::Playlist(17, 1);
+        let due = now + LOAD_INTERVAL;
+        assert_eq!(p.due_page(due), Some(Ok(next.clone())));
+        assert!(!p.begin(&Ask::Playlist(18, 1), due));
+        assert!(p.begin(&next, due));
+        let (tx, rx) = mpsc::channel();
+        p.active = Some((next, rx));
+        assert!(p.due_page(due + Duration::from_secs(10)).is_none());
+        assert!(
+            tx.send(Ok(playlist_page(&["a", "b"], Some(6), true)))
+                .is_ok()
+        );
+        p.poll(&Context::default());
+
+        let ready = p.load_all.as_ref().unwrap().ready;
+        assert_eq!(p.due_page(ready - LOAD_INTERVAL), Some(Err(LOAD_INTERVAL)));
+        let next = Ask::Playlist(17, 2);
+        assert_eq!(p.due_page(ready), Some(Ok(next.clone())));
+        // A final repeated page confirmed by totalNum is genuine.
+        deliver(&mut p, next, Ok(playlist_page(&["a", "a"], None, false)));
+        assert!(!p.busy() && p.assistant.error.is_none());
+        let (req, a) = p.assistant.result.as_ref().unwrap();
+        assert_eq!(a.playlist_total, Some(6));
+        let list = loaded_playlist(req, a).unwrap();
+        assert!(!list.partial);
+        assert_eq!(list.source_id, Some(17));
+        assert_eq!(
+            list.songs
+                .iter()
+                .map(|s| s.mid.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "a", "a", "b", "a", "a"]
+        );
+        assert!(!p.queue_all(now));
+    }
+
+    #[test]
+    fn load_all_stops_on_cycles_empty_pages_and_changed_totals() {
+        for (page, reason) in [
+            (playlist_page(&["a", "a"], None, true), "重复页"),
+            (playlist_page(&["a", "a"], None, false), "重复页"),
+            (playlist_page(&[], None, false), "空页"),
+            (playlist_page(&["c"], Some(13), true), "总数"),
+        ] {
+            let mut p = open_list();
+            assert!(p.queue_all(Instant::now()));
+            deliver(
+                &mut p,
+                Ask::Playlist(17, 1),
+                Ok(playlist_page(&["b"], Some(12), true)),
+            );
+            deliver(&mut p, Ask::Playlist(17, 2), Ok(page));
+            assert!(!p.busy());
+            assert!(p.assistant.error.as_deref().unwrap().contains(reason));
+            assert_eq!(p.assistant.retry, Some(Ask::Playlist(17, 0)));
+            assert!(p.assistant.next().is_none());
+            let (req, data) = p.assistant.result.as_ref().unwrap();
+            let list = loaded_playlist(req, data).unwrap();
+            assert_eq!(list.songs.len(), 3);
+            assert!(list.partial);
+            let restart = Ask::Playlist(17, 0);
+            assert!(p.begin(&restart, Instant::now()));
+            deliver(&mut p, restart.clone(), Err("连接中断".into()));
+            assert_eq!(p.assistant.result.as_ref().unwrap().1.songs.len(), 3);
+            assert_eq!(p.assistant.retry, Some(restart.clone()));
+            deliver(&mut p, restart, Ok(playlist_page(&["new"], Some(1), false)));
+            let (req, data) = p.assistant.result.as_ref().unwrap();
+            assert_eq!(data.songs.len(), 1);
+            assert!(!loaded_playlist(req, data).unwrap().partial);
+        }
+    }
+
+    #[test]
+    fn partial_snapshots_cover_skipped_rows_and_early_end_without_has_more() {
+        for skipped in [0, 1] {
+            let mut p = open_list();
+            let mut last = playlist_page(&["b"], Some(4), false);
+            last.playlist_skipped = skipped;
+            deliver(&mut p, Ask::Playlist(17, 1), Ok(last));
+            let (req, a) = p.assistant.result.as_ref().unwrap();
+            assert!(!a.more && loaded_playlist(req, a).unwrap().partial);
+            let text = result_description(req, a, 0);
+            assert!(text.contains("3 / 4") && text.contains("仅保存已加载"));
+            assert_eq!(text.contains("跳过 1 条"), skipped == 1);
+            assert_eq!(p.assistant.error.is_some(), skipped == 0);
+        }
+    }
+
+    #[test]
+    fn single_user_action_has_a_finite_page_budget_and_manual_resume() {
+        let mut p = open_list();
+        assert!(p.queue_all(Instant::now()));
+        for page in 1..=LOAD_LIMIT as u32 {
+            let mid = format!("mid-{page}");
+            assert!(p.busy());
+            deliver(
+                &mut p,
+                Ask::Playlist(17, page),
+                Ok(playlist_page(&[&mid], None, true)),
+            );
+        }
+        assert!(!p.busy());
+        assert!(p.assistant.note.unwrap().contains("继续加载"));
+        let next = p.assistant.next().unwrap();
+        assert_eq!(next, Ask::Playlist(17, LOAD_LIMIT as u32 + 1));
+        assert!(p.begin(&next, Instant::now()));
+        deliver(&mut p, next, Ok(playlist_page(&["end"], None, false)));
+        assert!(p.assistant.note.is_none());
+        assert!(!partial_list(&p.assistant.result.as_ref().unwrap().1));
+
+        deliver(
+            &mut p,
+            Ask::Search("试".into(), 0),
+            Ok(answer("搜索", true)),
+        );
+        assert!(!p.queue_all(Instant::now()));
+        assert!(p.assistant.next().is_some());
+    }
+
+    #[test]
+    fn assistant_forbidden_or_rate_limited_retries_only_on_request() {
+        let mut p = open_list();
+        let next = Ask::Playlist(17, 1);
+        for reason in [
+            "此项查询未获许可，已保留授权。请稍后重试或切换查询。",
+            "请在 30 秒后重试",
+            "查询超时",
+        ] {
+            assert!(p.queue_all(Instant::now()));
+            deliver(&mut p, next.clone(), Err(reason.into()));
+            assert!(!p.busy() && p.verified && p.client.is_some());
+            assert!(
+                p.due_page(Instant::now() + Duration::from_secs(3600))
+                    .is_none()
+            );
+            assert_eq!(p.assistant.retry.as_ref(), Some(&next));
+            assert_eq!(p.assistant.error.as_deref(), Some(reason));
+            assert!(partial_list(&p.assistant.result.as_ref().unwrap().1));
+        }
+        assert!(p.queue_all(Instant::now()));
+        assert!(p.begin(&next, Instant::now()));
+        deliver(&mut p, next, Ok(playlist_page(&["b"], None, true)));
+        assert!(p.busy() && p.assistant.error.is_none());
+        deliver(&mut p, Ask::Playlist(17, 2), Err(AUTH_ERROR.into()));
+        assert!(p.client.is_none() && !p.verified && !p.busy());
+        assert!(p.assistant.result.is_none());
+    }
+
+    #[test]
+    fn stop_switch_and_disconnect_drop_waiting_and_late_pages() {
+        let mut p = open_list();
+        let now = Instant::now();
+        assert!(p.queue_all(now));
+        p.invalidate(true);
+        assert!(p.busy()); // Switching report controls cannot discard this list.
+        p.cancel_request();
+        assert!(!p.busy() && p.due_page(now).is_none());
+        assert_eq!(p.assistant.note, Some("已停止加载"));
+        assert_eq!(p.assistant.next(), Some(Ask::Playlist(17, 1)));
+        let ctx = Context::default();
+        for action in 0..3 {
+            assert!(p.queue_all(now));
+            let (tx, rx) = mpsc::channel();
+            p.active = Some((Ask::Playlist(17, 1), rx));
+            match action {
+                0 => p.cancel_request(),
+                1 => p.set_playlist(88),
+                _ => {
+                    p.disconnect(&ctx);
+                    p.client = Some(Client::new("qmk-second-offline-fixture").unwrap());
+                    deliver(&mut p, Ask::Daily, Ok(answer("新账号", false)));
+                }
+            }
+            assert!(!p.busy());
+            if action != 0 {
+                deliver(
+                    &mut p,
+                    Ask::Playlist(17, 0),
+                    Ok(playlist_page(&["new"], None, true)),
+                );
+            }
+            assert!(tx.send(Ok(playlist_page(&["stale"], None, false))).is_err());
+            p.poll(&ctx);
+            let data = &p.assistant.result.as_ref().unwrap().1;
+            assert_eq!(data.songs.len(), if action == 0 { 2 } else { 1 });
+            assert!(data.songs.iter().all(|song| song.mid != "stale"));
+        }
+    }
+
+    #[test]
+    fn date_boundaries_clear_current_reports_and_outdated_retries() {
+        let sunday = NaiveDate::from_ymd_opt(2027, 1, 3).unwrap();
+        let monday = sunday.succ_opt().unwrap();
+        let mut p = Personal::default();
+        p.device = 1;
+        assert_eq!(
+            p.report_request(sunday),
+            Ok(Ask::ReportAt(Period::Day, Devices::Pc, sunday))
+        );
+        p.period = 1;
+        let week = p.report_request(sunday).unwrap();
+        assert_eq!(
+            week,
+            Ask::ReportAt(
+                Period::Week,
+                Devices::Pc,
+                NaiveDate::from_ymd_opt(2026, 12, 28).unwrap()
+            )
+        );
+        assert!(is_report(&week) && !verifies_access(&week));
+        p.report.accept(week.clone(), answer("上周", false));
+        p.expire_day(sunday);
+        assert!(p.report.result.is_some());
+        p.expire_day(monday);
+        assert!(p.report.result.is_none());
+        p.report.fail(week, "请稍后重试".into());
+        p.expire_day(monday);
+        assert!(p.report.retry.is_none());
+        assert_eq!(
+            p.report_request(monday),
+            Ok(Ask::ReportAt(Period::Week, Devices::Pc, monday))
+        );
+        p.period = 2;
+        assert_eq!(
+            p.report_request(monday),
+            Ok(Ask::Report(Period::Month, Devices::Pc))
+        );
+    }
+
+    #[test]
+    fn historical_day_selection_isolated_from_current_day_and_other_observation_days() {
+        let ctx = Context::default();
+        crate::design::setup(&ctx);
+        let today = Local::now().date_naive();
+        let yesterday = today.pred_opt().unwrap();
+        let mut p = open_list();
+        p.device = 1;
+        // Drive only the date selector. It cannot send personal queries.
+        let mut render = |events| {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(rect(0., 0., 658., 48.)),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        p.report_date.show(ui, Period::Day, today);
+                    });
+                },
+            )
+        };
+        let pos = render(Vec::new())
+            .shapes
+            .into_iter()
+            .find_map(|s| match s.shape {
+                Shape::Text(t) if t.galley.text() == "前一天" => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap();
+        for pressed in [true, false] {
+            let _ = render(vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+        let day = p.report_request(today).unwrap();
+        assert_eq!(day, Ask::ReportAt(Period::Day, Devices::Pc, yesterday));
+        let mut a = answer("昨天", false);
+        a.day_seconds = Some(320);
+        deliver(&mut p, day.clone(), Ok(a));
+        assert_eq!(p.comparison.date, Some(yesterday));
+        assert_eq!(p.comparison.readings[1].unwrap().seconds, 320);
+        p.expire_day(today.succ_opt().unwrap());
+        assert_eq!(p.report.result.as_ref().unwrap().0, day);
+        assert!(p.comparison.date.is_none());
+
+        let (tx, rx) = mpsc::channel();
+        p.active = Some((day, rx));
+        p.invalidate(true);
+        assert!(tx.send(Ok(answer("迟到的日报", false))).is_err());
+        assert!(p.report.result.is_none());
+        p.report_date = ReportDate::default();
+        let mut stale = answer("旧日期", false);
+        stale.day_seconds = Some(200);
+        deliver(
+            &mut p,
+            Ask::ReportAt(Period::Day, Devices::Pc, yesterday),
+            Ok(stale),
+        );
+        assert!(p.report.result.is_none() && p.comparison.date.is_none());
+        assert!(p.verified);
+    }
+
+    #[test]
+    fn compact_ui_offers_manual_and_serial_loading_and_renders_summary_only_reports() {
+        let ctx = Context::default();
+        crate::design::setup(&ctx);
+        let render = |p: &mut Personal, report| {
+            let area = rect(0., 0., 658., 308.);
+            let output = ctx.run(
+                RawInput {
+                    screen_rect: Some(area),
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        assert!(p.show(ui, area, &[], report).is_none());
+                    });
+                },
+            );
+            output
+                .shapes
+                .into_iter()
+                .filter_map(|s| match s.shape {
+                    Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let mut p = open_list();
+        let first = render(&mut p, false);
+        for label in ["加载更多", "加载全部", "保存已加载"] {
+            assert!(first.contains(label), "{first}");
+        }
+        assert!(p.queue_all(Instant::now()));
+        let (_tx, rx) = mpsc::channel();
+        p.active = Some((Ask::Playlist(17, 1), rx));
+        let busy = render(&mut p, false);
+        assert!(
+            busy.contains("停止加载") && busy.contains("正在加载第 2 页"),
+            "{busy}"
+        );
+        assert!(!busy.contains("加载全部"));
+        p.cancel_request();
+        p.period = 2;
+        let report = Ask::Report(Period::Month, Devices::All);
+        let a = Answer {
+            heading: "听歌月报".into(),
+            detail: "本月听歌 2 小时 · 未提供每日明细".into(),
+            ..Default::default()
+        };
+        deliver(&mut p, report, Ok(a));
+        let text = render(&mut p, true);
+        assert!(
+            text.contains("本月听歌 2 小时") && text.contains("未提供每日明细"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("0 首") && !text.contains("保存到歌单") && !text.contains("未返回内容")
+        );
     }
 
     #[test]

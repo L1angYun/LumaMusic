@@ -168,7 +168,17 @@ fn song_mid(id: Option<&str>, share: Option<&str>) -> String {
 }
 
 fn duration(s: &str, millis: bool) -> f32 {
-    let s = s.trim();
+    let normalized = normalize(s);
+    let (s, millis) = if let Some(t) = normalized
+        .strip_suffix("ms")
+        .or_else(|| normalized.strip_suffix("毫秒"))
+    {
+        (t.trim_end(), true)
+    } else if let Some(t) = normalized.strip_suffix(['s', '秒']) {
+        (t.trim_end(), false)
+    } else {
+        (normalized.as_str(), millis)
+    };
     let parsed = s.split(':').enumerate().try_fold(0_f32, |sum, (i, part)| {
         let part = part.parse::<f32>().ok()?;
         if i > 2 || part < 0. || (i > 0 && part >= 60.) {
@@ -214,11 +224,18 @@ fn label(v: &Value) -> Option<&str> {
 }
 
 fn extends_title(title: &str, name: &str) -> bool {
-    name.trim().strip_prefix(title).is_some_and(|tail| {
-        tail.trim_start().starts_with(['(', '（', '[', '【'])
-            || (tail.starts_with([' ', '-', '–', '—']) && version_label(&normalize(tail)))
-            || EDITION_SUFFIXES.contains(&tail)
-    })
+    let name = name.trim();
+    if let Some(tail) = name.strip_prefix(title) {
+        return tail.trim_start().starts_with(['(', '（', '[', '【', '［'])
+            || (tail.starts_with([' ', '-', '–', '—', '－', '　'])
+                && version_label(&normalize(tail)))
+            || EDITION_SUFFIXES.contains(&tail);
+    }
+    // Some providers vary typography between title and display name. Only
+    // accept the latter if the entire base matches and an edition is present.
+    let full = normalize(name);
+    let (stem, edition) = title_parts(&full);
+    !edition.is_empty() && spelling(stem) == spelling(&normalize(title))
 }
 
 /// Some exports put the edition only in the display name or in a separate field.
@@ -246,6 +263,24 @@ pub fn display_title(title: &str, full: Option<&str>, version: Option<&str>) -> 
     };
     let normalized = normalize(title);
     let label = normalize(version);
+    let (stem, suffix) = title_parts(&normalized);
+    // A generic category supplied beside a more specific tag must not
+    // overwrite a concert name or add another "(Live)" to the same title.
+    let tagged = explicit_suffix(&normalized[stem.len()..]);
+    let repeats_category = || {
+        label.bytes().all(|b| b.is_ascii_alphabetic())
+            && version_label(&label)
+            && suffix
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|word| word == label)
+    };
+    if tagged
+        && (suffix == label
+            || (label == "live" && edition_kind(suffix) == Some("现场版"))
+            || repeats_category())
+    {
+        return title.to_owned();
+    }
     if normalized
         .strip_suffix([')', ']', '】'])
         .and_then(|s| s.trim_end().strip_suffix(&label))
@@ -253,7 +288,7 @@ pub fn display_title(title: &str, full: Option<&str>, version: Option<&str>) -> 
         || normalized
             .strip_suffix(&label)
             .is_some_and(|prefix| prefix.trim_end().ends_with(['-', '–', '—']))
-        || (title != base && normalize(&title[base.len()..]) == label)
+        || (title != base && suffix == label)
     {
         title.to_owned()
     } else {
@@ -319,10 +354,32 @@ pub(crate) fn json_song(row: &Value) -> QqSong {
     }
 }
 
-fn json_list(root: &Value, name: &mut String) -> Result<Vec<QqSong>, String> {
+// Standalone objects need a stronger signal than the title accepted in a song array.
+fn is_catalog_song(row: &Value) -> bool {
+    row.get("name")
+        .and_then(Value::as_str)
+        .is_some_and(|name| !name.trim().is_empty())
+        && row.get("mid").is_some_and(Value::is_string)
+        && row.get("duration_ms").is_some_and(Value::is_u64)
+        && row
+            .get("singers")
+            .and_then(Value::as_array)
+            .is_some_and(|names| names.iter().all(Value::is_string))
+        && row.get("song_count").is_none()
+}
+
+fn is_playlist_summary(row: &Value) -> bool {
+    row.get("song_count").is_some()
+        && row.get("title").is_some_and(Value::is_string)
+        && field(row, MIDS).is_none()
+        && field(row, ARTISTS).is_none()
+}
+
+fn json_list(root: &Value, name: &mut String) -> Result<(Vec<QqSong>, bool), String> {
     let mut node = root;
+    let mut partial = false;
     // Accept the cdlist/dissname and req_0/data/dirinfo layouts, as well as flat exports.
-    for _ in 0..12 {
+    for depth in 0..12 {
         if let Some(rows) = node.as_array() {
             if rows
                 .iter()
@@ -334,13 +391,43 @@ fn json_list(root: &Value, name: &mut String) -> Result<Vec<QqSong>, String> {
                 node = &rows[0];
                 continue;
             }
-            return Ok(rows.iter().map(crate::qm_catalog::song).collect());
+            if rows.iter().any(is_playlist_summary) {
+                return Err("文件中包含歌单摘要，请选择带有歌曲列表的歌单详情".into());
+            }
+            return Ok((rows.iter().map(crate::qm_catalog::song).collect(), partial));
         }
         if let Some((title, songs)) = crate::qm_catalog::playlist(node) {
             if !title.is_empty() {
                 *name = title;
             }
-            return Ok(songs);
+            return Ok((songs, partial));
+        }
+        let next = field(node, LISTS)
+            .or_else(|| {
+                field(
+                    node,
+                    &[
+                        "cdlist", "data", "result", "req_0", "req", "playlist", "list", "items",
+                        "item", "itemlist",
+                    ],
+                )
+            })
+            .or_else(|| {
+                node.as_object()?
+                    .values()
+                    .find(|v| field(v, &["data"]).is_some())
+            });
+        let Some(next) = next else {
+            if depth == 0 && is_catalog_song(node) {
+                return Ok((vec![crate::qm_catalog::song(node)], false));
+            }
+            break;
+        };
+        // A page can contain fewer rows than the total. Keep every returned row in order.
+        if let Some(total) = node.pointer("/playlist/song_count").and_then(Value::as_u64)
+            && let Some(rows) = next.as_array()
+        {
+            partial = total > rows.len() as u64;
         }
         let info = field(
             node,
@@ -373,22 +460,6 @@ fn json_list(root: &Value, name: &mut String) -> Result<Vec<QqSong>, String> {
         {
             *name = title.to_owned();
         }
-        let next = field(node, LISTS)
-            .or_else(|| {
-                field(
-                    node,
-                    &[
-                        "cdlist", "data", "result", "req_0", "req", "playlist", "list", "items",
-                        "item", "itemlist",
-                    ],
-                )
-            })
-            .or_else(|| {
-                node.as_object()?
-                    .values()
-                    .find(|v| field(v, &["data"]).is_some())
-            });
-        let Some(next) = next else { break };
         node = next;
     }
     Err("没有找到 QQ 音乐歌单的歌曲列表".into())
@@ -481,12 +552,24 @@ fn text_song(row: &str) -> QqSong {
 }
 
 fn normalize(s: &str) -> String {
-    // Preserve version names such as "(Live)" and "(伴奏)".
+    // Fold typographic variants without deleting meaningful punctuation.
     let narrow: String = s
         .chars()
-        .map(|c| match c {
-            '！'..='～' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
-            _ => c,
+        .filter(|&c| !matches!(c, '\u{200b}' | '\u{feff}'))
+        .map(|c| {
+            let c = match c {
+                '！'..='～' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+                _ => c,
+            };
+            match c {
+                '‘' | '’' | 'ʼ' => '\'',
+                '“' | '”' => '"',
+                '‐' | '‑' | '–' | '—' | '−' => '-',
+                '・' | '‧' => '·',
+                '[' | '【' => '(',
+                ']' | '】' => ')',
+                _ => c,
+            }
         })
         .collect();
     narrow
@@ -494,6 +577,34 @@ fn normalize(s: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
+}
+
+/// Ignore padding around punctuation and within Han text. Keep English word
+/// breaks, decimals, part numbers, and symbols such as a title's "+" or "!".
+fn spelling(s: &str) -> String {
+    let han = |c: char| matches!(c, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{20000}'..='\u{323af}');
+    let punctuation = |c: char| {
+        matches!(
+            c,
+            '(' | ')' | '-' | ',' | '.' | '。' | '·' | '!' | '?' | ':' | ';' | '/' | '&'
+        )
+    };
+    let mut out = String::with_capacity(s.len());
+    let mut prev = ' ';
+    let mut space = false;
+    for c in s.chars() {
+        if c == ' ' {
+            space = true;
+            continue;
+        }
+        if space && prev != ' ' && !(han(prev) && han(c)) && !punctuation(prev) && !punctuation(c) {
+            out.push(' ');
+        }
+        space = false;
+        out.push(c);
+        prev = c;
+    }
+    out
 }
 
 /// Only Exact is eligible for automatic playback. Likely still needs confirmation.
@@ -533,17 +644,31 @@ pub struct RowMatch {
 
 const EDITION_SUFFIXES: &[&str] = &[
     "演唱会版",
+    "演唱會版",
     "现场版",
     "現場版",
     "重制版",
     "重製版",
+    "重录版",
+    "重錄版",
     "不插电版",
+    "不插電版",
     "原声版",
     "伴奏版",
     "混音版",
     "纯音乐版",
-    "伴奏",
+    "純音樂版",
     "翻唱版",
+    "改编版",
+    "剪辑版",
+    "剪輯版",
+    "节选版",
+    "电台版",
+    "加长版",
+    "完整版",
+    "钢琴版",
+    "吉他版",
+    "演奏版",
     "录音室版",
     "清唱版",
     "独唱版",
@@ -552,43 +677,96 @@ const EDITION_SUFFIXES: &[&str] = &[
     "男声版",
     "加速版",
     "慢速版",
+    "降速版",
+    "粤语版",
+    "国语版",
+    "日语版",
+    "英语版",
+    "伴奏",
+    "翻唱",
+    "混音",
+    "纯音乐",
+    "重制",
+    "重製",
+    "剪辑",
 ];
 
-fn version_label(s: &str) -> bool {
-    s.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| {
-        matches!(
-            word,
-            "live"
-                | "remaster"
-                | "remastered"
-                | "acoustic"
-                | "unplugged"
-                | "karaoke"
-                | "instrumental"
-                | "remix"
-                | "mix"
-                | "demo"
-                | "cover"
-                | "edit"
-                | "version"
-        )
-    }) || EDITION_SUFFIXES.iter().any(|suffix| s.contains(suffix))
-        || [
-            "现场",
-            "現場",
-            "演唱会",
-            "重制",
-            "重製",
-            "不插电",
-            "纯音乐",
-            "混音",
-            "版本 ",
-        ]
-        .iter()
-        .any(|v| s.contains(v))
+// Classification is for conflict explanations and suffix discovery only.
+// A family never substitutes for the actual venue, year, mix, or performer.
+fn edition_kind(s: &str) -> Option<&'static str> {
+    for word in s.split(|c: char| !c.is_ascii_alphanumeric()) {
+        let kind = match word {
+            "live" | "livehouse" | "concert" | "tour" => "现场版",
+            "remaster" | "remastered" | "rerecorded" => "重制版",
+            "acoustic" | "unplugged" => "不插电版",
+            "karaoke" | "accompaniment" => "伴奏版",
+            "instrumental" => "器乐版",
+            "mix" | "remix" | "rework" | "mashup" | "bootleg" => "混音版",
+            "demo" => "样带",
+            "cover" => "翻唱版",
+            "edit" | "edited" | "cut" | "extended" => "剪辑版",
+            "slowed" | "sped" | "nightcore" => "变速版",
+            "version" | "ver" | "reprise" => "其他版本",
+            _ => continue,
+        };
+        return Some(kind);
+    }
+    if s.contains("re-record") {
+        return Some("重录版");
+    }
+    if s.is_ascii() {
+        return None;
+    }
+    let has = |words: &[&str]| words.iter().any(|word| s.contains(word));
+    if has(&[
+        "现场",
+        "現場",
+        "演唱会",
+        "演唱會",
+        "巡演",
+        "巡回",
+        "巡迴",
+        "音乐会",
+        "音樂會",
+        "音乐节",
+        "音樂節",
+        "专场",
+        "專場",
+        "实况",
+        "實況",
+    ]) {
+        Some("现场版")
+    } else if has(&["翻唱", "翻弹", "翻彈", "改编", "改編"]) {
+        Some("翻唱或改编版")
+    } else if has(&["伴奏", "伴唱", "无人声", "無人聲"]) {
+        Some("伴奏版")
+    } else if has(&["重制", "重製", "重录", "重錄", "复刻", "復刻"]) {
+        Some("重制或重录版")
+    } else if has(&["混音", "重混", "混剪", "dj版"]) {
+        Some("混音版")
+    } else if has(&["剪辑", "剪輯", "节选", "節選", "片段", "加长版", "电台版"]) {
+        Some("剪辑版")
+    } else if has(&["不插电", "不插電", "原声版"]) {
+        Some("不插电版")
+    } else if has(&["纯音乐", "純音樂", "器乐版", "钢琴版", "吉他版", "演奏版"]) {
+        Some("器乐版")
+    } else if has(&["加速版", "慢速版", "降速版"]) {
+        Some("变速版")
+    } else if has(&["版本 ", "清唱", "合唱", "独唱", "獨唱"])
+        || (s.contains('版') && has(EDITION_SUFFIXES))
+    {
+        Some("其他版本")
+    } else {
+        None
+    }
 }
 
-// Strip suffixes only when grouping suggestions. Exact matching keeps the full title.
+fn version_label(s: &str) -> bool {
+    edition_kind(s).is_some()
+}
+
+// Strip suffixes only for the candidate index. Exact matching keeps the
+// entire edition, including any venue, performer and year.
 fn title_parts(title: &str) -> (&str, &str) {
     let mut base = title;
     // Limit repeated scans for malformed, heavily nested export values.
@@ -601,8 +779,25 @@ fn title_parts(title: &str) -> (&str, &str) {
                     .find(|(i, _)| version_label(&s[*i..]))
                     .map(|(i, _)| s.split_at(i))
             })
-            .or_else(|| base.rsplit_once(['-', '–', '—']))
-            .filter(|(_, suffix)| version_label(suffix))
+            .or_else(|| {
+                base.rmatch_indices('-')
+                    .take(4)
+                    .map(|(i, _)| base.split_at(i))
+                    .find(|(_, suffix)| version_label(suffix))
+            })
+            .or_else(|| {
+                [
+                    " live at ",
+                    " live in ",
+                    " radio edit",
+                    " extended mix",
+                    " album version",
+                ]
+                .iter()
+                .filter_map(|&tag| base.rfind(tag))
+                .max()
+                .map(|i| base.split_at(i))
+            })
             .or_else(|| base.rsplit_once(' ').filter(|(_, s)| version_label(s)))
             .map(|(prefix, _)| prefix)
             .or_else(|| EDITION_SUFFIXES.iter().find_map(|s| base.strip_suffix(s)))
@@ -626,28 +821,70 @@ fn title_parts(title: &str) -> (&str, &str) {
     (base, edition)
 }
 
+fn explicit_suffix(suffix: &str) -> bool {
+    let suffix = suffix.trim_start();
+    suffix.starts_with(['(', '-'])
+        || suffix.starts_with("live in ")
+        || suffix.starts_with("live at ")
+        || matches!(suffix, "radio edit" | "extended mix" | "album version")
+        || EDITION_SUFFIXES.contains(&suffix)
+}
+
+fn title_spelling(title: &str, base: &str) -> String {
+    let suffix = title[base.len()..].trim_start();
+    // Delimited labels such as " - Live" and "[Live]" carry the same
+    // words. Never rewrite an ordinary trailing word such as "Long Live".
+    if let Some(label) = suffix.strip_prefix('-').map(str::trim_start)
+        && !label.starts_with('(')
+    {
+        return format!("{}({})", spelling(base), spelling(label));
+    }
+    if EDITION_SUFFIXES.contains(&suffix) {
+        return format!("{}({suffix})", spelling(base));
+    }
+    spelling(title)
+}
+
 /// Numeric categories yield to a specific edition, not to unrelated title text.
 pub fn has_edition_suffix(title: &str) -> bool {
     let title = normalize(title);
     let (base, edition) = title_parts(&title);
-    let suffix = title[base.len()..].trim_start();
-    !edition.is_empty()
-        && (suffix.starts_with(['(', '[', '【', '-', '–', '—'])
-            || EDITION_SUFFIXES.contains(&suffix))
+    !edition.is_empty() && explicit_suffix(&title[base.len()..])
 }
 
 fn singers(artist: &str) -> Vec<String> {
-    let mut names: Vec<_> = normalize(artist)
-        .replace(" _ ", "/")
+    let mut artist = normalize(artist);
+    for delimiter in [
+        " _ ",
+        " feat. ",
+        " feat ",
+        " ft. ",
+        " ft ",
+        " featuring ",
+        " × ",
+    ] {
+        if artist.contains(delimiter) {
+            artist = artist.replace(delimiter, "/");
+        }
+    }
+    let mut names: Vec<_> = artist
         .split(['/', '、', ';', ',', '&', '|'])
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+        .map(spelling)
         .collect();
     if names.iter().any(|s| {
         matches!(
             s.as_str(),
-            "未知艺术家" | "未知歌手" | "unknown artist" | "unknown"
+            "未知艺术家"
+                | "未知歌手"
+                | "未知艺人"
+                | "未知"
+                | "群星"
+                | "unknown artist"
+                | "unknown"
+                | "various artists"
+                | "<unknown>"
         )
     }) {
         return Vec::new();
@@ -659,20 +896,25 @@ fn singers(artist: &str) -> Vec<String> {
 struct Recording {
     base: String,
     edition: String,
+    title_edition: Option<&'static str>,
     title: String,
     artists: Vec<String>,
     album: String,
-    marked_album: bool,
+    album_edition: Option<&'static str>,
     duration: f32,
 }
 
 impl Recording {
     fn new(title: &str, artist: &str, album: &str, duration: f32) -> Self {
-        let title = normalize(title).replace(" (", "(");
+        let title = normalize(title);
         let (base, edition) = title_parts(&title);
         let compact: String = base.chars().filter(|c| c.is_alphanumeric()).collect();
-        let mut album = normalize(album);
-        if matches!(album.as_str(), "未知专辑" | "unknown album" | "unknown") {
+        let edition = spelling(edition);
+        let mut album = spelling(&normalize(album));
+        if matches!(
+            album.as_str(),
+            "未知专辑" | "未知" | "unknown album" | "unknown" | "<unknown>"
+        ) {
             album.clear();
         }
         Self {
@@ -681,10 +923,11 @@ impl Recording {
             } else {
                 compact
             },
-            edition: edition.to_owned(),
-            title,
+            title_edition: edition_kind(&edition),
+            edition,
+            title: title_spelling(&title, base),
             artists: singers(artist),
-            marked_album: version_label(&album),
+            album_edition: edition_kind(&album),
             album,
             duration,
         }
@@ -708,9 +951,53 @@ enum Agreement {
 }
 
 #[derive(Clone, Copy)]
+struct VersionConflict {
+    album: bool,
+    source: Option<&'static str>,
+    local: Option<&'static str>,
+}
+
+impl VersionConflict {
+    fn between(a: &Recording, b: &Recording) -> Option<Self> {
+        if a.edition != b.edition {
+            Some(Self {
+                album: false,
+                source: a.title_edition,
+                local: b.title_edition,
+            })
+        } else if a.album != b.album && (a.album_edition.is_some() || b.album_edition.is_some()) {
+            Some(Self {
+                album: true,
+                source: a.album_edition,
+                local: b.album_edition,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn reason(self) -> String {
+        let field = if self.album {
+            "专辑版本不同"
+        } else {
+            "版本不同"
+        };
+        match (self.source, self.local) {
+            (Some("现场版"), Some("现场版")) => format!("{field}，请核对演出场次"),
+            (Some(a), Some(b)) if a == b => format!("{field}，请核对{a}标记"),
+            (source, local) => format!(
+                "{field}（歌单{}，本地{}）",
+                source.unwrap_or("未标注"),
+                local.unwrap_or("未标注"),
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Evidence {
     title: Agreement,
-    version_conflict: bool,
+    version_conflict: Option<VersionConflict>,
     artists: Agreement,
     album: Agreement,
     delta: Option<f32>,
@@ -731,8 +1018,7 @@ impl Evidence {
             } else {
                 Partial
             },
-            version_conflict: a.edition != b.edition
-                || (a.album != b.album && (a.marked_album || b.marked_album)),
+            version_conflict: VersionConflict::between(a, b),
             artists: if a.artists.is_empty() || b.artists.is_empty() {
                 Unknown
             } else if a.artists == b.artists {
@@ -761,7 +1047,7 @@ impl Evidence {
     fn kind(self) -> MatchKind {
         use Agreement::*;
         if self.title == Different
-            || self.version_conflict
+            || self.version_conflict.is_some()
             || self.artists == Different
             || self.delta.is_some_and(|d| d > REVIEW_SECONDS)
         {
@@ -794,7 +1080,7 @@ impl Evidence {
         (
             self.kind(),
             self.artists,
-            !self.version_conflict,
+            self.version_conflict.is_none(),
             self.title,
             self.album,
             timing,
@@ -803,23 +1089,18 @@ impl Evidence {
 
     fn reason(self) -> String {
         use Agreement::*;
-        let title = match self.title {
-            Different => "歌名不同",
-            Same if self.version_conflict => "专辑版本不同",
-            _ if self.version_conflict => "版本不同",
-            Same => "歌名相同",
-            _ => "歌名写法不同",
-        };
         let artist = match self.artists {
             Same => "歌手相同",
             Partial => "歌手部分相同",
             Different => "歌手不同",
             Unknown => "歌手信息不全",
         };
-        let mut reason = if self.title == Same && self.artists == Same && !self.version_conflict {
-            "歌名、歌手相同".to_owned()
-        } else {
-            format!("{title} · {artist}")
+        let mut reason = match (self.title, self.version_conflict) {
+            (Different, _) => format!("歌名不同 · {artist}"),
+            (_, Some(conflict)) => format!("{} · {artist}", conflict.reason()),
+            (Same, None) if self.artists == Same => "歌名、歌手相同".to_owned(),
+            (Same, None) => format!("歌名相同 · {artist}"),
+            _ => format!("歌名写法不同 · {artist}"),
         };
         if let Some(d) = self.delta {
             if d < 0.05 {
@@ -832,7 +1113,9 @@ impl Evidence {
         }
         match self.album {
             Same => reason.push_str(" · 专辑相同"),
-            Different => reason.push_str(" · 专辑不同"),
+            Different if self.version_conflict.is_none_or(|v| !v.album) => {
+                reason.push_str(" · 专辑不同")
+            }
             _ => (),
         }
         reason
@@ -949,7 +1232,7 @@ fn parse_text(text: &str, ext: &str, mut name: String) -> Result<ParsedPlaylist,
         return Err("请使用可读的歌单文本或 JSON 文件".into());
     }
     let first = text.lines().next().unwrap_or_default();
-    let songs = if ext == "json" || text.starts_with(['{', '[']) {
+    let (songs, partial) = if ext == "json" || text.starts_with(['{', '[']) {
         let root: Value =
             serde_json::from_str(text).map_err(|e| format!("JSON 格式有误，第 {} 行", e.line()))?;
         if portable::is_document(&root) {
@@ -957,18 +1240,20 @@ fn parse_text(text: &str, ext: &str, mut name: String) -> Result<ParsedPlaylist,
         }
         json_list(&root, &mut name)?
     } else if ext == "tsv" || first.contains('\t') {
-        table(text, b'\t')?
+        (table(text, b'\t')?, false)
     } else if ext == "csv" || (ext.is_empty() && csv_header(first)) {
-        table(text, b',')?
+        (table(text, b',')?, false)
     } else {
         if !text.contains(" - ") && !text.contains(" – ") {
             return Err("文本歌单请按每行“歌名 - 歌手”排列".into());
         }
-        text.lines()
+        let songs = text
+            .lines()
             .map(str::trim)
             .filter(|line| !line.is_empty())
             .map(text_song)
-            .collect()
+            .collect();
+        (songs, false)
     };
     if !songs.iter().any(|song| !song.title.is_empty()) {
         return Err("未识别到歌曲，请选择歌单 JSON、CSV、TSV 或每行“歌名 - 歌手”的文本".into());
@@ -976,7 +1261,7 @@ fn parse_text(text: &str, ext: &str, mut name: String) -> Result<ParsedPlaylist,
     Ok(ParsedPlaylist {
         name,
         songs,
-        partial: false,
+        partial,
         paused_rows: vec![],
     })
 }
@@ -1199,6 +1484,76 @@ mod tests {
         assert_eq!(resolve(&rows, &tracks), [Some(0), None, Some(0)]);
         assert!(parse_export_bytes(b"{bad - json", None, None).is_err());
         assert!(parse_export_bytes(b"A - B", Some("broken.json"), None).is_err());
+    }
+
+    #[test]
+    fn catalog_pages_compare_the_total_to_returned_rows_including_duplicates() {
+        let mut page = serde_json::json!({
+            "playlist": {"title": "午后", "id": 17, "dirid": 4, "song_count": 99},
+            "songs": [
+                {"name": "甲", "mid": "A1", "singers": ["一", "二"], "duration_ms": 123456},
+                {"name": "乙", "mid": "", "id": 23, "media_mid": "Other", "singers": []},
+                {"name": "甲", "mid": "A1", "singers": ["一", "二"], "duration_ms": 123456}
+            ]
+        });
+        for total in [0, 2, 3, 99, u64::MAX] {
+            page["playlist"]["song_count"] = total.into();
+            let parsed =
+                parse_export_bytes(page.to_string().as_bytes(), Some("导出.json"), None).unwrap();
+            assert_eq!(parsed.name, "午后");
+            assert_eq!(parsed.partial, total > 3);
+            assert_eq!(parsed.songs.len(), 3);
+            assert_eq!(parsed.songs[0], parsed.songs[2]);
+            assert_eq!(parsed.songs[0].mid, "A1");
+            assert_eq!(parsed.songs[0].artist, "一 / 二");
+            assert_eq!(parsed.songs[0].duration, 123.456);
+            assert_eq!(parsed.songs[1].title, "乙");
+            assert!(parsed.songs[1].mid.is_empty());
+            let list = parsed.into_list();
+            assert_eq!(list.partial, total > 3);
+            assert!(list.source_id.is_none());
+        }
+    }
+
+    #[test]
+    fn catalog_single_song_and_search_array_share_the_same_metadata() {
+        let row = serde_json::json!({
+            "name": "独奏", "album": "选集", "singers": ["甲"], "singer_ids": [11],
+            "duration_ms": 13500, "id": 12, "mid": "S12", "media_mid": "Other"
+        });
+        let read =
+            |doc: &Value| parse_export_bytes(doc.to_string().as_bytes(), Some("曲目.json"), None);
+        let single = read(&row).unwrap();
+        assert_eq!(single.name, "曲目");
+        assert!(!single.partial);
+        assert_eq!(single.songs.len(), 1);
+        assert_eq!(single.songs[0].title, "独奏");
+        assert_eq!(single.songs[0].album, "选集");
+        assert_eq!(single.songs[0].artist, "甲");
+        assert_eq!(single.songs[0].duration, 13.5);
+        assert_eq!(single.songs[0].mid, "S12");
+        assert_eq!(read(&serde_json::json!([row])).unwrap(), single);
+        for bad in [
+            serde_json::json!({"name": "只有名称"}),
+            serde_json::json!({"name": "甲", "singers": [1], "mid": "A", "duration_ms": 1}),
+            serde_json::json!({"name": "甲", "singers": [], "mid": 1, "duration_ms": 1}),
+            serde_json::json!({"name": "甲", "singers": [], "mid": "A", "duration_ms": -1}),
+        ] {
+            assert!(read(&bad).is_err());
+        }
+    }
+
+    #[test]
+    fn catalog_playlist_summaries_are_never_songs() {
+        let header = serde_json::json!({"title": "摘要", "id": 42, "dirid": 1, "song_count": 2});
+        for doc in [
+            serde_json::json!([header]),
+            serde_json::json!([header, header]),
+            serde_json::json!({"playlist": header, "songs": []}),
+            header,
+        ] {
+            assert!(parse_export_bytes(doc.to_string().as_bytes(), None, None).is_err());
+        }
     }
 
     #[test]
@@ -1538,6 +1893,176 @@ mod tests {
         println!(
             "Synthetic QQ playlist, 20 hard pairs: {correct}/{matched} correct automatic links, {matched}/100 rows covered; 4 likely, 3 ambiguous, 3 missing."
         );
+    }
+
+    #[test]
+    fn typographic_variants_match_without_erasing_words_or_version_details() {
+        let name = display_title("风・声", Some("风 · 声 (Live in Tokyo)"), Some("Live"));
+        assert_eq!(name, "风 · 声 (Live in Tokyo)");
+        assert_eq!(display_title("风", Some("春风 (Live)"), None), "风");
+        assert!(has_edition_suffix("风 Live in Tokyo"));
+        assert!(!has_edition_suffix("Long Live"));
+        let source = [song("海 风（ Live ）", "甲 feat. 乙", "“蓝 · 天”")];
+        let files = [
+            track("studio", "海风", "甲 / 乙", "\"蓝·天\""),
+            track("different", "海风 (Live in Osaka)", "甲 / 乙", "\"蓝·天\""),
+            track("concert", "海风 — ＬＩＶＥ", "乙、甲", "\"蓝・天\""),
+        ];
+        assert_eq!(resolve(&source, &files), [Some(2)]);
+        assert_eq!(match_rows(&source, &files)[0].track, Some(2));
+        for (a, b) in [
+            ("Don’t Go", "Don't Go"),
+            ("北\u{200b}风 [Acoustic]", "北风（acoustic）"),
+            ("雨！", "雨 !"),
+            ("纸船伴奏版", "纸船 (伴奏版)"),
+        ] {
+            assert_eq!(
+                resolve(&[song(a, "甲", "")], &[track("file", b, "甲", "")]),
+                [Some(0)],
+                "{a} vs {b}"
+            );
+        }
+        for (a, b) in [
+            ("No Where", "Nowhere"),
+            ("Part 1", "Part 2"),
+            ("3.14", "314"),
+            ("A+B", "AB"),
+            ("Long Live", "Long (Live)"),
+            ("Alive", "A Live"),
+            ("Daylight (Cover by A)", "Daylight (Cover by B)"),
+        ] {
+            assert_eq!(
+                resolve(&[song(a, "甲", "")], &[track("file", b, "甲", "")]),
+                [None],
+                "{a} vs {b}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_version_only_in_the_album_blocks_automatic_playback() {
+        let source = [song("星辰", "甲", "")];
+        for album in [
+            "海边音乐会",
+            "光年巡演",
+            "冬季演唱會",
+            "小剧场专场",
+            "翻唱作品集",
+            "纯音乐",
+            "人声伴奏",
+            "混剪",
+            "電台剪輯",
+            "重录",
+            "1998 Re-recorded",
+            "Radio Edit",
+            "Extended Mix",
+            "Cover Sessions",
+            "Slowed + Reverb",
+        ] {
+            let file = track("version", "星辰", "甲", album);
+            let row = match_rows(&source, std::slice::from_ref(&file)).remove(0);
+            assert_eq!(row.kind, MatchKind::Missing, "{album}");
+            assert!(row.reason.contains("专辑版本不同"), "{}", row.reason);
+            assert_eq!(row.reason, candidate_reason(&source[0], &file));
+            assert_eq!(resolve(&source, &[file]), [None]);
+        }
+        // Do not mistake a word containing an edition token for the token.
+        for album in ["Alive", "Discovery", "Remixology", "Edition"] {
+            assert_eq!(
+                resolve(&source, &[track("normal", "星辰", "甲", album)]),
+                [Some(0)]
+            );
+        }
+    }
+
+    #[test]
+    fn a_shared_version_category_cannot_hide_a_different_venue_year_or_mix() {
+        for (source, file) in [
+            ("风 (Live at Hall A)", "风 (Live at Hall B)"),
+            ("风 - Live - 北京站", "风 - Live - 上海站"),
+            ("风 (Live (台北))", "风 (Live (广州))"),
+            ("风 Live in Tokyo", "风 Live in Osaka"),
+            ("风 (2024 Remastered)", "风 (2021 Remastered)"),
+            ("风 (Radio Edit)", "风 (Extended Edit)"),
+            ("风 (夏夜 Remix)", "风 (冬夜 Remix)"),
+            ("风 (翻唱 甲)", "风 (翻唱 乙)"),
+            ("风 (伴奏)", "风 (纯音乐)"),
+        ] {
+            let wanted = [song(source, "歌手", "首发")];
+            let local = [track("alternative", file, "歌手", "首发")];
+            let row = match_rows(&wanted, &local).remove(0);
+            assert_eq!(row.kind, MatchKind::Missing, "{source} vs {file}");
+            assert_eq!(row.candidates.len(), 1, "{source} vs {file}");
+            assert!(row.reason.contains("版本不同"), "{}", row.reason);
+            if source.contains("Live") {
+                assert!(row.reason.contains("场次"), "{}", row.reason);
+            }
+            assert_eq!(resolve(&wanted, &local), [None]);
+        }
+        assert_eq!(
+            display_title("风 (Live at Hall A)", None, Some("Live")),
+            "风 (Live at Hall A)"
+        );
+        assert_eq!(
+            display_title("风 (春夜 Remix)", None, Some("Remix")),
+            "风 (春夜 Remix)"
+        );
+        assert_eq!(
+            display_title("风 (2024 Remaster)", None, Some("2025 Remaster")),
+            "风 (2024 Remaster) (2025 Remaster)"
+        );
+    }
+
+    #[test]
+    fn time_units_and_missing_credits_have_distinct_evidence() {
+        for text in ["０３：２０", "200 秒", "200s", "200000 ms", "200000 毫秒"] {
+            assert_eq!(duration(text, false), 200., "{text}");
+        }
+        for text in ["-1", "01:60", "NaN", "Inf", "错误"] {
+            assert_eq!(duration(text, false), 0., "{text}");
+        }
+        let local = [track("album", "星辰", "甲 / 乙", "唱片")];
+        let rows = match_rows(
+            &[
+                song("星辰", "乙 featuring 甲", "唱片"),
+                song("星辰", "甲", "唱片"),
+                song("星辰", "甲 / 未知艺人", "唱片"),
+                song("星辰", "丙", "唱片"),
+            ],
+            &local,
+        );
+        assert_eq!(rows[0].track, Some(0));
+        assert!(rows[1].reason.contains("歌手部分相同"));
+        assert!(rows[2].reason.contains("歌手信息不全"));
+        assert!(rows[3].reason.contains("歌手不同"));
+        assert!(rows[1..].iter().all(|row| row.track.is_none()));
+    }
+
+    #[test]
+    fn repeated_rows_keep_their_positions_even_when_two_spellings_tie() {
+        let pattern = [
+            song("甲", "甲", ""),
+            song("乙", "乙", ""),
+            song("甲 (Live)", "甲", ""),
+        ];
+        let source: Vec<_> = pattern.iter().cycle().take(3000).cloned().collect();
+        let files = [
+            track("studio", "甲", "甲", ""),
+            track("live-1", "甲 (Live)", "甲", ""),
+            track("live-2", "甲 — LIVE", "甲", ""),
+        ];
+        let rows = match_rows(&source, &files);
+        let ids = resolve(&source, &files);
+        assert_eq!(rows.len(), source.len());
+        assert_eq!(ids.len(), source.len());
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(
+                row.kind,
+                [MatchKind::Exact, MatchKind::Missing, MatchKind::Ambiguous][i % 3]
+            );
+            assert_eq!(row.track, (i % 3 == 0).then_some(0));
+            assert_eq!(row.track, ids[i]);
+        }
     }
 
     #[test]

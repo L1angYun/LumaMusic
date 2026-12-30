@@ -1,14 +1,18 @@
 use crate::lyrics::Line;
-use roxmltree::{Document, Node, ParsingOptions};
+use roxmltree::{Document, Node, NodeId, ParsingOptions};
 use std::collections::{HashMap, HashSet};
 
-fn timestamp(s: &str) -> Option<f32> {
+fn timestamp(s: &str) -> Option<f64> {
     let s = s.trim();
     let num = |v: &str| v.parse::<f64>().ok().filter(|x| x.is_finite() && *x >= 0.0);
     let t = if let Some(v) = s.strip_suffix("ms") {
         num(v)? / 1000.0
     } else if let Some(v) = s.strip_suffix('s') {
         num(v)?
+    } else if let Some(v) = s.strip_suffix('m') {
+        num(v)? * 60.
+    } else if let Some(v) = s.strip_suffix('h') {
+        num(v)? * 3600.
     } else if !s.contains(':') && s.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
         // AMLL exports also use decimal seconds without a unit.
         num(s)?
@@ -22,19 +26,23 @@ fn timestamp(s: &str) -> Option<f32> {
         }
         hour.unwrap_or(0) as f64 * 3600.0 + min as f64 * 60.0 + sec
     };
-    (t <= f32::MAX as f64).then_some(t as f32)
+    (t <= f32::MAX as f64).then_some(t)
 }
 
-fn explicit_end(n: Node<'_, '_>, begin: f32) -> Option<f32> {
-    // As with begin, lyric exports use absolute clocks for end. Only dur
-    // is relative. If both are given, the earlier valid limit wins.
-    let end = n.attribute("end").and_then(timestamp);
+fn explicit_end(n: Node<'_, '_>, begin: f64, origin: f64) -> Option<f64> {
+    // 'end' uses the same origin as 'begin', while 'dur' starts at 'begin'.
+    // Keep the arithmetic in f64 until the public playback boundary.
+    let end = n.attribute("end").and_then(timestamp).map(|t| origin + t);
     let duration = n.attribute("dur").and_then(timestamp);
     [end, duration.map(|d| begin + d)]
         .into_iter()
         .flatten()
-        .filter(|&t| t.is_finite() && t > begin)
-        .reduce(f32::min)
+        .filter(|&t| t <= f32::MAX as f64 && t > begin)
+        .reduce(f64::min)
+}
+
+fn playback_end(start: f64, end: Option<f64>) -> Option<f32> {
+    end.map(|t| t as f32).filter(|&t| t > start as f32)
 }
 
 fn attribute<'a>(n: Node<'a, '_>, name: &str) -> Option<&'a str> {
@@ -70,6 +78,115 @@ fn background(n: Node<'_, '_>) -> bool {
                 .split_ascii_whitespace()
                 .any(|role| role.eq_ignore_ascii_case("x-bg"))
         })
+}
+
+#[derive(Clone, Copy)]
+struct Interval {
+    begin: f64,
+    end: Option<f64>,
+}
+
+// W3C TTML media time uses the parent's start (par) or the prior sibling's
+// end (seq). Apple/AMLL exports instead give each syllable an absolute clock,
+// even when the root declares a TTML namespace. Keep ambiguous, unmarked
+// lyric fragments on that legacy path. See TTML2 §12.2.4 and §I.2.2.
+// https://www.w3.org/TR/ttml2/
+fn media_clock(doc: &Document<'_>) -> Option<HashMap<NodeId, Interval>> {
+    let root = doc.root_element();
+    if root
+        .namespaces()
+        .any(|ns| ns.uri().contains("apple.com/") || ns.uri().contains("amll"))
+        || attribute(root, "timeBase").is_some_and(|base| base != "media")
+    {
+        return None;
+    }
+    let explicit = attribute(root, "timeBase") == Some("media")
+        || doc
+            .descendants()
+            .any(|n| matches!(n.attribute("timeContainer"), Some("par" | "seq")));
+    if !explicit && root.tag_name().namespace() != Some("http://www.w3.org/ns/ttml") {
+        // Some fragments omit xmlns. A zero offset inside a container with
+        // a positive start is a clear reset to the local time origin.
+        let resets = doc.descendants().any(|n| {
+            matches!(n.tag_name().name(), "div" | "p" | "span")
+                && n.attribute("begin")
+                    .is_some_and(|v| v.trim().ends_with('s') && timestamp(v) == Some(0.))
+                && n.parent_element()
+                    .and_then(|p| p.attribute("begin"))
+                    .and_then(timestamp)
+                    .is_some_and(|t| t > 0.)
+        });
+        if !resets {
+            return None;
+        }
+    }
+    if doc.descendants().any(|n| {
+        // Bare decimal seconds and mm:ss are common in lyric exports but
+        // are not standard TTML clock expressions.
+        let lyric_time = n.attribute("begin").is_some_and(|v| {
+            let v = v.trim();
+            v.bytes().filter(|&b| b == b':').count() == 1
+                || v.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        });
+        (n.tag_name().name() == "p" && attribute(n, "key").is_some())
+            || (!explicit && (lyric_time || background(n) || auxiliary(n).is_some()))
+    }) {
+        return None;
+    }
+    // A wholly untimed document has no karaoke cues to put at zero.
+    if !doc.descendants().any(|n| {
+        matches!(n.tag_name().name(), "body" | "div" | "p" | "span")
+            && ["begin", "end", "dur"]
+                .iter()
+                .any(|key| n.attribute(*key).is_some())
+    }) {
+        return None;
+    }
+
+    fn resolve(
+        n: Node<'_, '_>,
+        origin: f64,
+        limit: f64,
+        depth: usize,
+        times: &mut HashMap<NodeId, Interval>,
+    ) -> Option<f64> {
+        if depth >= 64
+            || matches!(n.tag_name().name(), "head" | "metadata")
+            || auxiliary(n).is_some()
+        {
+            return None;
+        }
+        let begin = match n.attribute("begin") {
+            Some(raw) => origin + timestamp(raw)?,
+            None => origin,
+        };
+        if begin >= limit || begin > f32::MAX as f64 {
+            return None;
+        }
+        let end = explicit_end(n, begin, origin).map(|t| t.min(limit));
+        let child_limit = end.unwrap_or(limit);
+        let sequential = n.attribute("timeContainer") == Some("seq");
+        let mut next = begin;
+        let mut latest = None;
+        for child in n.children().filter(Node::is_element) {
+            if let Some(t) = resolve(child, next, child_limit, depth + 1, times) {
+                if sequential {
+                    next = t;
+                }
+                latest = Some(latest.map_or(t, |previous: f64| previous.max(t)));
+            }
+        }
+        if matches!(n.tag_name().name(), "p" | "span") {
+            times.insert(n.id(), Interval { begin, end });
+        }
+        // A sequence can use the final child to anchor its next sibling.
+        // Do not invent a declared line end when the file omitted one.
+        end.or(latest)
+    }
+
+    let mut times = HashMap::new();
+    resolve(root, 0., f64::INFINITY, 0, &mut times);
+    Some(times)
 }
 
 fn append_text(text: &mut String, s: &str) {
@@ -223,14 +340,15 @@ fn companions(main: &str, mut notes: Vec<Note>) -> (String, String) {
 
 struct Mark {
     offset: usize,
-    start: f32,
-    end: Option<f32>,
+    start: f64,
+    end: Option<f64>,
 }
 
 #[derive(Default)]
 struct Row {
     text: String,
     marks: Vec<Mark>,
+    interval: Option<Interval>,
 }
 
 #[derive(Default)]
@@ -244,8 +362,9 @@ impl<'a, 'input> Paragraph<'a, 'input> {
         &mut self,
         n: Node<'a, 'input>,
         depth: usize,
-        parent_begin: Option<f32>,
+        parent_begin: Option<f64>,
         mut voice: usize,
+        media: Option<&HashMap<NodeId, Interval>>,
     ) {
         if depth >= 64 {
             return;
@@ -258,23 +377,44 @@ impl<'a, 'input> Paragraph<'a, 'input> {
             self.notes.read(voice, kind, n, n);
             return;
         }
+        let interval = if let Some(times) = media
+            && matches!(n.tag_name().name(), "p" | "span")
+        {
+            // An element outside its media container has no active interval.
+            let Some(&interval) = times.get(&n.id()) else {
+                return;
+            };
+            Some(interval)
+        } else {
+            None
+        };
         // A backing voice has its own clock. Do not append its syllables to
         // the lead, which would make the sweep jump backwards on overlaps.
         let root = depth == 0 || background(n);
         if root {
             voice = self.rows.len();
-            self.rows.push((n, Row::default()));
+            self.rows.push((
+                n,
+                Row {
+                    interval,
+                    ..Row::default()
+                },
+            ));
         }
         let row = &mut self.rows[voice].1;
         let start = row.text.len();
         let count = row.marks.len();
-        let begin = match n.attribute("begin") {
-            Some(s) => timestamp(s),
-            None if root => None,
-            None => parent_begin,
+        let begin = match (interval, n.attribute("begin")) {
+            (Some(t), _) => Some(t.begin),
+            (_, Some(s)) => timestamp(s),
+            (_, None) if root => None,
+            (_, None) => parent_begin,
         };
         let span = !root && n.tag_name().name() == "span";
-        let end = begin.filter(|_| span).and_then(|t| explicit_end(n, t));
+        let end = match interval {
+            Some(t) => t.end,
+            None => begin.filter(|_| span).and_then(|t| explicit_end(n, t, 0.)),
+        };
         if span
             && let Some(t) = begin
             && (n.attribute("begin").is_some() || end.is_some())
@@ -286,12 +426,13 @@ impl<'a, 'input> Paragraph<'a, 'input> {
             });
         }
         for child in n.children() {
-            self.collect(child, depth + 1, begin, voice);
+            self.collect(child, depth + 1, begin, voice, media);
         }
         let row = &mut self.rows[voice].1;
         if row.text[start..].trim().is_empty() {
             row.marks.truncate(count);
-        } else if let Some(end) = end
+        } else if span
+            && let Some(end) = end
             && row.marks.len() > count + 1
             && let Some(last) = row.marks.last_mut()
             && end > last.start
@@ -307,15 +448,16 @@ impl Row {
     fn finish(
         mut self,
         p: Node<'_, '_>,
-        fallback: Option<(f32, Option<f32>)>,
+        fallback: Option<(f64, Option<f32>)>,
         notes: Vec<Note>,
-    ) -> Option<Line> {
+    ) -> Option<(f64, Line)> {
         self.text.truncate(self.text.trim_end().len());
         if self.text.is_empty() {
             return None;
         }
         let mut words = Vec::new();
         let mut word_ends = Vec::new();
+        let mut first_word = None;
         let mut end = self.text.len();
         for mark in self.marks.into_iter().rev() {
             if mark.offset >= end {
@@ -323,38 +465,48 @@ impl Row {
             }
             let word = self.text[mark.offset..end].trim_start_matches(' ');
             if !word.is_empty() {
-                words.push((mark.start, word.to_owned()));
-                word_ends.push(mark.end);
+                first_word = Some(mark.start);
+                words.push((mark.start as f32, word.to_owned()));
+                word_ends.push(playback_end(mark.start, mark.end));
                 end -= word.len();
             }
         }
-        let time = p
-            .attribute("begin")
-            .and_then(timestamp)
-            .or_else(|| words.last().map(|w| w.0))
-            .or_else(|| fallback.map(|(start, _)| start))?;
+        let time = match p.attribute("begin") {
+            Some(s) => self.interval.map(|t| t.begin).or_else(|| timestamp(s)),
+            None => None,
+        }
+        .or(first_word)
+        .or_else(|| self.interval.map(|t| t.begin))
+        .or_else(|| fallback.map(|(start, _)| start))?;
         if end > 0 && !words.is_empty() {
-            words.push((time, self.text[..end].to_owned()));
+            words.push((time as f32, self.text[..end].to_owned()));
             word_ends.push(None);
         }
         words.reverse();
         word_ends.reverse();
         let (translation, romanization) = companions(&self.text, notes);
-        let end = explicit_end(p, time).or_else(|| {
+        let end = match self.interval {
+            Some(t) => t.end,
+            None => explicit_end(p, time, 0.),
+        };
+        let end = playback_end(time, end).or_else(|| {
             // Only an untimed backing part needs the containing line's end.
             fallback
                 .and_then(|(_, end)| end)
-                .filter(|&t| words.is_empty() && t > time)
+                .filter(|&t| words.is_empty() && t > time as f32)
         });
-        Some(Line {
+        Some((
             time,
-            end,
-            text: self.text,
-            words,
-            word_ends,
-            translation,
-            romanization,
-        })
+            Line {
+                time: time as f32,
+                end,
+                text: self.text,
+                words,
+                word_ends,
+                translation,
+                romanization,
+            },
+        ))
     }
 }
 
@@ -372,6 +524,7 @@ pub fn parse(s: &str) -> Vec<Line> {
     };
     let mut lines = Vec::new();
     let mut linked = metadata(&doc);
+    let media = media_clock(&doc);
     for p in doc.descendants().filter(|n| n.tag_name().name() == "p") {
         if p.ancestors().skip(1).take(64).enumerate().any(|(i, n)| {
             i == 63
@@ -381,7 +534,7 @@ pub fn parse(s: &str) -> Vec<Line> {
             continue;
         }
         let mut paragraph = Paragraph::default();
-        paragraph.collect(p, 0, None, 0);
+        paragraph.collect(p, 0, None, 0, media.as_ref());
         if paragraph
             .rows
             .iter()
@@ -405,16 +558,23 @@ pub fn parse(s: &str) -> Vec<Line> {
             if i == 0 {
                 // A paragraph may contain only a backing part. Its own
                 // begin/end can still anchor a completely untimed child.
-                fallback = line.as_ref().map(|l| (l.time, l.end)).or_else(|| {
-                    let time = p.attribute("begin").and_then(timestamp)?;
-                    Some((time, explicit_end(p, time)))
-                });
+                fallback = line
+                    .as_ref()
+                    .map(|(time, l)| (*time, l.end))
+                    .or_else(|| {
+                        let t = media.as_ref()?.get(&p.id())?;
+                        Some((t.begin, playback_end(t.begin, t.end)))
+                    })
+                    .or_else(|| {
+                        let time = p.attribute("begin").and_then(timestamp)?;
+                        Some((time, playback_end(time, explicit_end(p, time, 0.))))
+                    });
             }
             lines.extend(line);
         }
     }
-    lines.sort_by(|a, b| a.time.total_cmp(&b.time));
-    lines
+    lines.sort_by(|a, b| a.0.total_cmp(&b.0));
+    lines.into_iter().map(|(_, line)| line).collect()
 }
 
 #[cfg(test)]
@@ -459,6 +619,110 @@ mod tests {
         assert_eq!(first.word_ends, [Some(2.), Some(3.25)]);
         assert_eq!(first.translation, "丙丁");
         assert_eq!(first.romanization, "jia yi");
+    }
+
+    #[test]
+    fn media_offsets_follow_their_container_and_keep_overlapping_phrases() {
+        let v = parse(
+            r#"<tt xmlns="http://www.w3.org/ns/ttml">
+              <body begin="1m" dur="10s"><div begin="2s" dur="5s">
+                <p begin="500ms" end="4s">
+                  <span begin="250ms" end="1s">甲</span>
+                  <span begin="00:00:01.200" dur="900ms">乙</span>
+                  <span begin="4s">超界</span>
+                </p>
+                <p begin="3.5s" dur="6s">丙</p>
+              </div></body></tt>"#,
+        );
+        assert_eq!(v.len(), 2);
+        assert_eq!((v[0].time, v[0].end), (62.5, Some(66.)));
+        assert_eq!(v[0].text, "甲乙");
+        assert_eq!(v[0].words, [(62.75, "甲".into()), (63.7, "乙".into())]);
+        assert_eq!(v[0].word_ends, [Some(63.5), Some(64.6)]);
+        // The second phrase overlaps the first and is clipped by the div.
+        assert_eq!((v[1].time, v[1].end), (65.5, Some(67.)));
+    }
+
+    #[test]
+    fn unqualified_zero_offsets_reset_a_local_clock_but_untimed_xml_has_no_cues() {
+        let v = parse(
+            r#"<tt><body><div begin="12s"><p begin="0s" dur="2s">
+               <span begin="0ms" end="750ms">甲</span><span begin="1s" end="2s">乙</span>
+            </p></div></body></tt>"#,
+        );
+        assert_eq!((v[0].time, v[0].end), (12., Some(14.)));
+        assert_eq!(v[0].words, [(12., "甲".into()), (13., "乙".into())]);
+        assert_eq!(v[0].word_ends, [Some(12.75), Some(14.)]);
+        assert!(
+            parse(r#"<tt xmlns="http://www.w3.org/ns/ttml"><body><p>甲</p></body></tt>"#)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn sequences_advance_on_sung_intervals_and_skip_companion_clocks() {
+        let v = parse(
+            r#"<tt xmlns:m="urn:meta"><body begin="5s"><div timeContainer="seq">
+              <p dur="2s" timeContainer="seq">
+                <span dur="300ms">甲</span>
+                <span m:role="x-translation" dur="9s">壹</span>
+                <span begin="100ms" dur="400ms">乙</span>
+                <span m:role="x-roman">jia yi</span>
+              </p>
+              <p begin="500ms" end="2.5s">丙
+                <span m:role="x-bg" begin="250ms" dur="1s">
+                  <span begin="100ms" end="400ms">丁</span>
+                  <span m:role="x-translation">贰</span>
+                </span>
+              </p>
+            </div></body></tt>"#,
+        );
+        assert_eq!(v.len(), 3);
+        assert_eq!((v[0].time, v[0].end), (5., Some(7.)));
+        assert_eq!(v[0].words, [(5., "甲".into()), (5.4, "乙".into())]);
+        assert_eq!(v[0].word_ends, [Some(5.3), Some(5.8)]);
+        assert_eq!(v[0].translation, "壹");
+        assert_eq!(v[0].romanization, "jia yi");
+        assert_eq!((v[1].time, v[1].end), (7.5, Some(9.5)));
+        assert_eq!(v[1].text, "丙");
+        assert_eq!((v[2].time, v[2].end), (7.75, Some(8.75)));
+        assert_eq!(v[2].words, [(7.85, "丁".into())]);
+        assert_eq!(v[2].word_ends, [Some(8.15)]);
+        assert_eq!(v[2].translation, "贰");
+    }
+
+    #[test]
+    fn keyed_lyrics_and_short_lyric_clocks_remain_absolute_in_a_ttml_namespace() {
+        for source in [
+            r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:i="urn:key" xmlns:ttp="urn:params" ttp:timeBase="media">
+               <body><div begin="10s"><p i:key="L1" begin="11s" end="13s">
+                 <span begin="11.5s" end="12s">甲</span></p></div></body></tt>"#,
+            r#"<tt xmlns="http://www.w3.org/ns/ttml">
+               <body><div begin="00:10"><p begin="00:11" end="00:13">
+                 <span begin="11.5" end="12">甲</span></p></div></body></tt>"#,
+        ] {
+            let v = parse(source);
+            assert_eq!(v.len(), 1);
+            assert_eq!((v[0].time, v[0].end), (11., Some(13.)));
+            assert_eq!(v[0].words, [(11.5, "甲".into())]);
+            assert_eq!(v[0].word_ends, [Some(12.)]);
+        }
+    }
+
+    #[test]
+    fn durations_round_once_and_close_lyrics_sort_before_clock_rounding() {
+        let v = parse(
+            r#"<tt>
+              <p begin="16384.002s">丙</p><p begin="16384.001s">乙</p>
+              <p begin="1001ms" dur="100ms"><span begin="1.001" dur="0.1">甲</span></p>
+            </tt>"#,
+        );
+        assert_eq!(v.len(), 3);
+        assert_eq!(v[0].end, Some(1.101));
+        assert_eq!(v[0].word_ends, [Some(1.101)]);
+        assert_eq!(v[1].time, v[2].time);
+        assert_eq!(v[1].text, "乙");
+        assert_eq!(v[2].text, "丙");
     }
 
     #[test]

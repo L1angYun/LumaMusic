@@ -1,8 +1,8 @@
 use super::{
-    tests::{listener, mock, request_from, respond},
+    tests::{listener, mock, request_from, request_with_headers, respond},
     *,
 };
-use std::{sync::mpsc, thread};
+use std::{net::TcpListener, sync::mpsc, thread};
 
 fn selection() -> Song {
     Song {
@@ -21,6 +21,262 @@ fn silence(samples: u32) -> Vec<u8> {
     wav.extend(samples.to_le_bytes());
     wav.resize(44 + samples as usize, 128);
     wav
+}
+
+const CUT: usize = 70 * 1024 + 17;
+const STRONG: &str = "ETag: \"take-one\"\r\n";
+
+// Keep the original socket open until the lyrics request has been handled.
+// Any request after this point must be for the selected audio, not lyrics.
+fn interrupted_response(listener: &TcpListener, data: &[u8], tag: &str) {
+    let (mut socket, form, headers) = request_with_headers(listener, "stream");
+    assert_eq!(form["id"], "synthetic-1");
+    assert_eq!(form["format"], "raw");
+    assert_eq!(headers["accept-encoding"], "identity");
+    assert!(!headers.contains_key("range"));
+    write!(
+        socket,
+        "HTTP/1.1 200 OK\r\n{tag}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        data.len()
+    )
+    .unwrap();
+    socket.write_all(&data[..CUT]).unwrap();
+    respond(listener, "getLyricsBySongId", "200 OK", 2, b"{}");
+}
+
+fn no_more_requests(listener: TcpListener) {
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn recover_with_strong_range_or_verified_full_replay_on_the_original_reader() {
+    for (tag, partial) in [
+        (STRONG, true),
+        (STRONG, false),
+        ("ETag: W/\"weak\"\r\n", false),
+        ("", false),
+    ] {
+        let (server, listener) = listener();
+        let progress = Arc::new(Transfer::default());
+        let mut wav = silence(128 * 1024);
+        for (i, sample) in wav[44..].iter_mut().enumerate() {
+            *sample = 127 + (i % 3) as u8;
+        }
+        let data = wav.clone();
+        let http = thread::spawn(move || {
+            interrupted_response(&listener, &data, tag);
+            let (mut socket, form, headers) = request_with_headers(&listener, "stream");
+            assert_eq!(form["id"], "synthetic-1");
+            assert_eq!(form["format"], "raw");
+            if tag == STRONG {
+                assert_eq!(headers["range"], format!("bytes={CUT}-"));
+                assert_eq!(headers["if-range"], "\"take-one\"");
+            } else {
+                assert!(!headers.contains_key("range") && !headers.contains_key("if-range"));
+            }
+            let size = data.len();
+            if partial {
+                write!(socket, "HTTP/1.1 206 Partial Content\r\n{tag}Content-Range: bytes {CUT}-{}/{size}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", size - 1, size - CUT).unwrap();
+                socket.write_all(&data[CUT..]).unwrap();
+            } else {
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\n{tag}Content-Length: {size}\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+                socket.write_all(&data).unwrap();
+            }
+            listener
+        });
+        let mut playback = None;
+        let mut decoded = vec![0; 512];
+        server
+            .for_transfer(progress.clone())
+            .fetch_progressive(&selection(), |mut reader, ext| {
+                assert_eq!(ext, "wav");
+                assert!(reader.ready_bytes() <= CUT as u64);
+                reader.read_exact(&mut decoded).unwrap();
+                playback = Some(reader);
+            })
+            .unwrap();
+        playback.unwrap().read_to_end(&mut decoded).unwrap();
+        assert_eq!(decoded, wav);
+        assert_eq!(
+            progress.snapshot(),
+            (wav.len() as u64, Some(wav.len() as u64))
+        );
+        no_more_requests(http.join().unwrap());
+    }
+}
+
+#[test]
+fn a_second_interruption_resumes_after_the_new_bytes_not_the_replayed_prefix() {
+    let (server, listener) = listener();
+    let progress = Arc::new(Transfer::default());
+    let wav = silence(128 * 1024);
+    let size = wav.len();
+    let data = wav.clone();
+    let http = thread::spawn(move || {
+        // No declared length. Omit the final chunk to interrupt this response.
+        let (mut first, _) = request_from(&listener, "stream");
+        write!(
+            first,
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{CUT:x}\r\n"
+        )
+        .unwrap();
+        first.write_all(&data[..CUT]).unwrap();
+        first.write_all(b"\r\n").unwrap();
+        respond(&listener, "getLyricsBySongId", "200 OK", 2, b"{}");
+        drop(first);
+
+        let next = CUT + 7523;
+        let (mut second, _, headers) = request_with_headers(&listener, "stream");
+        assert!(!headers.contains_key("range"));
+        write!(
+            second,
+            "HTTP/1.1 200 OK\r\n{STRONG}Content-Length: {size}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        second.write_all(&data[..next]).unwrap();
+        drop(second);
+
+        let (mut last, _, headers) = request_with_headers(&listener, "stream");
+        assert_eq!(headers["range"], format!("bytes={next}-"));
+        assert_eq!(headers["if-range"], "\"take-one\"");
+        write!(last, "HTTP/1.1 206 Partial Content\r\n{STRONG}Content-Range: bytes {next}-{}/{size}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", size - 1, size - next).unwrap();
+        last.write_all(&data[next..]).unwrap();
+        listener
+    });
+    let mut playback = None;
+    server
+        .for_transfer(progress.clone())
+        .fetch_progressive(&selection(), |reader, _| {
+            assert_eq!(reader.len_hint(), None);
+            playback = Some(reader);
+        })
+        .unwrap();
+    let mut data = Vec::new();
+    let mut reader = playback.unwrap();
+    reader.read_to_end(&mut data).unwrap();
+    assert_eq!(data, wav);
+    assert_eq!(reader.len_hint(), Some(size as u64));
+    assert_eq!(progress.snapshot(), (size as u64, Some(size as u64)));
+    no_more_requests(http.join().unwrap());
+}
+
+#[test]
+fn invalid_resumes_never_publish_unverified_bytes_or_try_again() {
+    let data = silence(128 * 1024);
+    let size = data.len();
+    let valid = format!("Content-Range: bytes {CUT}-{}/{size}\r\n", size - 1);
+    for (status, headers, length, expected) in [
+        ("200 OK", String::new(), size, CHANGED),
+        ("200 OK", String::new(), size + 1, CHANGED),
+        (
+            "206 Partial Content",
+            format!("{STRONG}Content-Range: bytes 0-{}/{size}\r\n", size - 1),
+            size - CUT,
+            BAD_RANGE,
+        ),
+        (
+            "206 Partial Content",
+            format!("{STRONG}{valid}"),
+            size - CUT - 1,
+            BAD_RANGE,
+        ),
+        (
+            "206 Partial Content",
+            format!("ETag: \"take-two\"\r\n{valid}"),
+            size - CUT,
+            CHANGED,
+        ),
+        ("206 Partial Content", valid.clone(), size - CUT, CHANGED),
+        ("403 Forbidden", String::new(), 0, AUTH_ERROR),
+        (
+            "307 Temporary Redirect",
+            "Location: /other\r\n".to_owned(),
+            0,
+            "重定向",
+        ),
+        ("200 OK", String::new(), MAX_AUDIO as usize + 1, TOO_LARGE),
+    ] {
+        let (server, listener) = listener();
+        let progress = Arc::new(Transfer::default());
+        let mut payload = data.clone();
+        let http = thread::spawn(move || {
+            interrupted_response(&listener, &payload, STRONG);
+            let (mut socket, _) = request_from(&listener, "stream");
+            write!(socket, "HTTP/1.1 {status}\r\n{headers}Content-Length: {length}\r\nConnection: close\r\n\r\n").unwrap();
+            if status == "200 OK" && length == size {
+                // Only the last cached byte differs, well past the first block.
+                payload[CUT - 1] ^= 1;
+                socket.write_all(&payload[..CUT]).unwrap();
+            }
+            listener
+        });
+        let mut playback = None;
+        let error = server
+            .for_transfer(progress.clone())
+            .fetch_progressive(&selection(), |reader, _| playback = Some(reader))
+            .unwrap_err();
+        assert!(error.contains(expected), "{status}: {error}");
+        assert_eq!(progress.snapshot(), (CUT as u64, Some(size as u64)));
+        let reader = playback.unwrap();
+        assert_eq!(reader.ready_bytes(), CUT as u64);
+        assert!(reader.error().is_some());
+        no_more_requests(http.join().unwrap());
+    }
+}
+
+#[test]
+fn refusals_and_error_documents_are_terminal_before_playback() {
+    for (response, message) in [
+        ("401 Unauthorized", AUTH_ERROR),
+        ("429 Too Many Requests", "429"),
+        ("503 Service Unavailable\r\nRetry-After: 120", "503"),
+        ("200 OK\r\nContent-Type: application/json", "播放权限"),
+        ("206 Partial Content", BAD_RANGE),
+        ("200 OK\r\nContent-Encoding: gzip", "原始音频"),
+    ] {
+        let (server, listener) = listener();
+        let http = thread::spawn(move || {
+            respond(&listener, "stream", response, 64, &[]);
+            listener
+        });
+        let error = server
+            .fetch_progressive(&selection(), |_, _| panic!("unexpected hand-off"))
+            .unwrap_err();
+        assert!(error.contains(message), "{response}: {error}");
+        no_more_requests(http.join().unwrap());
+    }
+}
+
+#[test]
+fn initial_failures_and_a_short_body_share_a_single_retry_budget() {
+    let (server, listener) = listener();
+    let progress = Arc::new(Transfer::default());
+    let http = thread::spawn(move || {
+        respond(&listener, "stream", "503 Service Unavailable", 0, &[]);
+        respond(&listener, "stream", "200 OK", 128 * 1024 + 44, b"RIFF");
+        interrupted_response(&listener, &silence(128 * 1024), "");
+        listener
+    });
+    let mut playback = None;
+    let error = server
+        .for_transfer(progress.clone())
+        .fetch_progressive(&selection(), |reader, _| playback = Some(reader))
+        .unwrap_err();
+    assert_eq!(error, INCOMPLETE);
+    assert_eq!(progress.snapshot().0, CUT as u64);
+    assert_eq!(
+        playback.unwrap().error().unwrap().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+    no_more_requests(http.join().unwrap());
 }
 
 #[test]
@@ -138,7 +394,6 @@ fn short_audio_is_playable_and_invalid_responses_never_reach_the_decoder() {
         (MAX_AUDIO + 1, Vec::new()),
         (16, b"RIFF1234WAVEabcd".to_vec()),
         (19, b"<html>denied</html>".to_vec()),
-        (32, b"RIFF1234WAVEabcd".to_vec()),
     ] {
         let (server, http) = mock("stream", "200 OK", size, body);
         let error = server
@@ -193,34 +448,37 @@ fn short_m4a_with_a_trailing_index_keeps_the_initial_playback_position() {
 }
 
 #[test]
-fn interrupted_stream_is_an_error_for_both_worker_and_reader() {
-    for cancel in [false, true] {
-        let data = silence(64 * 1024);
-        let size = data.len() as u64 + 1024;
-        let (server, http) = mock("stream", "200 OK", size, data);
-        let progress = Arc::new(Transfer::default());
-        let mut started = None;
-        let error = server
-            .for_transfer(progress.clone())
-            .fetch_progressive(&selection(), |reader, _| {
-                started = Some(reader);
-                if cancel {
-                    progress.cancel();
-                }
-            })
-            .unwrap_err();
-        assert_eq!(error, if cancel { CANCELLED } else { INCOMPLETE });
-        let failure = started.unwrap().read_to_end(&mut Vec::new()).unwrap_err();
-        assert_eq!(
-            failure.kind(),
-            if cancel {
-                io::ErrorKind::ConnectionAborted
-            } else {
-                io::ErrorKind::UnexpectedEof
-            }
-        );
-        http.join().unwrap();
-    }
+fn cancelling_a_selection_during_prefix_verification_cannot_append_or_retry() {
+    let (server, listener) = listener();
+    let progress = Arc::new(Transfer::default());
+    let cancel = progress.clone();
+    let http = thread::spawn(move || {
+        let wav = silence(128 * 1024);
+        interrupted_response(&listener, &wav, "");
+        let (mut socket, _) = request_from(&listener, "stream");
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            wav.len()
+        )
+        .unwrap();
+        socket.write_all(&wav[..1024]).unwrap();
+        cancel.cancel();
+        let _ = socket.write_all(&wav[1024..]);
+        listener
+    });
+    let mut started = None;
+    let error = server
+        .for_transfer(progress.clone())
+        .fetch_progressive(&selection(), |reader, _| started = Some(reader))
+        .unwrap_err();
+    assert_eq!(error, CANCELLED);
+    assert_eq!(progress.snapshot().0, CUT as u64);
+    assert_eq!(
+        started.unwrap().error().unwrap().kind(),
+        io::ErrorKind::ConnectionAborted
+    );
+    no_more_requests(http.join().unwrap());
 }
 
 #[test]
@@ -233,17 +491,24 @@ fn stalled_audio_is_reported_as_a_timeout_and_wakes_the_decoder() {
         .into();
     let (release, wait) = mpsc::channel();
     let http = thread::spawn(move || {
-        let (mut socket, _) = request_from(&listener, "stream");
         let wav = silence(128 * 1024);
-        write!(
-            socket,
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            wav.len()
-        )
-        .unwrap();
-        socket.write_all(&wav[..64 * 1024]).unwrap();
-        respond(&listener, "getLyricsBySongId", "200 OK", 2, b"{}");
+        let mut sockets = Vec::new();
+        for attempt in 0..=RETRY_DELAYS.len() {
+            let (mut socket, _) = request_from(&listener, "stream");
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                wav.len()
+            )
+            .unwrap();
+            socket.write_all(&wav[..64 * 1024]).unwrap();
+            if attempt == 0 {
+                respond(&listener, "getLyricsBySongId", "200 OK", 2, b"{}");
+            }
+            sockets.push(socket);
+        }
         wait.recv_timeout(Duration::from_secs(3)).unwrap();
+        no_more_requests(listener);
     });
     let mut started = None;
     let error = server

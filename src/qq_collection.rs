@@ -1,4 +1,4 @@
-//! Keep QQ metadata and the local playback queue separate so unresolved rows survive.
+//! Keep QQ source rows separate from the playable local and server recordings.
 use super::*;
 use crate::library::{QqBinding, QqBindingStatus};
 use crate::qq::{MatchKind, RowMatch};
@@ -27,6 +27,7 @@ impl Entry {
         match self.binding {
             QqBindingStatus::Auto => self.automatic.kind.label(),
             QqBindingStatus::Manual(_) => "手动绑定",
+            QqBindingStatus::Server => "服务器版",
             QqBindingStatus::Missing => "文件失效",
             QqBindingStatus::Disabled => "已停用",
         }
@@ -39,6 +40,7 @@ impl Entry {
                 let t = &tracks[i];
                 format!("已绑定《{}》 · {} · {}", t.title, t.artist, t.album)
             }
+            QqBindingStatus::Server => "已手选个人服务器版本，绑定本地文件会替换这次选择。".into(),
             QqBindingStatus::Missing => {
                 "原来绑定的文件不在曲库中或无法读取，请重新选择版本。".into()
             }
@@ -64,7 +66,10 @@ impl Undo {
 
 enum RowAction {
     Forward(Action),
+    Play(usize),
     Choose(usize),
+    ChooseServer(usize),
+    RestoreServers,
     Bind(usize, QqBinding),
 }
 
@@ -72,7 +77,12 @@ enum RowAction {
 pub(super) struct Collection {
     index: usize,
     entries: Vec<Entry>,
+    // Local-only order is also the order used to save a separate local playlist.
     ready: Vec<usize>,
+    // Here None means a verified server recording. Unresolved rows are omitted.
+    playable: Vec<(usize, Option<usize>)>,
+    server_versions: Arc<HashSet<ServerBinding>>,
+    waiting_servers: usize,
     pending: Vec<usize>,
     pending_only: bool,
     stamp: Option<(usize, usize, usize)>,
@@ -90,8 +100,50 @@ impl Collection {
         self.stamp = None;
         self.entries.clear();
         self.ready.clear();
+        self.playable.clear();
+        self.waiting_servers = 0;
         self.pending.clear();
         self.dialog = None;
+    }
+
+    pub(super) fn server_ready(&mut self, versions: &Arc<HashSet<ServerBinding>>) {
+        // The resolver publishes a new snapshot only when availability changes.
+        if !Arc::ptr_eq(&self.server_versions, versions) {
+            self.server_versions = Arc::clone(versions);
+            self.invalidate();
+        }
+    }
+
+    fn server_row<'a>(&self, list: &'a QqList, row: usize) -> Option<ServerRow<'a>> {
+        let binding = list.server_binding(row)?;
+        Some(ServerRow {
+            binding,
+            online: self.server_versions.contains(binding),
+        })
+    }
+
+    fn has_servers(&self) -> bool {
+        self.waiting_servers > 0 || self.playable.len() > self.ready.len()
+    }
+
+    fn queue(&self, row: Option<usize>) -> Option<Action> {
+        let slot = match row {
+            Some(row) => self.playable.binary_search_by_key(&row, |&(i, _)| i).ok()?,
+            None if self.playable.is_empty() => return None,
+            None => 0,
+        };
+        if self.has_servers() {
+            Some(Action::MixedQueue {
+                list: self.index,
+                row,
+                playable: self.playable.clone(),
+            })
+        } else {
+            Some(Action::Queue {
+                slot,
+                tracks: self.ready.clone(),
+            })
+        }
     }
     pub fn select(&mut self, i: usize) {
         self.invalidate();
@@ -108,17 +160,45 @@ impl Collection {
             return;
         }
         self.dialog = None;
+        // A stale local index can outlive a moved file. Keep the original
+        // match for correction, but do not enqueue it or substitute a cover.
+        let mut available = std::collections::HashMap::new();
         self.entries = crate::qq::match_rows(&list.songs, tracks)
             .into_iter()
             .zip(list.binding_statuses(tracks))
-            .map(|(automatic, binding)| Entry { automatic, binding })
+            .map(|(automatic, mut binding)| {
+                if binding == QqBindingStatus::Auto
+                    && let Some(index) = automatic.track
+                    && !*available
+                        .entry(index)
+                        .or_insert_with(|| tracks[index].path.is_file())
+                {
+                    binding = QqBindingStatus::Missing;
+                }
+                Entry { automatic, binding }
+            })
             .collect();
         self.ready.clear();
+        self.playable.clear();
+        self.waiting_servers = 0;
         self.pending.clear();
         for (row, entry) in self.entries.iter().enumerate() {
             if let Some(track) = entry.track() {
                 self.ready.push(track);
-            } else if entry.binding != QqBindingStatus::Disabled {
+                self.playable.push((row, Some(track)));
+                continue;
+            }
+            if entry.binding == QqBindingStatus::Server {
+                if self
+                    .server_row(list, row)
+                    .is_some_and(|server| server.online)
+                {
+                    self.playable.push((row, None));
+                    continue;
+                }
+                self.waiting_servers += 1;
+            }
+            if entry.binding != QqBindingStatus::Disabled {
                 self.pending.push(row);
             }
         }
@@ -132,20 +212,29 @@ impl Collection {
         self.stamp = Some(stamp);
     }
 
-    fn bind(&mut self, list: &QqList, row: usize, choice: QqBinding) -> Option<Action> {
-        let source = list.songs.get(row)?;
+    /// Called with the original row before the app applies a server selection.
+    pub(super) fn remember_binding(&mut self, list: &QqList, row: usize, applied: QqBinding) {
+        let Some(source) = list.songs.get(row) else {
+            return;
+        };
         let previous = list.binding(row);
         // Re-check a formerly missing file even if the user chose the same path.
         self.stamp = None;
-        if previous == choice {
+        if previous != applied {
+            self.undo = Some(Undo {
+                row,
+                source: source.clone(),
+                previous,
+                applied,
+            });
+        }
+    }
+
+    fn bind(&mut self, list: &QqList, row: usize, choice: QqBinding) -> Option<Action> {
+        self.remember_binding(list, row, choice.clone());
+        if row >= list.songs.len() || list.binding(row) == choice {
             return None;
         }
-        self.undo = Some(Undo {
-            row,
-            source: source.clone(),
-            previous,
-            applied: choice.clone(),
-        });
         Some(Action::Bind {
             list: self.index,
             row,
@@ -253,7 +342,7 @@ impl Collection {
             return Some(Action::Export(self.index));
         }
         let end = r.right();
-        let n = self.ready.len();
+        let n = self.playable.len();
         if self.confirm {
             label(ui, end - 300., y + 17., "移除此歌单？", 14., 1, FG, 115.);
             if pill(ui, rect(end - 176., y, 78., 34.), None, "取消", false) {
@@ -265,37 +354,41 @@ impl Collection {
                 return Some(Action::Remove(i));
             }
         } else {
-            if !self.ready.is_empty() {
-                if pill(
+            let play_x = end - if self.ready.is_empty() { 191. } else { 310. };
+            if n > 0
+                && pill(
                     ui,
-                    rect(end - 310., y, 112., 34.),
+                    rect(play_x, y, 112., 34.),
                     Some(S::PlayFill),
                     "播放匹配",
                     true,
-                ) {
-                    return Some(Action::Queue {
-                        slot: 0,
-                        tracks: self.ready.clone(),
-                    });
-                }
-                if pill(
+                )
+            {
+                return self.queue(None);
+            }
+            if !self.ready.is_empty()
+                && pill(
                     ui,
                     rect(end - 189., y, 110., 34.),
                     None,
-                    "存本地歌单",
+                    if self.has_servers() {
+                        "仅存本地版"
+                    } else {
+                        "存本地歌单"
+                    },
                     false,
-                ) {
-                    let paths = self
-                        .ready
-                        .iter()
-                        .filter_map(|&i| tracks.get(i))
-                        .map(|t| t.path.clone())
-                        .collect();
-                    return Some(Action::Local(crate::library::Playlist {
-                        name: list.name.clone(),
-                        paths,
-                    }));
-                }
+                )
+            {
+                let paths = self
+                    .ready
+                    .iter()
+                    .filter_map(|&i| tracks.get(i))
+                    .map(|t| t.path.clone())
+                    .collect();
+                return Some(Action::Local(crate::library::Playlist {
+                    name: list.name.clone(),
+                    paths,
+                }));
             }
             if pill(ui, rect(end - 70., y, 70., 34.), None, "移除", false) {
                 self.confirm = true;
@@ -385,7 +478,36 @@ impl Collection {
             }
             label(ui, x, y + 69., compact, 13., 0, DIM, available);
         }
-        let table = rect(x, y + 85., r.width(), r.height() - 85.);
+        let mut table_top = y + 85.;
+        if self.waiting_servers > 0 {
+            let line = table_top + 12.;
+            draw(ui, x + 11., line, 18., S::Cloud, ACC);
+            label(
+                ui,
+                x + 29.,
+                line,
+                format!(
+                    "{} 首手选版本尚未重连，请连接原服务器后复核。",
+                    self.waiting_servers
+                ),
+                13.,
+                0,
+                DIM,
+                r.width() - 184.,
+            );
+            if pill(
+                ui,
+                rect(end - 144., line - 15., 144., 30.),
+                Some(S::Refresh),
+                "找回服务器版本",
+                n == 0,
+            ) {
+                self.confirm = false;
+                return Some(Action::RestoreServers(self.index));
+            }
+            table_top += 37.;
+        }
+        let table = rect(x, table_top, r.width(), r.bottom() - table_top);
         let reset = std::mem::take(&mut self.scroll);
         let count = if self.pending_only {
             pending
@@ -426,17 +548,27 @@ impl Collection {
                     36.,
                 );
                 let body = Rect::from_min_max(row.min, pos2(menu.left() - 2., row.bottom()));
-                let action = binding_menu(ui, row, menu, entry, tracks, i);
+                let server = self.server_row(list, i);
+                let action = binding_menu(ui, row, menu, entry, tracks, i, server);
                 let h = Hit {
+                    album_mid: String::new(),
                     numeric_id: None,
                     mid: s.mid.clone(),
                     title: s.title.clone(),
                     artist: s.artist.clone(),
                     album: s.album.clone(),
                 };
-                let forward = result_row(ui, body, &h, i, entry.track(), 0).map(|a| {
-                    RowAction::Forward(a.in_queue(i, self.entries.iter().map(Entry::track)))
-                });
+                let forward = if let Some(server) = server {
+                    server.show(ui, body, &h, i, &list.songs)
+                } else {
+                    result_row(ui, body, &h, i, entry.track(), ResultKind::Song, || {
+                        list.songs.clone()
+                    })
+                    .map(|a| match a {
+                        Action::Play(_) => RowAction::Play(i),
+                        other => RowAction::Forward(other),
+                    })
+                };
                 action.or(forward)
             },
         );
@@ -445,6 +577,14 @@ impl Collection {
         }
         match clicked {
             Some(RowAction::Forward(action)) => return Some(action),
+            Some(RowAction::Play(row)) => return self.queue(Some(row)),
+            Some(RowAction::ChooseServer(row)) => {
+                return Some(Action::ChooseServer {
+                    list: self.index,
+                    row,
+                });
+            }
+            Some(RowAction::RestoreServers) => return Some(Action::RestoreServers(self.index)),
             Some(RowAction::Bind(row, choice)) => return self.bind(list, row, choice),
             Some(RowAction::Choose(row)) => {
                 self.dialog = Some(correction::Dialog::new(
@@ -496,6 +636,203 @@ fn export_button(ui: &mut Ui, area: Rect, partial: bool) -> bool {
     button.clicked()
 }
 
+#[derive(Clone, Copy)]
+struct ServerRow<'a> {
+    binding: &'a ServerBinding,
+    online: bool,
+}
+
+impl ServerRow<'_> {
+    fn reason(self) -> String {
+        let b = self.binding;
+        let mut text = if self.online {
+            String::new()
+        } else {
+            "本次连接还未核实这首录音。请连接原服务器后找回，不会自动改用同名文件。\n".into()
+        };
+        text.push_str(&format!("已手选个人服务器版本《{}》", b.title));
+        for tag in [&b.artist, &b.album] {
+            if !tag.trim().is_empty() {
+                text.push_str(" · ");
+                text.push_str(tag);
+            }
+        }
+        if b.duration_ms != 0 {
+            text.push_str(" · ");
+            text.push_str(&clock_text(b.duration_ms as f32 / 1000.));
+        }
+        text
+    }
+
+    // A server recording has no local index. Keep its play and lyric targets
+    // separate so an exact local namesake cannot receive a server row's actions.
+    fn show(
+        self,
+        ui: &mut Ui,
+        r: Rect,
+        item: &Hit,
+        row: usize,
+        songs: &[QqSong],
+    ) -> Option<RowAction> {
+        let y = r.center().y;
+        let narrow = r.width() < 700.;
+        let compact = r.width() < 480.;
+        let link_width = if narrow { 44. } else { 110. };
+        let link = rect(r.right() - link_width, y - 18., link_width - 6., 36.);
+        let play = rect(link.left() - 106., y - 18., 102., 36.);
+        let lyric_width = if narrow { 36. } else { 64. };
+        let lyric = rect(play.left() - lyric_width - 6., y - 18., lyric_width, 36.);
+        let title = Rect::from_min_max(r.min, pos2(lyric.left(), r.bottom()));
+        let content = if self.online {
+            hit(ui, title, ("qq-server-title", row))
+        } else {
+            ui.interact(
+                title,
+                ui.make_persistent_id(("qq-server-title", row)),
+                Sense::hover(),
+            )
+        }
+        .on_hover_text(format!(
+            "{} · {}\n{}",
+            item.title,
+            item.artist,
+            self.reason()
+        ));
+        let button = hit(ui, play, ("qq-server-play", row)).on_hover_text(if self.online {
+            "从这首歌开始播放匹配的本地和服务器版本"
+        } else {
+            "复核歌单里尚未重连的服务器版本"
+        });
+        if content.hovered() || content.has_focus() || button.hovered() || button.has_focus() {
+            ui.painter().rect_filled(r, 12., pale(12));
+        }
+        if !compact {
+            txt(
+                ui,
+                pos2(r.left() + 22., y),
+                Align2::CENTER_CENTER,
+                format!("{:02}", row + 1),
+                13.,
+                0,
+                QUIET,
+                36.,
+            );
+        }
+        let x = r.left() + if compact { 10. } else { 52. };
+        let album = r.width() >= 772. && !self.binding.album.is_empty();
+        let end = if album {
+            r.left() + r.width() * 0.46
+        } else {
+            title.right()
+        };
+        label(ui, x, y - 11., &item.title, 16., 1, FG, end - x - 12.);
+        let b = self.binding;
+        let subtitle = if b.artist.is_empty() {
+            format!("手选 · {}", b.title)
+        } else {
+            format!("手选 · {} · {}", b.artist, b.title)
+        };
+        label(ui, x, y + 12., subtitle, 13., 0, DIM, end - x - 12.);
+        if album {
+            label(
+                ui,
+                end + 4.,
+                y,
+                &b.album,
+                14.,
+                0,
+                DIM,
+                title.right() - end - 18.,
+            );
+        }
+        draw(
+            ui,
+            play.left() + 13.,
+            y,
+            16.,
+            if self.online { S::PlayFill } else { S::Refresh },
+            ACC,
+        );
+        label(
+            ui,
+            play.left() + 26.,
+            y,
+            if self.online {
+                "服务器播放"
+            } else {
+                "找回版本"
+            },
+            14.,
+            1,
+            ACC,
+            74.,
+        );
+        if self.online && (content.clicked() || button.clicked()) {
+            return Some(RowAction::Play(row));
+        }
+        if !self.online && button.clicked() {
+            return Some(RowAction::RestoreServers);
+        }
+        let lyrics =
+            hit(ui, lyric, ("qq-server-lyrics", row)).on_hover_text("按原歌单中的歌曲信息查找歌词");
+        let tint = if lyrics.hovered() || lyrics.has_focus() {
+            ACC
+        } else {
+            DIM
+        };
+        if narrow {
+            draw(ui, lyric.center().x, y, 18., S::QuotationMarks, tint);
+        } else {
+            txt(
+                ui,
+                lyric.center(),
+                Align2::CENTER_CENTER,
+                "找歌词",
+                14.,
+                0,
+                tint,
+                lyric.width(),
+            );
+        }
+        if lyrics.clicked() {
+            return Some(RowAction::Forward(Action::Lyrics(item.clone(), None)));
+        }
+        let search = item.mid.is_empty();
+        let qq = hit(ui, link, ("qq-server-online", row)).on_hover_text(if search {
+            "在 QQ 音乐搜索"
+        } else {
+            "从这首歌开始播放 QQ 音乐"
+        });
+        let tint = if qq.hovered() || qq.has_focus() {
+            ACC
+        } else {
+            DIM
+        };
+        if !narrow {
+            label(
+                ui,
+                link.left() + 6.,
+                y,
+                if search { "搜索歌曲" } else { "QQ 播放" },
+                14.,
+                0,
+                tint,
+                64.,
+            );
+        }
+        draw(
+            ui,
+            link.right() - 18.,
+            y,
+            18.,
+            if search { S::Search } else { S::PlayFill },
+            tint,
+        );
+        qq.clicked()
+            .then(|| RowAction::Forward(online_song(item, row, || songs.to_vec())))
+    }
+}
+
 fn binding_menu(
     ui: &mut Ui,
     bounds: Rect,
@@ -503,10 +840,13 @@ fn binding_menu(
     entry: &Entry,
     tracks: &[Track],
     row: usize,
+    server: Option<ServerRow<'_>>,
 ) -> Option<RowAction> {
-    let reason = entry.reason(tracks);
+    let waiting = server.is_some_and(|s| !s.online);
+    let status = if waiting { "待重连" } else { entry.status() };
+    let reason = server.map_or_else(|| entry.reason(tracks), ServerRow::reason);
     let button = hit(ui, area, ("qq-version", row))
-        .on_hover_text(format!("{} · {reason}\n点击更正版本", entry.status()));
+        .on_hover_text(format!("{status} · {reason}\n点击更正版本"));
     let popup = Popup::menu(&button);
     if ui.rect_contains_pointer(bounds) && ui.input(|i| i.pointer.secondary_clicked()) {
         Popup::open_id(ui.ctx(), popup.get_id());
@@ -514,7 +854,7 @@ fn binding_menu(
     let focus = button.hovered() || button.has_focus() || popup.is_open();
     let tint = match entry.binding {
         QqBindingStatus::Missing => HEART,
-        QqBindingStatus::Manual(_) => ACC,
+        QqBindingStatus::Manual(_) | QqBindingStatus::Server => ACC,
         QqBindingStatus::Auto
             if matches!(
                 entry.automatic.kind,
@@ -531,7 +871,7 @@ fn binding_menu(
     }
     let y = area.center().y;
     if area.width() > 50. {
-        label(ui, area.left() + 10., y, entry.status(), 14., 1, tint, 64.);
+        label(ui, area.left() + 10., y, status, 14., 1, tint, 64.);
         draw(ui, area.right() - 18., y, 13., S::ExpandList, tint);
     } else {
         draw(ui, area.center().x, y, 19., S::More, tint);
@@ -540,17 +880,39 @@ fn binding_menu(
     popup.show(|ui| {
         ui.set_width(242.);
         ui.label(
-            RichText::new(format!("第 {} 首 · {}", row + 1, entry.status()))
+            RichText::new(format!("第 {} 首 · {status}", row + 1))
                 .font(font(15., 1))
                 .color(FG),
         );
-        ui.add(Label::new(RichText::new(reason).font(font(13., 0)).color(DIM)).wrap());
+        let short = if reason.chars().count() > 96 {
+            format!("{}…", reason.chars().take(94).collect::<String>())
+        } else {
+            reason
+        };
+        ui.add(Label::new(RichText::new(short).font(font(13., 0)).color(DIM)).wrap());
         ui.separator();
         let manual = matches!(
             entry.binding,
-            QqBindingStatus::Manual(_) | QqBindingStatus::Missing
+            QqBindingStatus::Manual(_) | QqBindingStatus::Missing | QqBindingStatus::Server
         );
-        let choose = if manual || entry.track().is_some() {
+        if waiting && ui.button("找回服务器版本").clicked() {
+            result = Some(RowAction::RestoreServers);
+            ui.close();
+        }
+        if ui
+            .button(if server.is_some() {
+                "更换个人服务器版本…"
+            } else {
+                "绑定个人服务器版本…"
+            })
+            .clicked()
+        {
+            result = Some(RowAction::ChooseServer(row));
+            ui.close();
+        }
+        let choose = if server.is_some() {
+            "改用本地版本…"
+        } else if manual || entry.track().is_some() {
             "更换本地版本…"
         } else {
             "手动绑定本地版本…"
@@ -613,6 +975,24 @@ mod tests {
         }
     }
 
+    fn server(key: &str) -> QqBinding {
+        QqBinding::Server(edition(key))
+    }
+
+    fn edition(key: &str) -> ServerBinding {
+        ServerBinding {
+            key: key.repeat(64),
+            title: "原曲（现场）".into(),
+            artist: "甲".into(),
+            album: "巡演".into(),
+            duration_ms: 185_000,
+        }
+    }
+
+    fn available(key: &str) -> Arc<HashSet<ServerBinding>> {
+        Arc::new(HashSet::from([edition(key)]))
+    }
+
     fn apply(list: &mut QqList, action: Option<Action>) {
         let Some(Action::Bind {
             list: 0,
@@ -623,6 +1003,27 @@ mod tests {
             panic!("expected a row edit")
         };
         assert!(list.set_binding(row, choice));
+    }
+
+    #[test]
+    fn deleted_automatic_recordings_and_duplicates_stay_out_of_the_queue() {
+        let local = tempfile::NamedTempFile::new().unwrap();
+        let tracks = [track(&local)];
+        let list = QqList::new("失效".into(), vec![song(); 4]);
+        let mut view = Collection::default();
+        view.refresh(&list, &tracks);
+        assert_eq!(view.ready, [0, 0, 0, 0]);
+        local.close().unwrap();
+        view.invalidate();
+        view.refresh(&list, &tracks);
+        assert!(view.ready.is_empty() && view.playable.is_empty());
+        assert!(view.queue(None).is_none());
+        assert_eq!(view.pending, [0, 1, 2, 3]);
+        assert!(
+            view.entries
+                .iter()
+                .all(|e| e.binding == QqBindingStatus::Missing)
+        );
     }
 
     #[test]
@@ -667,8 +1068,261 @@ mod tests {
         view.refresh(&list, &tracks[1..]);
         assert_eq!(view.ready, [0, 0]);
         assert_eq!(view.pending, [1]);
+        assert!(
+            matches!(view.queue(Some(2)), Some(Action::Queue { slot: 1, tracks }) if tracks == [0, 0])
+        );
         list.songs[2].title = "新歌".into();
         assert!(view.undo(&list).is_none());
+    }
+
+    #[test]
+    fn mixed_queue_uses_source_positions_and_never_substitutes_a_local_namesake() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let tracks = [track(&file)];
+        let mut list = QqList::new("混合".into(), vec![song(); 6]);
+        list.songs.push(QqSong::default());
+        for row in [1, 3] {
+            assert!(list.set_binding(row, server("a")));
+        }
+        assert!(list.set_binding(4, server("b")));
+        assert!(list.set_binding(5, QqBinding::Disabled));
+        let mut view = Collection::default();
+        view.select(2);
+        view.refresh(&list, &tracks);
+        assert_eq!(view.ready, [0, 0]);
+        assert_eq!(view.pending, [1, 3, 4, 6]);
+        assert_eq!(view.waiting_servers, 3);
+        assert!(view.queue(Some(3)).is_none());
+        let versions = available("a");
+        view.server_ready(&versions);
+        view.refresh(&list, &tracks);
+        view.server_ready(&versions);
+        assert!(view.stamp.is_some());
+        assert_eq!(view.pending, [4, 6]);
+        assert_eq!(view.waiting_servers, 1);
+        view.pending_only = true;
+        for row in [None, Some(2), Some(3)] {
+            let Some(Action::MixedQueue {
+                list: 2,
+                row: selected,
+                playable,
+            }) = view.queue(row)
+            else {
+                panic!("expected mixed playback")
+            };
+            assert_eq!(selected, row);
+            assert_eq!(playable, [(0, Some(0)), (1, None), (2, Some(0)), (3, None)]);
+        }
+        view.server_ready(&available("b"));
+        view.refresh(&list, &tracks);
+        assert_eq!(view.playable, [(0, Some(0)), (2, Some(0)), (4, None)]);
+        assert_eq!(view.pending, [1, 3, 6]);
+        view.server_ready(&Arc::default());
+        view.refresh(&list, &tracks);
+        assert_eq!(view.playable, [(0, Some(0)), (2, Some(0))]);
+        assert!(matches!(
+            view.queue(None),
+            Some(Action::MixedQueue { row: None, .. })
+        ));
+        assert_eq!(list.binding(3), server("a"));
+    }
+
+    #[test]
+    fn reused_id_only_queues_rows_matching_the_verified_recording() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let tracks = [track(&file)];
+        let mut list = QqList::new("混合版本".into(), vec![song(); 7]);
+        let current = edition("a");
+        let mut old = current.clone();
+        old.album = "旧版".into();
+        for (row, item) in [
+            current.clone(),
+            old.clone(),
+            ServerBinding {
+                title: "同名新录".into(),
+                ..current.clone()
+            },
+            ServerBinding {
+                artist: "乙".into(),
+                ..current.clone()
+            },
+            ServerBinding {
+                duration_ms: current.duration_ms + 1,
+                ..current.clone()
+            },
+            current.clone(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(list.set_binding(row + 1, QqBinding::Server(item)));
+        }
+        let mut view = Collection::default();
+        let versions = Arc::new(HashSet::from([current]));
+        view.server_ready(&versions);
+        view.refresh(&list, &tracks);
+        assert_eq!(view.pending, [2, 3, 4, 5]);
+        assert_eq!(view.waiting_servers, 4);
+        assert!(view.queue(Some(2)).is_none());
+        assert!(
+            matches!(view.queue(None), Some(Action::MixedQueue { playable, .. })
+            if playable == [(0, Some(0)), (1, None), (6, None)])
+        );
+        view.server_ready(&Arc::clone(&versions));
+        assert!(view.stamp.is_some());
+        view.server_ready(&Arc::new(HashSet::from([old])));
+        assert!(view.stamp.is_none());
+        view.refresh(&list, &tracks);
+        assert_eq!(view.playable, [(0, Some(0)), (2, None)]);
+        assert_eq!(view.pending, [1, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn external_server_binding_and_undo_keep_the_previous_recording() {
+        let mut view = Collection::default();
+        let mut list = QqList::new("服务器".into(), vec![song(), song()]);
+        assert!(list.set_binding(0, server("a")));
+        assert!(list.set_binding(1, server("a")));
+        view.remember_binding(&list, 1, server("b"));
+        assert!(list.set_binding(1, server("b")));
+        view.invalidate();
+        view.server_ready(&available("a"));
+        view.refresh(&list, &[]);
+        assert_eq!(view.playable, [(0, None)]);
+        let undo = view.undo(&list);
+        apply(&mut list, undo);
+        assert_eq!(list.binding(1), server("a"));
+        view.refresh(&list, &[]);
+        assert!(view.ready.is_empty());
+        assert!(matches!(view.queue(Some(1)), Some(Action::MixedQueue {
+            row: Some(1), playable, ..
+        }) if playable == [(0, None), (1, None)]));
+        view.server_ready(&Arc::default());
+        view.refresh(&list, &[]);
+        assert!(view.queue(None).is_none());
+    }
+
+    #[test]
+    fn qq_play_uses_source_metadata_and_original_slot_even_in_filtered_server_rows() {
+        let source = QqSong {
+            mid: "A1".into(),
+            ..song()
+        };
+        let mut list = QqList::new("歌单".into(), vec![source.clone(), song(), source]);
+        assert!(list.set_binding(0, QqBinding::Disabled));
+        assert!(list.set_binding(2, server("a")));
+        let lists = [list];
+        let mut view = Collection::default();
+        view.server_ready(&available("a"));
+        for (occurrence, slot) in [(0, 0), (1, 2)] {
+            let action = crate::qqview::tests::click_label("QQ 播放", occurrence, |ui, r| {
+                view.show(ui, r, &[], &lists)
+            });
+            assert!(matches!(action, Action::OnlineSong { songs, slot: i }
+                if i == slot && songs == lists[0].songs));
+        }
+        view.server_ready(&Arc::default());
+        view.pending_only = true;
+        let action = crate::qqview::tests::click_label("QQ 播放", 0, |ui, r| {
+            view.show(ui, r, &[], &lists)
+        });
+        assert_eq!(view.pending, [1, 2]);
+        assert!(matches!(action, Action::OnlineSong { songs, slot: 2 } if songs == lists[0].songs));
+    }
+
+    #[test]
+    fn compact_mixed_playlist_keeps_server_actions_and_local_save_separate() {
+        let ctx = Context::default();
+        crate::design::setup(&ctx);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let tracks = [track(&file)];
+        let mut view = Collection::default();
+        view.select(1);
+        let mut list = QqList::new("混合歌单".into(), vec![song(); 3]);
+        list.partial = true;
+        list.source_id = Some(73);
+        assert!(list.set_binding(0, server("a")));
+        view.remember_binding(&list, 2, server("b"));
+        assert!(list.set_binding(2, server("b")));
+        view.server_ready(&available("a"));
+        let lists = [QqList::default(), list];
+        let mut render = |events| {
+            let mut action = None;
+            let out = ctx.run(
+                RawInput {
+                    screen_rect: Some(rect(0., 0., 884., 600.)),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        if let Some(a) =
+                            view.show(ui, rect(196., 174., 658., 310.), &tracks, &lists)
+                        {
+                            action = Some(a);
+                        }
+                    });
+                },
+            );
+            let mut labels = HashMap::new();
+            for shape in out.shapes {
+                let Shape::Text(t) = shape.shape else {
+                    continue;
+                };
+                let text = t.galley.text();
+                assert!(!text.contains(&"a".repeat(64)) && !text.contains(&"b".repeat(64)));
+                if !t.galley.elided
+                    && shape
+                        .clip_rect
+                        .expand(2.)
+                        .contains_rect(t.visual_bounding_rect())
+                {
+                    labels.insert(text.to_owned(), t.visual_bounding_rect().center());
+                }
+            }
+            (action, labels)
+        };
+        let mut click = |label: &str| {
+            let (idle, labels) = render(vec![]);
+            assert!(idle.is_none());
+            let pos = *labels
+                .get(label)
+                .unwrap_or_else(|| panic!("missing {label}: {labels:?}"));
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            render(vec![Event::PointerMoved(pos), button(true), button(false)]).0
+        };
+        for (label, expected) in [
+            ("播放匹配", None),
+            ("服务器播放", Some(0)),
+            ("本地播放", Some(1)),
+        ] {
+            assert!(
+                matches!(click(label), Some(Action::MixedQueue {list: 1, row, playable})
+                if row == expected && playable == [(0, None), (1, Some(0))])
+            );
+        }
+        assert!(
+            matches!(click("仅存本地版"), Some(Action::Local(saved)) if saved.paths == [file.path()])
+        );
+        assert!(matches!(
+            click("找回服务器版本"),
+            Some(Action::RestoreServers(1))
+        ));
+        assert!(click("待重连").is_none());
+        assert!(matches!(
+            click("更换个人服务器版本…"),
+            Some(Action::ChooseServer { list: 1, row: 2 })
+        ));
+        assert!(click(MatchKind::Exact.label()).is_none());
+        assert!(matches!(
+            click("绑定个人服务器版本…"),
+            Some(Action::ChooseServer { list: 1, row: 1 })
+        ));
     }
 
     #[test]

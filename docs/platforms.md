@@ -1,55 +1,64 @@
-# Luma Music 多端计划
+# Luma Music 0.5.0 平台支持与共享核心
 
-**0.4.0 提供 Windows x64 客户端。** 这次更新了 Windows 界面，沿用 0.3.0 的共享核心。同一份 [luma-core](../crates/luma-core/src/lib.rs) 已在 Windows 上运行测试，并交叉编译到下表中的其他目标。其余平台完成的是 Rust 库编译，尚无可安装客户端。没有在手机或 Mac 上验证出声、界面、功耗或系统媒体控制。
+**0.5.0 提供 Windows x64 桌面客户端。** macOS、Linux、Android、iPhone 和 iPad 暂无可安装版本。下表列出各平台的 Rust 构建目标和还需要在设备上验证的工作。非 Windows 目标的复测范围限于 `luma-core` 共享库。
 
-| 目标 | 已核对的 Rust 目标 | 客户端交付前还要做什么 |
+| 平台 | Rust 构建目标 | 客户端适配与验收 |
 | --- | --- | --- |
-| Windows | `x86_64-pc-windows-msvc` | 持续验证显示器、音频输出、曲库和 QQ 音乐目录功能 |
+| Windows | `x86_64-pc-windows-msvc` | 验证窗口缩放、音频输出、系统媒体控制、本地曲库、个人服务器和原生 QQ 音乐播放 |
 | macOS | `aarch64-apple-darwin` | 在 Mac 上构建应用包，适配系统目录、中文字体、媒体键、音频输出与签名 |
 | Linux | `x86_64-unknown-linux-gnu` | 验证 Wayland / X11、桌面文件选择器、音频输出、MPRIS 与发行包 |
 | Android | `aarch64-linux-android` | 接入文件选择器、音频焦点、媒体会话、前台播放服务与触屏布局 |
-| iPhone、iPad | `aarch64-apple-ios`、`aarch64-apple-ios-sim` | 在 macOS 上用 Xcode 接入音频会话、锁屏控制、文件访问和应用签名，在真机验证 |
+| iPhone 和 iPad | `aarch64-apple-ios`、`aarch64-apple-ios-sim` | 在 macOS 上用 Xcode 接入音频会话、锁屏控制、文件访问和应用签名，并在真机验证 |
 
-## 共享的部分
+## 桌面应用与共享库的分工
 
-Windows 版直接依赖核心库。核心可单独构建，不引入 miuix、egui、窗口、系统密钥存储、音频输出驱动或网络客户端。音频设备的实际输出与解码线程仍由桌面播放器负责。
+[`luma-music` 桌面应用](../Cargo.toml)用 egui 和 miuix-rs 绘制窗口与控件，负责文件选择、封面、音频解码与输出、系统媒体控制和网络请求。QQ 音乐的扫码登录、个人歌单、音质选择和播放也在桌面端实现。Windows 上可选择由当前用户的 DPAPI 保护已保存登录。
 
-- **QQ 音乐**用同一套目录字段、分享链接解析、版本匹配、单行更正和新旧歌单对比。由平台层在获得用户允许后读取歌单字节，使用 `qq::parse_export_bytes`。没有真实文件路径的媒体库可通过 `QqList::binding_statuses_with` 提供可用性判断。
-- **歌词**使用 `lyrics::parse_bytes` 统一读取 LRC、TTML 和明文 QRC。时间轴、逐字结束时间、翻译、音译和伴唱信息共用。当前客户端已支持按曲目校时，输出设备补偿需要另行适配。
-- **播放**共用重复行队列、随机顺序、续播、进度核算、定时停止和渐进式缓冲。移动端应按可用内存指定 `progressive::channel_with_limit` 的上限。
+桌面应用直接依赖 [`luma-core`](../crates/luma-core/src/lib.rs)。共享库的[依赖清单](../crates/luma-core/Cargo.toml)不包含桌面界面库、音频驱动、网络客户端或账号存储。其他平台可以复用下面的逻辑。
 
-## 今天可以在设备间带走什么
+| 共享功能 | 平台接入方式 |
+| --- | --- |
+| 歌单与曲目匹配 | 平台读取用户选择的文件，用 `qq::parse_export_bytes` 解析字节、显示名和文件类型。核心处理目录字段、分享链接、版本匹配、单行更正和歌单更新。只提供媒体标识的设备可通过 `QqList::binding_statuses_with` 判断录音是否可用。 |
+| 歌词与校时 | `lyrics::parse_bytes` 读取 LRC、TTML 和明文 QRC。核心处理逐字时间、翻译、音译和伴唱信息。平台负责显示、提供播放时钟和适配输出延迟。 |
+| 队列与缓冲 | 核心处理重复行、循环、随机、续播、进度核算和定时停止。平台为 `progressive::channel_with_limit` 指定缓冲上限，负责获取音频、解码和实际输出。 |
 
-打开「QQ 音乐 → 我的歌单」，选择歌单，点击「导出歌单」。在另一份 Luma Music 里通过「导入歌单」选择导出的 JSON。使用自行选择的传输方式，应用不会上传文件。文件名、歌单名和歌曲信息可能透露收听偏好，请按需分享。
+## 在设备之间转移歌单
 
-- 文件包含版本号、歌单名、是否只载入部分歌曲、歌曲顺序、重复行、歌名、艺人、专辑、时长和曲目标识。
-- 文件不包含音频、歌词、账号授权、来源歌单 ID、收听历史和本机文件绑定。部分歌单导出后仍标记为部分，不能直接覆盖完整版本。
+在「QQ 音乐 → 本机歌单」选择歌单，点击「导出歌单」。窄窗口中按钮显示为「导出」。自行传输 JSON 文件，再在另一份 Luma Music 中选择「导入歌单」。文件名、歌单名称和歌曲信息可能透露收听偏好，请按需分享。
+
+- 文件包含版本号、歌单名、部分载入标记、歌曲顺序、重复行、歌名、艺人、专辑、时长和曲目标识。部分歌单只导出已载入的歌曲，导入后仍保留部分标记。
+- 文件不携带音频、歌词、账号授权、来源歌单 ID、收听历史或本机文件路径。请在新设备上独立授权，保留各自的 `LumaData` 目录。
 - 原先手动绑定或停用的行在新设备上暂停自动匹配。点击「已停用」为本机选择录音，或恢复自动匹配。更新同名歌单时，本机已有且仍兼容的明确选择优先。
-- 仅支持手动导出与导入。没有后台账号同步。不同设备的文件路径、访问许可和服务端登录信息各自管理。
+- 导入和导出由用户手动发起。登录后的「我的歌单」读取账号下的歌单，本机绑定和播放进度由各设备分别管理。
 
-## 建议的交付顺序
+## 后续平台适配计划
 
-1. **桌面适配。** 让 macOS、Linux 复用桌面界面与播放器。先在真实系统上验收本地曲库、歌单往返、播放、暂停、定位和休眠恢复，再验证个人服务器及沉浸播放。Windows 版继续优先解决 QQ 音乐接入和播放稳定性。
-2. **Android。** 先打通选歌、播放、切歌、同步歌词和锁屏操作。竖屏分开设计封面和歌词页面，横屏和平板保留左右双栏。文件权限按 [Android 文档选择器](https://developer.android.com/training/data-storage/shared/documents-files) 处理，后台播放参考 [MediaSessionService](https://developer.android.com/media/media3/session/background-playback)。将业务队列作为唯一的播放顺序来源。
-3. **iPhone 和 iPad。** 核心逻辑共用，外层处理[音频会话与后台播放](https://developer.apple.com/documentation/avfaudio/avaudiosession/category-swift.struct/playback)、[远程控制](https://developer.apple.com/documentation/mediaplayer/mpremotecommandcenter) 和沙盒文件访问。iPad 优先验收横屏双栏和分屏缩放。
-4. **播放接续。** 待两端可稳定使用后再做可选同步。只在录音版本可确认时续播，保存重复歌曲所在的行和位置。找不到音源、存在多个版本或发生离线冲突时，由用户决定。新设备先独立取得音乐服务的授权。
+1. **macOS 和 Linux** 优先复用桌面界面与播放器。在真实系统上验收本地曲库、歌单往返、播放、暂停、定位和休眠恢复，再验证个人服务器、原生 QQ 音乐和沉浸播放。
+2. **Android** 优先打通选歌、播放、切歌、同步歌词和锁屏操作。竖屏分开展示封面和歌词，横屏与平板保留双栏。文件访问参考 [Android 文档选择器](https://developer.android.com/training/data-storage/shared/documents-files)，后台播放参考 [MediaSessionService](https://developer.android.com/media/media3/session/background-playback)。
+3. **iPhone 和 iPad** 由平台层处理[音频会话与后台播放](https://developer.apple.com/documentation/avfaudio/avaudiosession/category-swift.struct/playback)、[远程控制](https://developer.apple.com/documentation/mediaplayer/mpremotecommandcenter) 和沙盒文件访问。iPad 优先验收横屏双栏和分屏缩放。
+4. **跨设备续播** 留待两端都能稳定播放后评估。需要保留录音版本、重复歌曲所在的行和播放位置。找不到音源、存在多个版本或发生离线冲突时，由用户选择如何继续。
 
-QQ 音乐的个人查询、独立账号登录、完整音源、好友排行和年度回顾必须分别实测。客户端移植不会改变服务授权或统计口径。详见[授权与统计说明](qq-access.md)。
+各平台都要单独验证真实音频输出、界面、功耗和系统媒体控制。QQ 音乐的扫码确认与授权曲目播放由账号本人在自己的设备上验证，可播放范围以腾讯返回的权益和曲目授权为准。详见 [QQ 音乐授权说明](qq-access.md)。
 
 ## 复测共享库
 
-先准备对应的 [Rust 目标标准库](https://doc.rust-lang.org/rustc/platform-support.html) 和依赖缓存，随后在项目根目录执行。交叉编译只产生 Rust 库，不执行目标平台代码，也不要求连接手机。
+先准备对应的 [Rust 目标标准库](https://doc.rust-lang.org/rustc/platform-support.html)。在工作区根目录预取依赖时，Cargo 也会解析桌面应用固定的 [qm-api-rs 提交](https://github.com/YAQMC/qm-api-rs/tree/0245f09606b559005835724e3af0a83b0afe5cb1)。首次预取需要联网。使用与[桌面构建](build.md)相同的 `CARGO_HOME` 可复用缓存。
 
 ```powershell
-cargo test --release --locked -p luma-core
 $targets = @(
     "aarch64-linux-android", "x86_64-unknown-linux-gnu",
     "aarch64-apple-darwin", "aarch64-apple-ios", "aarch64-apple-ios-sim"
 )
+rustup target add @targets
+if ($LASTEXITCODE -ne 0) { throw '目标标准库安装失败' }
+cargo fetch --locked
+if ($LASTEXITCODE -ne 0) { throw '依赖预取失败' }
+cargo test --release --locked --offline -p luma-core
+if ($LASTEXITCODE -ne 0) { throw '共享库测试失败' }
 foreach ($target in $targets) {
-    cargo build --release --locked -p luma-core --target $target
+    cargo build --release --locked --offline -p luma-core --target $target
     if ($LASTEXITCODE -ne 0) { throw "编译失败 $target" }
 }
 ```
 
-完整 Windows 版本的打包、离线测试和前台诊断见[构建说明](build.md)。
+测试在当前主机上运行。循环中的交叉编译只生成对应目标的 Rust 库，不执行目标平台代码，也不生成可安装应用。Windows 桌面版的打包、公开目录检查、静音设备测试和前台诊断见[构建与验证说明](build.md)。

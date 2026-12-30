@@ -2,7 +2,7 @@
 
 use encoding_rs::{Encoding, GB18030, UTF_8, UTF_16BE, UTF_16LE};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Line {
@@ -201,29 +201,46 @@ pub fn parse_lrc(source: &str) -> Vec<Line> {
         }
         for start in times {
             let key = adjusted(start);
-            let line = timed.entry(key).or_insert_with(|| Line {
-                time: seconds(key),
-                text: text.clone(),
-                words: words
+            // Keep the original separate until all copies have been seen.
+            // A translation may precede a matching enhanced copy of the lyric.
+            let (original_start, line, notes) = timed.entry(key).or_insert_with(|| {
+                let line = Line {
+                    time: seconds(key),
+                    text: text.clone(),
+                    ..Default::default()
+                };
+                (start, line, Vec::new())
+            });
+            if line.text != text {
+                notes.push(text.clone());
+            } else if start == *original_start && line.words.is_empty() && !words.is_empty() {
+                line.words = words
                     .iter()
                     .map(|(ms, word)| (seconds(adjusted(ms + start - first)), word.clone()))
-                    .collect(),
-                ..Default::default()
-            });
-            // Retain the first line's timing and the source order of translations.
-            if line.text != text {
-                line.text.push_str(" / ");
-                line.text.push_str(&text);
-                if let Some((time, _)) = line.words.last() {
-                    line.words.push((*time, format!(" / {text}")));
-                }
+                    .collect();
             }
         }
     }
     if timed.is_empty() {
         return plain;
     }
-    timed.into_values().collect()
+    timed
+        .into_values()
+        .map(|(_, mut line, notes)| {
+            let mut seen = BTreeSet::new();
+            for text in &notes {
+                if notes.len() > 1 && !seen.insert(text) {
+                    continue;
+                }
+                line.text.push_str(" / ");
+                line.text.push_str(text);
+                if let Some((time, _)) = line.words.last() {
+                    line.words.push((*time, format!(" / {text}")));
+                }
+            }
+            line
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -281,6 +298,40 @@ mod tests {
         let plain = parse_bytes("甲\n乙".as_bytes(), "lrc").unwrap();
         assert_eq!(plain[1].time, -1.);
         assert_eq!(plain[1].text, "乙");
+    }
+
+    #[test]
+    fn enhanced_copy_fills_missing_timing_across_interleaved_translations() {
+        let lines = parse_lrc(
+            "[00:01][00:06]甲乙\n[00:01]A B\n[00:01]<00:01>A <00:01.20>B\n\
+             [00:06][00:01]<00:01>甲<00:01.50>乙\n[00:01]jia yi\n\
+             [00:01]<00:01>甲<00:01.90>乙\n[00:01]甲乙\n[offset:+100]",
+        );
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "甲乙 / A B / jia yi");
+        assert_eq!(
+            lines[0].words,
+            [
+                (0.9, "甲".into()),
+                (1.4, "乙".into()),
+                (1.4, " / A B".into()),
+                (1.4, " / jia yi".into()),
+            ]
+        );
+        assert_eq!(lines[1].text, "甲乙");
+        assert_eq!(lines[1].words, [(5.9, "甲".into()), (6.4, "乙".into())]);
+    }
+
+    #[test]
+    fn companion_or_clamped_timestamp_cannot_supply_original_timing() {
+        let lines = parse_lrc(
+            "[00:00.10]甲乙\n[00:00.20]<00:00.20>甲<00:00.70>乙\n\
+             [00:02]甲乙\n[00:02]<00:02>jia <00:02.50>yi\n[offset:+300]",
+        );
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "甲乙");
+        assert_eq!(lines[1].text, "甲乙 / jia yi");
+        assert!(lines.iter().all(|line| line.words.is_empty()));
     }
 
     #[test]

@@ -4,11 +4,12 @@ Requires Python 3.11+, git and the populated Cargo cache for the target.
 A new output directory is required. The user's installation is never traversed.
 """
 import argparse
-from hashlib import sha256
+from hashlib import sha1, sha256
 from io import BytesIO
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import subprocess
 import sys
 from time import gmtime
@@ -29,9 +30,56 @@ VISUAL_SOURCES = (
     "src/app.rs", "src/catalog.rs", "src/immersive.rs", "src/player.rs", "src/shell.rs",
     "src/scenes.rs", "src/visuals.rs", "src/dxvisuals.rs", "src/visuals.glsl", "src/visuals.wgsl",
     "src/appearance.rs", "src/glass.rs", "src/reactive.rs", "src/scene_picker.rs", "src/vinyl.rs",
-    "src/water.rs",
+    "src/water.rs", "src/window_drag.rs",
     *(f"src/scenes/{scene}.{ext}" for scene in SCENE_SHADERS for ext in ("glsl", "wgsl")),
 )
+QQ_SOURCES = (
+    "src/qq_native.rs", "src/qq_browse.rs", "src/qq_charts.rs", "src/qq_ranks.rs", "src/qq_song_menu.rs", "src/qq_transport.rs", "src/qq_catalog_native.rs", "src/qq_account.rs",
+    "src/qq_native_words.rs", "src/qq_song_words.rs", "src/qq_word_timing.rs",
+    "src/qq_catalog_port.rs", "src/qq_text_import.rs", "src/qq_format_labels.rs",
+    "src/qq_public_list.rs", "src/qq_own_library.rs",
+    "src/qq_match_dialog.rs", "src/qq_report.rs", "src/qq_report_date.rs",
+    "src/qq_search_tests.rs", "src/qqmeta.rs",
+    "src/qq_stream.rs", "src/qq_lineup.rs", "src/qq_grant.rs", "src/qq_assistant.rs",
+    "src/qq_home.rs", "src/qq_discovery.rs", "src/qq_feed.rs", "src/qq_cover.rs",
+    "src/qqview.rs", "src/qq_collection.rs", "src/qq_personal.rs", "src/qq_local_words.rs",
+)
+# New project directories, build tools and file types require an explicit
+# release decision. The pinned upstream submodule has its own layout.
+PUBLIC_FILES = {
+    ".gitignore", ".gitmodules", "Cargo.lock", *notices.FIRST_PARTY.values(),
+    "LICENSE", "PRODUCT.md", "README.md", notices.MPL_NOTICE,
+    "tools/package.py", "tools/notices.py", "tools/test_release_boundary.py",
+}
+PUBLIC_DIRECTORIES = {
+    "src": {".rs", ".glsl", ".wgsl"},
+    "src/scenes": {".glsl", ".wgsl"},
+    "crates/luma-core/src": {".rs"},
+    "docs": {".md"},
+}
+PRIVATE_DIRS = {
+    ".git", ".ssh", ".gnupg", "checks", "dist", "lumadata", "target",
+    "qqmusicweb", "ebwebview", "webview2", "browsermetrics", "user data", "qqmusic-apk-reverse",
+    ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+}
+PRIVATE_EXTENSIONS = set("""
+    apk exe key pem pfx p12 pkcs12 pk8 p8 der ppk jks keystore kdbx keychain keychain-db
+    nupkg dmp dpapi db db-wal db-shm sqlite sqlite-wal sqlite-shm sqlite3 sqlite3-wal sqlite3-shm zip har
+    pyc pyo pyd pyz whl egg tar tgz txz tbz tbz2 gz bz2 xz zst 7z rar log bak tmp jsonl ndjson
+    mp3 mp2 flac wav wave aac m4a m4b alac aif aiff ape ogg oga opus wma wv
+    mka mpa mpc mid midi ac3 eac3 dts dsf dff caf amr m4s mp4 m4v mkv avi mov webm wmv mpg mpeg flv
+    mflac mgg qmc qmc0 qmc2 qmc3 qmcogg qmcflac ncm kgm vpr lrc qrc krc ttml m3u m3u8 pls cue xspf
+""".split())
+PRIVATE_NAME = re.compile(
+    r"(?:^|[._-])(?:credentials?|secrets?|cookies?|tokens?|passwords?|sessions?|accounts?|"
+    r"(?:(?:api|private)[._-]?)?keys?)"
+    r"(?:\.(?:txt|json|ini|conf|toml|yaml|yml|xml|dat|db|bak))?$"
+)
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".heic", ".avif", ".ico"}
+MIUIX_IMAGES = {
+    "desktop/assets/blur_test.webp", "desktop/assets/logo.png",
+    "desktop/icons/icon.png", "desktop/icons/icon.ico",
+}
 
 
 def git(root, *args):
@@ -47,21 +95,89 @@ def check_checkout(head, vendor):
             raise SystemExit(f"Commit or save changes before packaging {repo.name}")
 
 
+def check_qm_source(manifest, lock):
+    spec = manifest.get("dependencies", {}).get(notices.QM_CRATE)
+    if (not isinstance(spec, dict) or spec.get("git") != notices.QM_REPO
+            or spec.get("rev") != notices.QM_REV):
+        raise ValueError(f"Unexpected {notices.QM_CRATE} origin or revision in Cargo.toml")
+    notices.check_qm_dependency(lock["package"])
+
+
+def check_source_path(repo, path):
+    rel = PurePosixPath(path)
+    parts = {part.casefold() for part in rel.parts}
+    name = rel.name.casefold()
+    if (not parts or rel.is_absolute() or rel.as_posix() != path or "\\" in path or ":" in path
+            or any(part.endswith((" ", ".")) for part in parts)
+            or parts & PRIVATE_DIRS
+            or any(part.endswith((".egg-info", ".dist-info")) for part in parts)
+            or name in {"library.json", "settings.json", "state.json", "pyproject.toml", "setup.py",
+                        "setup.cfg", "__init__.py", ".netrc", "_netrc", ".npmrc", ".pypirc", ".git-credentials",
+                        "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".envrc"}
+            or name.endswith(".env")
+            or (name.startswith(".env.") and name not in {".env.example", ".env.sample"})
+            or PRIVATE_NAME.search(name)
+            or any(ext in PRIVATE_EXTENSIONS for ext in name.split(".")[1:])):
+        raise ValueError(f"Unexpected source entry {path}")
+    if repo == ROOT and path not in PUBLIC_FILES:
+        if rel.suffix not in PUBLIC_DIRECTORIES.get(rel.parent.as_posix(), ()):
+            raise ValueError(f"Unexpected source entry {path}")
+    if repo == VENDOR and rel.suffix.casefold() == ".py":
+        if rel.parent.as_posix() not in {"tools", "tools/compose-reference"}:
+            raise ValueError(f"Unexpected upstream Python entry {path}")
+    if repo == VENDOR and rel.is_relative_to("licenses") and path not in notices.MIUIX_NOTICES:
+        raise ValueError(f"Review new upstream notice {path}")
+    # miuix ships documentation screenshots, an example texture and app icons.
+    if rel.suffix.casefold() in IMAGE_EXTENSIONS:
+        screenshot = rel.parent == PurePosixPath("docs") and rel.suffix == ".png"
+        if repo != VENDOR or not (path in MIUIX_IMAGES or screenshot):
+            raise ValueError(f"Unexpected image in source archive: {path}")
+
+
+def source_manifest(repo, commit):
+    # git archive can silently omit export-ignored files. Compare with the full
+    # committed tree, including nested crates, shaders and documentation.
+    blobs = {}
+    tree = git(repo, "ls-tree", "-rz", "--full-tree", commit)
+    for record in tree.split(b"\0"):
+        if not record:
+            continue
+        header, raw_path = record.split(b"\t", 1)
+        mode, kind, oid = header.split()
+        path = raw_path.decode("utf-8")
+        if repo == ROOT and path == "vendor/miuix" and mode == b"160000":
+            continue  # Independently checked using the pinned submodule commit.
+        if kind != b"blob" or mode not in (b"100644", b"100755"):
+            raise ValueError(f"Unsupported source entry {path}")
+        check_source_path(repo, path)
+        blobs[path] = oid.decode("ascii")
+    return blobs
+
+
 def source_entries(repo, commit, prefix):
     # Read the commit, never the working directory, to exclude local data.
+    remaining = source_manifest(repo, commit)
     data = git(repo, "-c", "core.autocrlf=false", "-c", "core.eol=lf",
                "archive", "--format=zip", commit)
     with ZipFile(BytesIO(data)) as archive:
         for f in archive.infolist():
             if f.is_dir():
                 continue
-            rel = PurePosixPath(f.filename)
-            parts = {v.lower() for v in rel.parts}
-            if (rel.is_absolute() or "\\" in f.filename or ":" in f.filename
-                    or parts & {"..", ".git", "lumadata", "target", "checks", "dist"}
-                    or rel.suffix.lower() in {".apk", ".exe", ".key", ".pfx", ".mp3", ".flac"}):
-                raise ValueError(f"Unexpected source entry {rel}")
-            yield prefix + f.filename, archive.read(f)
+            oid = remaining.pop(f.filename, None)
+            if not oid:
+                raise ValueError(f"Unexpected source entry {prefix}{f.filename}")
+            content = archive.read(f)
+            # Git identifies a blob by hashing its type, byte length and contents.
+            digest = sha256() if len(oid) == 64 else sha1(usedforsecurity=False)
+            digest.update(f"blob {len(content)}\0".encode("ascii"))
+            digest.update(content)
+            if digest.hexdigest() != oid:
+                raise ValueError(f"Changed source entry {prefix}{f.filename}")
+            if re.search(rb"(?m)^-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", content):
+                raise ValueError(f"Private key in source entry {prefix}{f.filename}")
+            yield prefix + f.filename, content
+    if remaining:
+        raise ValueError(f"Missing source entry {prefix}{min(remaining)}")
 
 
 def release_binary(env):
@@ -118,26 +234,30 @@ def main():
     vendor = git(ROOT, "rev-parse", f"{head}:vendor/miuix").strip().decode()
     check_checkout(head, vendor)
     timestamp = gmtime(int(git(ROOT, "log", "-1", "--format=%ct", head)))[:6]
-    version = tomllib.loads(git(ROOT, "show", f"{head}:Cargo.toml").decode())["package"]["version"]
+    manifest = tomllib.loads(git(ROOT, "show", f"{head}:Cargo.toml").decode())
+    version = manifest["package"]["version"]
     name = f"LumaMusic-{version}"
     source = list(source_entries(ROOT, head, f"{name}/"))
     source.extend(source_entries(VENDOR, vendor, f"{name}/vendor/miuix/"))
-    files = dict(source)
+    files = {path.removeprefix(f"{name}/"): data for path, data in source}
     for required in ("Cargo.lock", *notices.FIRST_PARTY.values(), "LICENSE",
                      "README.md", "src/main.rs", *VISUAL_SOURCES, "crates/luma-core/src/lib.rs",
                      "crates/luma-core/src/qm_catalog.rs", notices.QM_NOTICE, "tools/notices.py",
-                     "tools/package.py", "tools/licenses/MPL-2.0.txt",
+                     "tools/package.py", notices.MPL_NOTICE, *QQ_SOURCES,
+                     "docs/qqmusic.md", "docs/qq-access.md", "docs/catalog.md", "docs/verification-05.md",
                      "vendor/miuix/Cargo.toml", "vendor/miuix/src/lib.rs",
-                     "vendor/miuix/LICENSE", "vendor/miuix/NOTICE",
-                     "vendor/miuix/licenses/Apache-2.0.txt"):
-        if not files.get(f"{name}/{required}"):
+                     *(f"vendor/miuix/{filename}" for filename in notices.MIUIX_NOTICES)):
+        if not files.get(required):
             raise ValueError(f"Missing source entry {required}")
-    license_file = files[f"{name}/LICENSE"]
+    check_qm_source(manifest, tomllib.loads(files["Cargo.lock"].decode("utf-8-sig")))
+    license_file = files["LICENSE"]
     if (b"GNU GENERAL PUBLIC LICENSE" not in license_file
             or b"Version 3, 29 June 2007" not in license_file
             or b"END OF TERMS AND CONDITIONS" not in license_file):
         raise ValueError("Missing or incomplete GPL v3 license text")
-    qm_notice = files[f"{name}/{notices.QM_NOTICE}"].decode("utf-8-sig").rstrip("\r\n")
+    license_text, count, _, _, missing = notices.generate(source_files=files)
+    if missing:
+        raise SystemExit(f"Missing third-party notices: {missing}")
     # Keep local checkout names out of diagnostic strings in shipped builds.
     # A caller supplying their own toolchain flags controls remapping.
     env = os.environ.copy()
@@ -149,12 +269,9 @@ def main():
             if option not in env and target_flags not in env:
                 env[target_flags] = f"/experimental:deterministic /pathmap:{ROOT}=."
     executable = release_binary(env)
-    license_text, count, _, _, missing = notices.generate(qm_notice=qm_notice)
-    if missing:
-        raise SystemExit(f"Missing third-party notices: {missing}")
     binary = {
         "LumaMusic.exe": executable,
-        "README.md": files[f"{name}/README.md"],
+        "README.md": files["README.md"],
         "LICENSE": license_file,
         "THIRD_PARTY_NOTICES.txt": license_text.encode("utf-8"),
     }

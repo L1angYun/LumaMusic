@@ -1,4 +1,5 @@
 use super::*;
+use crate::timer::Sleep;
 use crate::{lyric_clock, lyric_store};
 use egui::text::{CCursor, CCursorRange};
 
@@ -22,6 +23,160 @@ pub(super) struct Editor {
     focus: bool,
     reveal: bool,
     alignment: Option<Alignment>,
+    picker: Option<LoopPicker>,
+    audition: Option<Audition>,
+}
+
+struct LoopPicker {
+    lines: Vec<Line>,
+    anchor: Option<usize>,
+    locate: bool,
+}
+
+impl LoopPicker {
+    fn new(text: &str) -> Result<Self, String> {
+        if text.len() > MAX_BYTES {
+            return Err("歌词超过 2 MB，无法循环试听".into());
+        }
+        let text = text.trim_start_matches('\u{feff}').trim_start();
+        let mut lines = if text.starts_with('<') && !text.contains("LyricContent") {
+            crate::ttml::parse(text)
+        } else if lrc_offset(text).is_err() {
+            crate::qrc::parse(text)
+        } else {
+            library::parse_lrc(text)
+        };
+        lines.retain(|line| line.time.is_finite() && line.time >= 0.);
+        if lines.is_empty() {
+            return Err("请先打轴，或载入带时间的歌词再循环试听".into());
+        }
+        Ok(Self {
+            lines,
+            anchor: None,
+            locate: true,
+        })
+    }
+
+    // Both selected lines are included. Explicit TTML/QRC ends take priority;
+    // an LRC line runs to the next distinct timestamp or the end of the song.
+    fn selection(&self, a: usize, b: usize) -> Clip {
+        let (first, last) = (a.min(b), a.max(b));
+        let line = &self.lines[last];
+        let next = self.lines.partition_point(|l| l.time <= line.time);
+        let end = line
+            .end
+            .filter(|&t| t.is_finite() && t > line.time)
+            .or_else(|| self.lines.get(next).map(|l| l.time))
+            .map(|end| {
+                // A backing vocal selected last may finish before the lead.
+                self.lines[first..last]
+                    .iter()
+                    .filter_map(|l| l.end.filter(|t| t.is_finite()))
+                    .fold(end, f32::max)
+            });
+        Clip {
+            first,
+            last,
+            start: self.lines[first].time,
+            end,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Clip {
+    first: usize,
+    last: usize,
+    start: f32,
+    end: Option<f32>,
+}
+
+const MIN_LOOP: f32 = 0.25;
+
+fn preview_time(time: f32, delay: i32) -> f32 {
+    ((time * 1000.).round() + delay as f32).max(0.) / 1000.
+}
+
+impl Clip {
+    fn bounds(self, delay: i32, duration: f32) -> Option<(f32, f32)> {
+        let duration = (duration.is_finite() && duration > 0.).then_some(duration);
+        let start = preview_time(self.start, delay);
+        let mut end = self.end.map(|t| preview_time(t, delay)).or(duration)?;
+        if let Some(limit) = duration {
+            end = end.min(limit);
+        }
+        (start.is_finite() && end.is_finite() && end - start >= MIN_LOOP).then_some((start, end))
+    }
+}
+
+// Owned by the open editor only. Neither the cue selection nor its device
+// compensation belongs in the saved track, lyric file or playback queue.
+#[derive(Clone, Copy)]
+struct Audition {
+    clip: Clip,
+    bounds: (f32, f32),
+    timer: Sleep,
+    polled: Instant,
+}
+
+#[derive(Debug, PartialEq)]
+enum LoopStep {
+    Wait,
+    Rewind,
+    Stop,
+}
+
+impl Audition {
+    fn matches(self, ed: &Editor, track: &Track, timer: Sleep) -> bool {
+        self.timer == timer && track.path == ed.audio && track.lyric_file == ed.original_link
+    }
+
+    fn status(self) -> String {
+        let lines = if self.clip.first == self.clip.last {
+            format!("第 {} 句", self.clip.first + 1)
+        } else {
+            format!("第 {}–{} 句", self.clip.first + 1, self.clip.last + 1)
+        };
+        format!(
+            "循环{lines}  ·  {} – {}",
+            clock(self.bounds.0),
+            clock(self.bounds.1)
+        )
+    }
+
+    fn contains(self, t: f32) -> bool {
+        (self.bounds.0..self.bounds.1).contains(&t)
+    }
+
+    fn step(&mut self, t: f32, playing: bool, ended: bool, now: Instant) -> LoopStep {
+        let elapsed = now.saturating_duration_since(self.polled).as_secs_f32();
+        self.polled = now;
+        let (start, end) = self.bounds;
+        // A jump beyond what elapsed playback can explain is a manual seek.
+        if !t.is_finite() || t < start - 0.002 || t > end + elapsed + 0.1 {
+            return LoopStep::Stop;
+        }
+        if ended {
+            // Do not repeatedly seek into an empty or truncated audio tail.
+            return if t - start >= MIN_LOOP {
+                LoopStep::Rewind
+            } else {
+                LoopStep::Stop
+            };
+        }
+        if t < end {
+            return LoopStep::Wait;
+        }
+        if playing {
+            LoopStep::Rewind
+        } else {
+            LoopStep::Stop
+        }
+    }
+}
+
+fn preview_delay(song_ms: i32, device_seconds: f32) -> i32 {
+    song_ms.saturating_add((device_seconds * 1000.).round() as i32)
 }
 
 enum Edit {
@@ -120,9 +275,9 @@ fn lrc_offset(text: &str) -> Result<i32, String> {
     Ok(offset.unwrap_or(0))
 }
 
-fn lrc_mark(text: &str, position: f32, delay: i32) -> Result<String, String> {
-    // The LRC parser subtracts its offset, then playback adds the per-track delay.
-    let raw = lyric_clock::display(position, delay) + lrc_offset(text)? as f32 / 1000.;
+fn lrc_mark(text: &str, position: f32, delay: i32, device: f32) -> Result<String, String> {
+    // Only the song's saved delay is subject to the ±30 s track limit.
+    let raw = lyric_clock::display(position - device, delay) + lrc_offset(text)? as f32 / 1000.;
     Ok(format!("[{}]", clock(raw)))
 }
 
@@ -200,6 +355,8 @@ impl Editor {
             focus: true,
             reveal: true,
             alignment: None,
+            picker: None,
+            audition: None,
         }
     }
 
@@ -216,15 +373,40 @@ impl Editor {
         self.confirm = false;
     }
 
-    fn start_alignment(&mut self, ctx: &Context) {
-        match Alignment::new(&self.text, self.delay) {
+    fn start_alignment(&mut self, ctx: &Context, device: f32) {
+        match Alignment::new(&self.text, preview_delay(self.delay, device)) {
             Ok(alignment) => {
                 ctx.memory_mut(|m| m.surrender_focus(text_id()));
+                self.audition = None;
                 self.alignment = Some(alignment);
                 self.error = None;
                 self.confirm = false;
             }
             Err(e) => self.error = Some(e),
+        }
+    }
+
+    fn open_picker(&mut self, ctx: &Context) {
+        match LoopPicker::new(&self.text) {
+            Ok(picker) => {
+                ctx.memory_mut(|m| m.surrender_focus(text_id()));
+                self.picker = Some(picker);
+                self.error = None;
+                self.confirm = false;
+            }
+            Err(e) => self.error = Some(e),
+        }
+    }
+
+    fn leave_picker(&mut self) {
+        self.picker = None;
+        self.error = None;
+        self.focus = true;
+    }
+
+    fn manual_seek(&mut self, target: f32) {
+        if self.audition.is_some_and(|a| !a.contains(target)) {
+            self.audition = None;
         }
     }
 
@@ -265,6 +447,7 @@ impl Editor {
         state.cursor.set_char_range(Some(after.0));
         state.store(ctx, text_id());
         self.text = after.1;
+        self.audition = None;
         self.error = None;
         self.confirm = false;
         self.focus = true;
@@ -343,6 +526,7 @@ impl Editor {
                     .hint_text("在这里粘贴歌词，或载入 LRC、TTML、明文 QRC 文件。")
                     .show(ui);
                 if response.response.changed() {
+                    self.audition = None;
                     self.confirm = false;
                     self.error = None;
                 }
@@ -365,6 +549,111 @@ impl Editor {
 }
 
 impl App {
+    fn audition_valid(&self, ed: &Editor, audition: Audition) -> bool {
+        self.loaded
+            && self.remote.is_none()
+            && self.current == Some(ed.index)
+            && self
+                .lib
+                .tracks
+                .get(ed.index)
+                .is_some_and(|t| audition.matches(ed, t, self.timer))
+    }
+
+    /// Called after timer/error handling and before normal end-of-track advance.
+    pub(super) fn poll_lyric_loop(&mut self) {
+        let Some(ed) = &self.lyric_editor else { return };
+        let Some(mut audition) = ed.audition else {
+            return;
+        };
+        let now = Instant::now();
+        let ended = self.engine.ended();
+        // The main tick owns the actual timer. A deadline reached during
+        // this frame must win over rewinding the last lyric.
+        let mut timer = self.timer;
+        let step = if !self.audition_valid(ed, audition)
+            || timer.take_if_due(now, ended)
+            || self.engine.error().is_some()
+        {
+            LoopStep::Stop
+        } else if let Some(bounds) = audition.clip.bounds(
+            preview_delay(ed.delay, self.device_offset()),
+            self.duration(),
+        ) {
+            let changed = audition.bounds != bounds;
+            audition.bounds = bounds;
+            let t = self.position();
+            if changed && !audition.contains(t) && !ended {
+                LoopStep::Rewind
+            } else {
+                audition.step(t, self.engine.is_playing(), ended, now)
+            }
+        } else {
+            LoopStep::Stop
+        };
+        if step == LoopStep::Rewind {
+            // App::seek also resets progress accounting and preserves pause.
+            self.seek(audition.bounds.0);
+        }
+        let failed =
+            step == LoopStep::Rewind && (!self.loaded || !audition.contains(self.position()));
+        if let Some(ed) = &mut self.lyric_editor {
+            ed.audition = (step != LoopStep::Stop && !failed).then_some(audition);
+            if failed {
+                ed.error = Some("无法回到选段起点，已停止循环".into());
+            }
+        }
+    }
+
+    fn start_lyric_loop(&mut self, ed: &mut Editor, clip: Clip) {
+        let Some(track) = self.lib.tracks.get(ed.index).filter(|t| t.path == ed.audio) else {
+            ed.error = Some("这首歌已移出曲库，无法循环试听".into());
+            return;
+        };
+        if track.lyric_file != ed.original_link {
+            ed.error = Some("歌词关联已改变，请重新打开编辑器".into());
+            return;
+        }
+        let active = self.remote.is_none() && self.current == Some(ed.index);
+        let duration = if active {
+            self.duration()
+        } else {
+            track.duration
+        };
+        let Some(bounds) = clip.bounds(preview_delay(ed.delay, self.device_offset()), duration)
+        else {
+            ed.error = Some(
+                if clip.end.is_none() && !(duration.is_finite() && duration > 0.) {
+                    "请先播放歌曲以确定末句结束时间"
+                } else {
+                    "选段不足 0.25 秒或超出歌曲范围，请重新选择"
+                }
+                .into(),
+            );
+            return;
+        };
+        ed.audition = None;
+        if !active {
+            self.select(ed.index);
+        }
+        if active || self.loaded {
+            self.seek(bounds.0);
+        }
+        let audition = Audition {
+            clip,
+            bounds,
+            timer: self.timer,
+            polled: Instant::now(),
+        };
+        if self.loaded && audition.contains(self.position()) {
+            self.engine.resume();
+            ed.audition = Some(audition);
+            ed.error = None;
+        } else {
+            ed.error = Some("无法试听这个选段，请检查音频文件".into());
+        }
+    }
+
     pub(super) fn edit_lyrics(&mut self, i: usize) {
         if self.lyric_editor.is_some() {
             return;
@@ -431,8 +720,8 @@ impl App {
             if playing { S::PauseFill } else { S::PlayFill },
             BASE,
         );
-        let calibrating = ed.alignment.is_some();
-        let space = calibrating && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space));
+        let auditioning = ed.alignment.is_some() || ed.picker.is_some();
+        let space = auditioning && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space));
         if button
             .on_hover_text(if playing { "暂停" } else { "播放这首歌" })
             .clicked()
@@ -454,7 +743,7 @@ impl App {
             self.lib.tracks[i].duration
         };
         label(ui, r.left() + 48., y, clock(position), 15., 1, FG, 92.);
-        let width = if calibrating { 84. } else { 104. };
+        let width = if auditioning { 84. } else { 104. };
         let right = rect(r.right() - width, y - 17., width, 34.);
         let left = right.translate(vec2(-width - 8., 0.));
         let seek = rect(r.left() + 136., y - 14., left.left() - r.left() - 210., 28.);
@@ -463,7 +752,15 @@ impl App {
                 if !active {
                     self.select(i);
                 }
-                self.seek(t * duration);
+                let target = t * duration;
+                ed.manual_seek(target);
+                self.seek(target);
+            }
+            if let Some(a) = ed.audition {
+                let x = |t: f32| seek.left() + (t / duration).clamp(0., 1.) * seek.width();
+                let start = x(a.bounds.0);
+                ui.painter()
+                    .rect_filled(rect(start, y + 7., x(a.bounds.1) - start, 2.), 1, ACC);
             }
         } else {
             ui.painter()
@@ -479,10 +776,11 @@ impl App {
             DIM,
             55.,
         );
-        if calibrating {
+        if auditioning {
             for (bounds, name, delta) in [(left, "−0.1 秒", -0.1), (right, "+0.1 秒", 0.1)] {
                 if pill(ui, bounds, None, name, false) {
                     if active && self.loaded {
+                        ed.manual_seek(position + delta);
                         self.seek(position + delta);
                     } else {
                         ed.error = Some("请先播放这首歌，暂停后也可微调位置".into());
@@ -496,14 +794,14 @@ impl App {
             if !active {
                 ed.error = Some("请先播放这首歌，再插入当前时间".into());
             } else {
-                match lrc_mark(&ed.text, position, ed.delay) {
+                match lrc_mark(&ed.text, position, ed.delay, self.device_offset()) {
                     Ok(mark) => ed.change(ui.ctx(), Edit::Stamp(mark)),
                     Err(e) => ed.error = Some(e),
                 }
             }
         }
         if pill(ui, right, None, "两点校准", false) {
-            ed.start_alignment(ui.ctx());
+            ed.start_alignment(ui.ctx(), self.device_offset());
         }
     }
 
@@ -511,6 +809,9 @@ impl App {
         let Some(alignment) = ed.alignment.as_mut() else {
             return;
         };
+        if alignment.sync_delay(preview_delay(ed.delay, self.device_offset())) {
+            ed.error = Some("输出延时已变化，请重新标记校准点".into());
+        }
         let valid = self
             .lib
             .tracks
@@ -550,6 +851,9 @@ impl App {
         let Some(mut ed) = self.lyric_editor.take() else {
             return;
         };
+        if ed.audition.is_some_and(|a| !self.audition_valid(&ed, a)) {
+            ed.audition = None;
+        }
         if !self
             .lib
             .tracks
@@ -587,25 +891,67 @@ impl App {
                 let (_, r) = ui.allocate_space(size);
                 let x = r.left();
                 let y = r.top();
-                if ed.alignment.is_some() {
-                    label(ui, x, y + 12., "两点校准", 21., 2, FG, 110.);
+                if ed.alignment.is_some() || ed.picker.is_some() {
+                    let looping = ed.picker.is_some();
+                    let (title, help) = if looping {
+                        ("循环试听", "点歌词循环单句，选 A、B 循环整段（含首尾）。")
+                    } else {
+                        ("两点校准", "点歌词提前 2 秒试听，起唱时点 A 或 B。")
+                    };
+                    label(ui, x, y + 12., title, 21., 2, FG, 110.);
                     label(ui, x, y + 40., &caption, 14., 0, DIM, r.width());
-                    label(
-                        ui,
-                        x + 114.,
-                        y + 12.,
-                        "点歌词提前 2 秒试听，起唱时点 A 或 B。",
-                        14.,
-                        0,
-                        DIM,
-                        r.width() - 220.,
-                    );
+                    label(ui, x + 114., y + 12., help, 14., 0, DIM, r.width() - 220.);
                     self.editor_player(ui, rect(x, y + 61., r.width(), 42.), &mut ed);
-                    self.alignment_panel(ui, r, &mut ed);
+                    if looping {
+                        let position = (self.current == Some(ed.index)
+                            && self.remote.is_none()
+                            && self.loaded)
+                            .then(|| self.position());
+                        if let Some(clip) = ed.loop_panel(ui, r, position, self.device_offset()) {
+                            self.start_lyric_loop(&mut ed, clip);
+                        }
+                    } else {
+                        self.alignment_panel(ui, r, &mut ed);
+                    }
                     return;
                 }
                 label(ui, x, y + 12., "编辑歌词", 21., 2, FG, 128.);
-                label(ui, x, y + 40., &caption, 14., 0, DIM, r.width() - 255.);
+                let device = preview_delay(0, self.device_offset());
+                if device != 0 && r.width() > 600. {
+                    label(
+                        ui,
+                        x + 106.,
+                        y + 12.,
+                        format!("设备延时 {device:+} ms"),
+                        13.,
+                        0,
+                        DIM,
+                        r.width() - 458.,
+                    );
+                }
+                label(ui, x, y + 40., &caption, 14., 0, DIM, r.width() - 356.);
+                let looping = ed.audition.is_some();
+                if pill(
+                    ui,
+                    rect(r.right() - 338., y + 6., 110., 34.),
+                    Some(S::Refresh),
+                    if looping {
+                        "停止循环"
+                    } else {
+                        "循环试听"
+                    },
+                    looping,
+                ) {
+                    if looping {
+                        ed.audition = None;
+                    } else {
+                        ed.open_picker(ctx);
+                    }
+                }
+                if ed.picker.is_some() {
+                    ctx.request_discard("show lyric loop picker");
+                    return;
+                }
                 if pill(
                     ui,
                     rect(r.right() - 218., y + 6., 116., 34.),
@@ -714,13 +1060,16 @@ impl App {
                     }
                     close = pill(ui, primary, None, "放弃修改", true);
                 } else {
-                    let hint = ed.error.as_deref().unwrap_or(if ed.text_changed() {
-                        "Ctrl+Z 撤销修改。保存时另存副本，保留原文件。"
-                    } else if ed.delay != ed.original_delay {
-                        "只调整这首歌的歌词时间，不修改文件。"
-                    } else {
-                        "Ctrl+Enter 逐行打轴，回到原行可替换时间  ·  Ctrl+S 保存"
-                    });
+                    let selection = ed.audition.map(|a| a.status());
+                    let hint = ed.error.as_deref().or(selection.as_deref()).unwrap_or(
+                        if ed.text_changed() {
+                            "Ctrl+Z 撤销修改。保存时另存副本，保留原文件。"
+                        } else if ed.delay != ed.original_delay {
+                            "只调整这首歌的歌词时间，不修改文件。"
+                        } else {
+                            "Ctrl+Enter 逐行打轴，回到原行可替换时间  ·  Ctrl+S 保存"
+                        },
+                    );
                     let hint_box = rect(x, footer - 17., r.width() - 246., 34.);
                     label(
                         ui,
@@ -729,7 +1078,13 @@ impl App {
                         hint,
                         13.,
                         0,
-                        if ed.error.is_some() { HEART } else { DIM },
+                        if ed.error.is_some() {
+                            HEART
+                        } else if looping {
+                            ACC
+                        } else {
+                            DIM
+                        },
                         hint_box.width(),
                     );
                     if ed.error.is_some() {
@@ -768,7 +1123,9 @@ impl App {
         let escape = modal.is_top_modal
             && !modal.any_popup_open
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
-        if escape && ed.alignment.is_some() {
+        if escape && ed.picker.is_some() {
+            ed.leave_picker();
+        } else if escape && ed.alignment.is_some() {
             ed.finish_alignment(ctx, false);
         } else if cancel || escape {
             if ed.dirty() {
@@ -809,7 +1166,105 @@ mod tests {
             focus: false,
             reveal: false,
             alignment: None,
+            picker: None,
+            audition: None,
         }
+    }
+
+    fn sample_loop(now: Instant) -> Audition {
+        let picker = LoopPicker::new("[00:02]甲\n[00:05]乙").unwrap();
+        let clip = picker.selection(0, 0);
+        Audition {
+            clip,
+            bounds: clip.bounds(0, 12.).unwrap(),
+            timer: Sleep::Off,
+            polled: now,
+        }
+    }
+
+    #[test]
+    fn single_line_and_inclusive_segment_use_adjusted_playback_times() {
+        let text = "[offset:+250]\r\n[00:02][00:12]甲\r\n[00:05]乙\r\n[00:05]译\r\n[00:08]丙";
+        let picker = LoopPicker::new(text).unwrap();
+        assert_eq!(picker.lines.len(), 4);
+        let delay = preview_delay(500, 0.25);
+        let single = picker.selection(0, 0);
+        assert_eq!(single.bounds(delay, 20.), Some((2.5, 5.5)));
+        let range = picker.selection(2, 0);
+        assert_eq!((range.first, range.last), (0, 2));
+        assert_eq!(range.bounds(delay, 20.), Some((2.5, 12.5)));
+        assert_eq!(range.bounds(delay, 10.), Some((2.5, 10.)));
+        assert_eq!(range.bounds(-2000, 20.), Some((0., 9.75)));
+        assert_eq!(picker.selection(3, 3).bounds(delay, 20.), Some((12.5, 20.)));
+        assert_eq!(picker.selection(3, 3).bounds(delay, 0.), None);
+        assert_eq!(single.bounds(delay, 2.6), None);
+        assert!(LoopPicker::new("没有时间戳").is_err());
+    }
+
+    #[test]
+    fn word_timed_lyrics_loop_without_rewriting_markup() {
+        for text in [
+            "[2000,1200]甲(2000,1200)",
+            r#"<tt><body><p begin="2s" end="3.2s">甲</p></body></tt>"#,
+        ] {
+            let picker = LoopPicker::new(text).unwrap();
+            assert_eq!(picker.selection(0, 0).bounds(0, 20.), Some((2., 3.2)));
+        }
+        let source = "[00:02]<00:02>甲<00:03>乙\n[00:07]丙";
+        let picker = LoopPicker::new(source).unwrap();
+        assert_eq!(picker.lines[0].words.len(), 2);
+        assert_eq!(picker.selection(0, 0).bounds(0, 20.), Some((2., 7.)));
+        assert!(Alignment::new(source, 0).is_err());
+    }
+
+    #[test]
+    fn loop_crossings_distinguish_pause_end_and_manual_seeks() {
+        let now = Instant::now();
+        let mut active = sample_loop(now);
+        assert_eq!(active.step(4., false, false, now), LoopStep::Wait);
+        assert_eq!(active.step(4.99, true, false, now), LoopStep::Wait);
+        assert_eq!(active.step(5., true, false, now), LoopStep::Rewind);
+        let later = now + Duration::from_millis(200);
+        assert_eq!(active.step(5.16, true, false, later), LoopStep::Rewind);
+        assert_eq!(active.step(5., false, true, later), LoopStep::Rewind);
+        assert_eq!(active.step(2., false, true, later), LoopStep::Stop);
+        assert_eq!(active.step(1.8, true, false, later), LoopStep::Stop);
+        assert_eq!(active.step(8., true, false, later), LoopStep::Stop);
+        assert_eq!(active.step(12., false, true, later), LoopStep::Stop);
+        assert_eq!(active.step(f32::NAN, true, false, later), LoopStep::Stop);
+        let mut ed = draft();
+        ed.audition = Some(active);
+        ed.manual_seek(2.);
+        assert!(ed.audition.is_some());
+        ed.manual_seek(5.);
+        assert!(ed.audition.is_none());
+        assert!(!ed.dirty());
+    }
+
+    #[test]
+    fn loop_is_scoped_to_the_editor_track_link_timer_and_draft() {
+        let ctx = Context::default();
+        let mut ed = draft();
+        let mut active = sample_loop(Instant::now());
+        active.timer = Sleep::AfterTrack;
+        let mut track = Track {
+            path: ed.audio.clone(),
+            ..Default::default()
+        };
+        assert!(active.matches(&ed, &track, Sleep::AfterTrack));
+        assert!(!active.matches(&ed, &track, Sleep::Off));
+        track.lyric_file = Some("different.lrc".into());
+        assert!(!active.matches(&ed, &track, Sleep::AfterTrack));
+        track.lyric_file = None;
+        track.path = "new.wav".into();
+        assert!(!active.matches(&ed, &track, Sleep::AfterTrack));
+        ed.audition = Some(active);
+        ed.change(&ctx, Edit::Load("[00:02]甲\n[00:05]乙".into()));
+        assert!(ed.audition.is_none());
+        ed.audition = Some(active);
+        ed.start_alignment(&ctx, 0.25);
+        assert!(ed.audition.is_none());
+        assert!(ed.alignment.is_some());
     }
 
     #[test]
@@ -884,19 +1339,22 @@ mod tests {
     #[test]
     fn stamp_rounds_minutes_and_accounts_for_both_offsets() {
         let metadata = "[offset:+200]\n";
-        let mark = lrc_mark(metadata, 10., 500).unwrap();
+        let mark = lrc_mark(metadata, 10., 500, 0.).unwrap();
         assert_eq!(mark, "[00:09.70]");
         let parsed = library::parse_lrc(&format!("{metadata}{mark}甲"));
         assert_eq!(lyric_clock::audio(parsed[0].time, 500), 10.);
-        assert_eq!(lrc_mark("", 59.999, 0).unwrap(), "[01:00.00]");
-        assert_eq!(lrc_mark("", 0., 500).unwrap(), "[00:00.00]");
-        assert_eq!(lrc_mark("", 0., -500).unwrap(), "[00:00.50]");
+        assert_eq!(lrc_mark("", 59.999, 0, 0.).unwrap(), "[01:00.00]");
+        assert_eq!(lrc_mark("", 0., 500, 0.).unwrap(), "[00:00.00]");
+        assert_eq!(lrc_mark("", 0., -500, 0.).unwrap(), "[00:00.50]");
+        assert_eq!(lrc_mark(metadata, 10.25, 500, 0.25).unwrap(), mark);
+        assert_eq!(lrc_mark(metadata, 9.75, 500, -0.25).unwrap(), mark);
+        assert_eq!(lrc_mark("", 40.25, 30_000, 0.25).unwrap(), "[00:10.00]");
         assert_eq!(
-            lrc_mark("[offset:100]\n[offset:800]", 1., 0).unwrap(),
+            lrc_mark("[offset:100]\n[offset:800]", 1., 0, 0.).unwrap(),
             "[00:01.10]"
         );
-        assert!(lrc_mark("<tt/>", 3., 0).is_err());
-        assert!(lrc_mark("[1,200]甲(1,200)", 3., 0).is_err());
+        assert!(lrc_mark("<tt/>", 3., 0, 0.).is_err());
+        assert!(lrc_mark("[1,200]甲(1,200)", 3., 0, 0.).is_err());
     }
 
     #[test]
@@ -924,7 +1382,7 @@ mod tests {
         ed.original_delay = 300;
         ed.delay = 300;
         for apply in [false, true] {
-            ed.start_alignment(&ctx);
+            ed.start_alignment(&ctx, 0.);
             let picker = ed.alignment.as_mut().unwrap();
             picker.mark(&ed.text, 0, 0, 11.3).unwrap();
             picker.mark(&ed.text, 1, 1, 42.3).unwrap();

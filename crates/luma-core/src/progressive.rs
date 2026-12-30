@@ -52,6 +52,12 @@ impl State {
     fn check(&self) -> io::Result<()> {
         self.failure.map_or(Ok(()), |err| Err(err.into()))
     }
+
+    /// The caller holds the lock and has verified that position < ready.
+    fn block_from(&self, position: u64) -> &[u8] {
+        let pos = position as usize;
+        &self.blocks[pos / BLOCK][pos % BLOCK..]
+    }
 }
 
 struct Shared {
@@ -198,6 +204,39 @@ impl Reader {
         self.shared.lock().ready
     }
 
+    /// True only after the producer has committed the exact last byte. A
+    /// Content-Length match alone is insufficient for a replacement stream.
+    pub fn is_complete(&self) -> bool {
+        let state = self.shared.lock();
+        state.finished && state.failure.is_none()
+    }
+
+    /// Compare one retry chunk with already received bytes without moving the
+    /// cursor or waiting for new data. A mismatch returns false. Ranges beyond
+    /// the buffered prefix and chunks over 64 KiB return InvalidInput.
+    pub fn matches_buffered(&self, offset: u64, bytes: &[u8]) -> io::Result<bool> {
+        let state = self.shared.lock();
+        self.check_readable(&state)?;
+        let remaining = state.ready.checked_sub(offset);
+        if bytes.len() > BLOCK || remaining.is_none_or(|n| n < bytes.len() as u64) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "音频比对范围超出缓冲区",
+            ));
+        }
+        if bytes.is_empty() {
+            return Ok(true);
+        }
+
+        // One bounded comparison touches at most two adjacent blocks, even
+        // when the reconnecting transport uses different chunk boundaries.
+        let first = state.block_from(offset);
+        let (head, tail) = bytes.split_at(first.len().min(bytes.len()));
+        let next = offset + head.len() as u64;
+        let tail_matches = tail.is_empty() || state.block_from(next).starts_with(tail);
+        Ok(first.starts_with(head) && tail_matches)
+    }
+
     /// Whether both cursors share the same transfer and backing storage.
     pub fn same_stream(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.shared, &other.shared)
@@ -242,6 +281,18 @@ impl Reader {
         self.shared.lock().before_wait = Some(tx);
     }
 
+    fn check_readable(&self, state: &State) -> io::Result<()> {
+        state.check()?;
+        if self
+            .interrupt
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return Err(io::Error::new(ErrorKind::ConnectionAborted, "已取消读取"));
+        }
+        Ok(())
+    }
+
     fn wait_for(
         &self,
         stall: Duration,
@@ -251,14 +302,7 @@ impl Reader {
         let started = Instant::now();
         let mut progress = started;
         loop {
-            state.check()?;
-            if self
-                .interrupt
-                .as_ref()
-                .is_some_and(|flag| flag.load(Ordering::Acquire))
-            {
-                return Err(io::Error::new(ErrorKind::ConnectionAborted, "已取消读取"));
-            }
+            self.check_readable(&state)?;
             if available(&state) {
                 return Ok(state);
             }
@@ -295,8 +339,7 @@ impl Read for Reader {
         if self.position >= state.ready {
             return Ok(0);
         }
-        let pos = self.position as usize;
-        let bytes = &state.blocks[pos / BLOCK][pos % BLOCK..];
+        let bytes = state.block_from(self.position);
         let n = bytes.len().min(buf.len());
         buf[..n].copy_from_slice(&bytes[..n]);
         drop(state);
@@ -377,6 +420,118 @@ mod tests {
         assert_eq!(first.read(&mut buf).unwrap(), 4);
         assert_eq!(&buf[..4], b"efgh");
         assert_eq!(first.read(&mut buf).unwrap(), 0);
+    }
+
+    #[test]
+    fn retry_comparison_handles_block_boundaries_and_out_of_range_offsets() {
+        let (mut tx, mut reader) = channel(None);
+        let mut prefix = vec![0; BLOCK + 4];
+        prefix[BLOCK - 2..].copy_from_slice(b"abcdef");
+        tx.write_all(&prefix).unwrap();
+        reader.seek(SeekFrom::Start(17)).unwrap();
+        let offset = (BLOCK - 2) as u64;
+        assert!(reader.matches_buffered(offset, b"abcdef").unwrap());
+        assert!(reader.matches_buffered(4, &prefix[4..]).unwrap());
+        assert!(!reader.matches_buffered(offset, b"Xbcdef").unwrap());
+        assert!(!reader.matches_buffered(offset, b"abcdeX").unwrap());
+        let ready = reader.ready_bytes();
+        assert!(reader.matches_buffered(ready, b"").unwrap());
+        for (start, bytes) in [
+            (0, prefix.as_slice()),
+            (ready, &b"x"[..]),
+            (ready - 1, &b"xx"[..]),
+            (u64::MAX, &b""[..]),
+            (u64::MAX, &b"xx"[..]),
+        ] {
+            assert_eq!(
+                reader.matches_buffered(start, bytes).unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+        }
+        assert_eq!(reader.stream_position().unwrap(), 17);
+        assert_eq!(reader.ready_bytes(), ready);
+        assert!(reader.error().is_none());
+        tx.finish().unwrap();
+    }
+
+    #[test]
+    fn retry_keeps_waiting_decoders_at_their_own_offsets() {
+        let (mut tx, mut reader) = channel_with_limit(Some(13), 13);
+        tx.write_all(b"intro").unwrap();
+        let middle = blocked(reader.clone(), |mut r| {
+            r.seek(SeekFrom::Start(5))?;
+            let mut buf = [0; 5];
+            r.read_exact(&mut buf)?;
+            Ok(buf)
+        });
+        let end = blocked(reader.clone(), |mut r| {
+            r.seek(SeekFrom::End(-3))?;
+            let mut buf = [0; 3];
+            r.read_exact(&mut buf)?;
+            Ok(buf)
+        });
+
+        // A new response starts from zero. Verification alone must neither
+        // advance playback nor consume any of the remaining transfer budget.
+        assert!(reader.matches_buffered(0, b"in").unwrap());
+        assert!(reader.matches_buffered(2, b"tro").unwrap());
+        assert_eq!(reader.ready_bytes(), 5);
+        assert_eq!(reader.stream_position().unwrap(), 0);
+        assert!(matches!(middle.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert!(matches!(end.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        tx.write_all(b"verse").unwrap();
+        assert_eq!(middle.recv_timeout(DEADLINE).unwrap().unwrap(), *b"verse");
+        assert!(matches!(end.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        tx.write_all(b"out").unwrap();
+        tx.finish().unwrap();
+        assert_eq!(end.recv_timeout(DEADLINE).unwrap().unwrap(), *b"out");
+        let mut whole = [0; 13];
+        reader.read_exact(&mut whole).unwrap();
+        assert_eq!(&whole, b"introverseout");
+    }
+
+    #[test]
+    fn changed_retry_prefix_can_fail_waiters_without_appending_mixed_audio() {
+        let (mut tx, reader) = channel(None);
+        tx.write_all(b"first").unwrap();
+        let pending = blocked(reader.clone(), |mut r| {
+            r.seek(SeekFrom::Start(5))?;
+            r.read(&mut [0])
+        });
+        assert!(!reader.matches_buffered(0, b"other").unwrap());
+        tx.fail();
+        assert_eq!(reader.ready_bytes(), 5);
+        assert_eq!(
+            pending.recv_timeout(DEADLINE).unwrap().unwrap_err().kind(),
+            ErrorKind::ConnectionReset
+        );
+        assert_eq!(
+            reader.matches_buffered(0, b"first").unwrap_err().kind(),
+            ErrorKind::ConnectionReset
+        );
+    }
+
+    #[test]
+    fn retry_checks_both_cursor_interruption_and_transfer_cancellation() {
+        let (mut tx, reader) = channel(None);
+        tx.write_all(b"x").unwrap();
+        let old = reader
+            .clone()
+            .with_interrupt(Arc::new(AtomicBool::new(true)));
+        assert_eq!(
+            old.matches_buffered(0, b"x").unwrap_err().kind(),
+            ErrorKind::ConnectionAborted
+        );
+        assert!(reader.matches_buffered(0, b"x").unwrap());
+        reader.cancel();
+        assert_eq!(
+            reader.matches_buffered(0, b"x").unwrap_err().kind(),
+            ErrorKind::ConnectionAborted
+        );
+        assert_eq!(
+            tx.finish().unwrap_err().kind(),
+            ErrorKind::ConnectionAborted
+        );
     }
 
     #[test]

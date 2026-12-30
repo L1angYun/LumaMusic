@@ -25,6 +25,9 @@ impl Updates {
 }
 
 fn same_source(a: &QqList, b: &QqList) -> bool {
+    if a.is_likes() || b.is_likes() {
+        return false;
+    }
     match (a.source_id, b.source_id) {
         (Some(id), Some(other)) => id > 0 && id == other,
         (None, None) => !a.name.trim().is_empty() && a.name.trim() == b.name.trim(),
@@ -32,7 +35,7 @@ fn same_source(a: &QqList, b: &QqList) -> bool {
     }
 }
 
-fn unique_name(lists: &[QqList], name: &str) -> String {
+pub(super) fn unique_name(lists: &[QqList], name: &str) -> String {
     if !lists.iter().any(|l| l.name == name) {
         return name.to_owned();
     }
@@ -245,7 +248,7 @@ impl App {
         self.open_snapshot(i);
         self.dirty = true;
         self.say(if paused == 0 {
-            format!("已保存 {count} 首歌曲到「我的歌单」")
+            format!("已保存 {count} 首歌曲到「本机歌单」")
         } else {
             format!("已导入 {count} 首，有 {paused} 首已停用自动匹配。点击「已停用」可重选录音")
         });

@@ -3,7 +3,6 @@
 //! sees their credentials, server address, media bytes or remote track IDs.
 use super::*;
 use crate::{provider::Song, year};
-use ring::digest::{Context as Digest, SHA256};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(super) enum QueueId {
@@ -23,23 +22,27 @@ impl QueueId {
 #[derive(Default)]
 pub(super) struct ServerQueue {
     connection: String,
+    generation: u64,
     songs: Vec<Song>,
     pub(super) active: Option<QueueId>,
     pub(super) pending: Option<QueueId>,
 }
 
 fn history_key(server: &str, id: &str) -> PathBuf {
-    let mut ctx = Digest::new(&SHA256);
-    for part in ["luma:opensubsonic:v1", server, id] {
-        ctx.update(&(part.len() as u64).to_be_bytes());
-        ctx.update(part.as_bytes());
-    }
-    let hash = ctx.finish();
-    let digest: String = hash.as_ref().iter().map(|b| format!("{b:02x}")).collect();
-    year::remote_key(&digest)
+    year::remote_key(&crate::source_key::recording(server, id))
 }
 
 impl ServerQueue {
+    fn matches_stream(&self, index: usize, playing: &Track) -> bool {
+        self.track(index).is_some_and(|expected| {
+            playing.path == expected.path
+                && playing.title == expected.title
+                && playing.artist == expected.artist
+                && playing.album == expected.album
+                && playing.duration == expected.duration
+        })
+    }
+
     fn intern(&mut self, song: Song) -> QueueId {
         let i = self
             .songs
@@ -86,10 +89,12 @@ impl App {
             QueueId::Local(i) => self.select(i),
             QueueId::Server(i) => {
                 if self.server_queue.active == Some(id)
-                    && self
-                        .remote
-                        .as_ref()
-                        .is_some_and(|(_, stream)| stream.reader().error().is_none())
+                    && self.remote.as_ref().is_some_and(|(playing, stream)| {
+                        // A personal server can replace an item in place. A newly
+                        // confirmed queue must never replay the previous bytes.
+                        stream.reader().error().is_none()
+                            && self.server_queue.matches_stream(i, playing)
+                    })
                 {
                     self.sources.cancel_song();
                     self.server_queue.pending = None;
@@ -121,11 +126,17 @@ impl App {
         if self.sources.server_id() != Some(&server_id) {
             return;
         }
-        if self.server_queue.connection != server_id {
+        if self.server_queue.generation != self.sources.connection_generation()
+            || self.server_queue.connection != server_id
+        {
             self.clear_server_queue();
+            self.server_queue.generation = self.sources.connection_generation();
             self.server_queue.connection = server_id;
         }
         let id = self.server_queue.intern(song);
+        if self.offer_after_qq(id) {
+            return;
+        }
         let current = self.active_id();
         if current == Some(id) {
             self.say("当前正在播放这首歌");
@@ -139,8 +150,11 @@ impl App {
         if self.sources.server_id() != Some(&selected.server_id) {
             return;
         }
-        if self.server_queue.connection != selected.server_id {
+        if self.server_queue.generation != self.sources.connection_generation()
+            || self.server_queue.connection != selected.server_id
+        {
             self.clear_server_queue();
+            self.server_queue.generation = self.sources.connection_generation();
             self.server_queue.connection = selected.server_id;
         }
         let id = self.server_queue.intern(selected.song);
@@ -154,6 +168,7 @@ impl App {
             }
             self.back.clear();
         }
+        self.replace_qq();
         self.engine.stop();
         self.current = None;
         self.server_queue.active = Some(id);
@@ -168,6 +183,7 @@ impl App {
     }
 
     fn clear_server_queue(&mut self) {
+        self.deck.handoff.retain(|id| id.local().is_some());
         let occurrence = self.occurrence();
         self.queue.retain(|id| id.local().is_some());
         self.server_queue = ServerQueue::default();
@@ -189,7 +205,8 @@ impl App {
 
     pub(super) fn poll_server(&mut self, ctx: &Context) {
         if !self.server_queue.connection.is_empty()
-            && self.sources.server_id() != Some(self.server_queue.connection.as_str())
+            && (self.server_queue.generation != self.sources.connection_generation()
+                || self.sources.server_id() != Some(self.server_queue.connection.as_str()))
         {
             self.clear_server_queue();
         }
@@ -274,6 +291,120 @@ impl App {
     }
 }
 
+/// Keep occurrence indices stable across duplicate songs.
+fn plan_mixed(
+    list: &library::QqList,
+    tracks: &[Track],
+    requested: Option<usize>,
+    rows: &[(usize, Option<usize>)],
+    mut resolve: impl FnMut(&luma_core::library::ServerBinding) -> Option<QueueId>,
+) -> Option<(Vec<QueueId>, usize)> {
+    let mut next = Vec::with_capacity(rows.len());
+    let mut slot = None;
+    let mut previous = None;
+    let mut resolved = None;
+    let mut checked = std::collections::HashSet::new();
+    for &(row, local) in rows {
+        if row >= list.songs.len() || previous.is_some_and(|v| v >= row) {
+            return None;
+        }
+        previous = Some(row);
+        let key = if let Some(index) = local {
+            let track = tracks.get(index)?;
+            if checked.insert(index) && !track.path.is_file() {
+                return None;
+            }
+            match list.binding(row) {
+                library::QqBinding::Auto => {
+                    let matches = resolved.get_or_insert_with(|| qq::resolve(&list.songs, tracks));
+                    if matches.get(row) != Some(&Some(index)) {
+                        return None;
+                    }
+                }
+                library::QqBinding::Manual(path)
+                    if library::path_key(&path) == library::path_key(&track.path) => {}
+                _ => return None,
+            }
+            QueueId::Local(index)
+        } else {
+            let remote = resolve(list.server_binding(row)?)?;
+            if !matches!(remote, QueueId::Server(_)) {
+                return None;
+            }
+            remote
+        };
+        if requested == Some(row) || requested.is_none() && slot.is_none() {
+            slot = Some(next.len())
+        }
+        next.push(key);
+    }
+    Some((next, slot?))
+}
+
+impl App {
+    pub(super) fn start_mixed(
+        &mut self,
+        list: usize,
+        row: Option<usize>,
+        playable: Vec<(usize, Option<usize>)>,
+    ) {
+        if !self.server_queue.connection.is_empty()
+            && (self.server_queue.generation != self.sources.connection_generation()
+                || self.sources.server_id() != Some(self.server_queue.connection.as_str()))
+        {
+            self.clear_server_queue();
+        }
+        let Some(item) = self.lib.qq_lists.get(list) else {
+            return;
+        };
+        let mut staged = Vec::new();
+        let mut replacements = std::collections::HashMap::new();
+        let server = self.sources.server_id();
+        let mut by_id = self
+            .server_queue
+            .songs
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.id.as_str(), i))
+            .collect::<std::collections::HashMap<_, _>>();
+        let planned = plan_mixed(item, &self.lib.tracks, row, &playable, |binding| {
+            let song = self.sources.version(&binding.key)?;
+            // A key can be reused on the server. Do not trust it unless the
+            // actual label and duration still match the version the user chose.
+            if crate::source_key::binding(server?, song).as_ref() != Some(binding) {
+                return None;
+            }
+            let index = *by_id.entry(&song.id).or_insert_with(|| {
+                let i = self.server_queue.songs.len() + staged.len();
+                staged.push(song.clone());
+                i
+            });
+            if index < self.server_queue.songs.len() {
+                replacements.entry(index).or_insert(song);
+            }
+            Some(QueueId::Server(index))
+        });
+        let Some((queue, slot)) = planned else {
+            self.qq.library_changed();
+            self.say("歌单里的版本已变化，请重新核对后再播放");
+            return;
+        };
+        // Wait until every row has passed verification. A rejected plan must
+        // leave the old queue, including its display labels, intact.
+        for (index, song) in replacements {
+            self.server_queue.songs[index].clone_from(song);
+        }
+        if !staged.is_empty() {
+            self.server_queue.generation = self.sources.connection_generation();
+            self.server_queue.connection = server.unwrap_or_default().to_owned();
+            self.server_queue.songs.extend(staged);
+        }
+        self.queue = queue;
+        self.back.clear();
+        self.back.slot = Some(slot);
+        self.select_queue(self.queue[slot]);
+    }
+}
 fn contiguous(entry: &History, now: u64, delta: f32) -> bool {
     let expected = entry
         .started

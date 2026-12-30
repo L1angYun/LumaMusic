@@ -353,7 +353,7 @@ fn scan_in(paths: Vec<PathBuf>, data: &Path) -> Vec<Track> {
     result
 }
 
-fn sidecar(path: &Path, limit: usize) -> Option<Vec<u8>> {
+pub(crate) fn sidecar(path: &Path, limit: usize) -> Option<Vec<u8>> {
     let meta = fs::symlink_metadata(path).ok()?;
     if !meta.is_file() || meta.len() > limit as u64 {
         return None;

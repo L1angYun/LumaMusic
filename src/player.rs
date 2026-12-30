@@ -40,9 +40,11 @@ impl App {
         if i >= self.lib.tracks.len() {
             return;
         }
+        let from_qq = self.deck.active();
+        self.replace_qq();
         self.sources.cancel_song();
         self.server_queue.pending = None;
-        let changed = self.current != Some(i) || self.remote.is_some();
+        let changed = from_qq || self.current != Some(i) || self.remote.is_some();
         self.current = Some(i);
         self.engine.stop();
         self.remote = None;
@@ -54,6 +56,10 @@ impl App {
         self.play();
     }
     pub(super) fn play(&mut self) {
+        if self.deck.active() {
+            self.begin_qq(false);
+            return;
+        }
         if let Some(id) = self.server_queue.active
             && self
                 .remote
@@ -96,6 +102,15 @@ impl App {
         }
     }
     pub(super) fn toggle(&mut self) {
+        if self.deck.active() && !self.loaded {
+            if self.deck.pending() {
+                self.cancel_qq_buffering();
+                self.say("已取消缓冲");
+            } else {
+                self.begin_qq(false);
+            }
+            return;
+        }
         if self.sources.song_pending() {
             self.sources.cancel_song();
             self.server_queue.pending = None;
@@ -118,7 +133,10 @@ impl App {
         }
     }
     pub(super) fn seek(&mut self, t: f32) {
-        if self.current.is_none() && self.remote.is_none() {
+        if self.deck.active() && !self.loaded {
+            return;
+        }
+        if self.current.is_none() && self.remote.is_none() && !self.deck.active() {
             return;
         }
         if !t.is_finite() {
@@ -146,6 +164,10 @@ impl App {
     pub(super) fn step(&mut self, prev: bool, natural: bool) {
         if natural && self.sources.song_pending() {
             self.loaded = false;
+            return;
+        }
+        if self.deck.active() && self.server_queue.pending.is_none() {
+            self.step_qq(prev, natural);
             return;
         }
         let Some(current) = self.server_queue.pending.or_else(|| self.active_id()) else {
@@ -176,6 +198,10 @@ impl App {
         }
     }
     pub(super) fn heart(&mut self) {
+        if self.deck.active() {
+            self.qq_heart();
+            return;
+        }
         if let Some(i) = self.current {
             self.like(i)
         } else {
@@ -183,6 +209,10 @@ impl App {
         }
     }
     pub(super) fn more(&mut self) {
+        if self.deck.active() {
+            self.deck.options = true;
+            return;
+        }
         if self.current.is_some() {
             self.menu = self.current
         } else {
@@ -192,7 +222,7 @@ impl App {
     pub(super) fn cycle(&mut self, ui: &mut Ui, x: f32, y: f32) {
         let i = self.cycle_mode as usize;
         let name = ["列表循环", "单曲循环", "随机播放", "顺序播放"][i];
-        let ico = [S::Refresh, S::Refresh, S::Sort2, S::OrderedList][i];
+        let ico = [S::Refresh, S::Refresh, S::SwapVertical, S::OrderedList][i];
         if icon(ui, x, y, 19., ico, if i == 0 { DIM } else { ACC }, name) {
             self.cycle_mode = (self.cycle_mode + 1) % 4;
             let slot = self.queue_slot();
@@ -266,6 +296,7 @@ impl App {
     }
     pub(super) fn shortcuts(&mut self, ctx: &Context) {
         if self.updates.reviewing()
+            || self.versions.open()
             || self.relocation.is_some()
             || self.finder.is_some()
             || self.lyric_editor.is_some()
@@ -292,16 +323,8 @@ impl App {
             })
         };
         if key(Key::Escape) {
-            if self.menu.is_some()
-                || self.delete_list.is_some()
-                || self.new_list.is_some()
-                || self.clear_history
-            {
-                self.menu = None;
-                self.delete_list = None;
-                self.new_list = None;
-                self.add_to = None;
-                self.clear_history = false;
+            if self.library_action_open() {
+                self.close_library_action();
             } else if self.queue_open {
                 self.queue_open = false
             } else if self.pure {
@@ -321,11 +344,27 @@ impl App {
         if self.dialog_open() {
             return;
         }
-        if ctx.input(|i| i.modifiers.command) {
-            if key(Key::O) {
+        // A short chord can be released before the next repaint. Use the
+        // modifiers carried by the key event instead of the end-of-frame state.
+        let shortcut = |wanted| {
+            ctx.input(|i| {
+                i.events.iter().any(|e| {
+                    matches!(e,Event::Key{key,pressed:true,repeat:false,modifiers,..}
+                if *key==wanted && modifiers.command && !modifiers.alt)
+                })
+            })
+        };
+        if ctx.input(|i| i.modifiers.command)
+            || [Key::L, Key::O, Key::J, Key::K].into_iter().any(shortcut)
+        {
+            if shortcut(Key::L) && !ctx.wants_keyboard_input() && self.capture.is_none() {
+                self.overlay.toggle();
+                ctx.request_repaint();
+            }
+            if shortcut(Key::O) {
                 self.pick(false)
             }
-            if key(Key::J) {
+            if shortcut(Key::J) {
                 self.pure = false;
                 self.queue_open = !self.queue_open;
                 if self.queue_open {
@@ -333,7 +372,7 @@ impl App {
                     ctx.memory_mut(|m| m.stop_text_input());
                 }
             }
-            if key(Key::K) {
+            if shortcut(Key::K) {
                 self.deep = false;
                 self.queue_open = false;
                 if self.page == Page::Qq {
@@ -382,17 +421,21 @@ impl App {
         let x = r.left();
         let y = r.top();
         let r_timer = center(r.right() - 92., y + 23., 102., 32.);
-        label(ui, x + 5., y + 22., "播放队列", 20., 2, FG, 90.);
-        label(
-            ui,
-            x + 96.,
-            y + 23.,
-            self.queue.len().to_string(),
-            14.,
-            1,
-            DIM,
-            r_timer.left() - x - 104.,
-        );
+        if !self.deck.active() {
+            label(ui, x + 5., y + 22., "播放队列", 20., 2, FG, 90.);
+            label(
+                ui,
+                x + 96.,
+                y + 23.,
+                self.queue.len().to_string(),
+                14.,
+                1,
+                DIM,
+                r_timer.left() - x - 104.,
+            );
+        } else {
+            self.qq_queue(ui, r);
+        }
         let when = Instant::now();
         let status = match self.timer {
             Sleep::Off => "定时".to_owned(),
@@ -460,16 +503,11 @@ impl App {
                     }
                 }
             });
-        if icon(
-            ui,
-            r.right() - 18.,
-            y + 23.,
-            17.,
-            S::Close1,
-            DIM,
-            "收起队列",
-        ) {
+        if icon(ui, r.right() - 18., y + 23., 17., S::Close, DIM, "收起队列") {
             self.queue_open = false
+        }
+        if self.deck.active() {
+            return;
         }
         let list = rect(x, y + 54., r.width(), r.height() - 58.);
         if self.queue.is_empty() {
@@ -539,7 +577,7 @@ impl App {
                             self.thumb(ui, thumb, index);
                         } else {
                             ui.painter().rect_filled(thumb, 7., pale(14));
-                            draw(ui, x + 27., y, 22., S::CloudCloudDrive, DIM);
+                            draw(ui, x + 27., y, 22., S::Cloud, DIM);
                         }
                         label(
                             ui,
@@ -565,8 +603,7 @@ impl App {
                             self.back.slot = Some(n);
                             self.select_queue(i)
                         }
-                        if !on && icon(ui, r.right() - 17., y, 14., S::Close1, DIM, "移出队列")
-                        {
+                        if !on && icon(ui, r.right() - 17., y, 14., S::Close, DIM, "移出队列") {
                             self.queue.remove(n);
                             if self.server_queue.pending == Some(i) {
                                 self.sources.cancel_song();
@@ -651,10 +688,13 @@ impl App {
             .server_queue
             .pending
             .and_then(|id| self.queue_track(id));
-        let buffering = pending.is_some();
+        let buffering = pending.is_some() || self.deck.pending();
         let message;
         let description = if let Some(next) = pending {
             message = format!("缓冲中  ·  {}", next.title);
+            &message
+        } else if self.deck.active() {
+            message = self.deck.subtitle(&t.artist);
             &message
         } else {
             &t.artist
@@ -686,7 +726,7 @@ impl App {
             .size()
             .x
             .min(w);
-        if self.current.is_some()
+        if (self.current.is_some() || self.deck.active())
             && icon(
                 ui,
                 text_x + width + 22.,
@@ -706,7 +746,7 @@ impl App {
         let x = c.x;
         let y = c.y;
         self.cycle(ui, x - 106., y);
-        if icon(ui, x - 54., y, 23., S::PreviousFill, FG, "上一首") {
+        if icon(ui, x - 54., y, 23., S::SkipPreviousFill, FG, "上一首") {
             self.step(true, false)
         }
         let play = hit(ui, center(x, y, 48., 48.), "dock-play");
@@ -742,7 +782,7 @@ impl App {
         if play.on_hover_text("播放 / 暂停    Space").clicked() {
             self.toggle()
         }
-        if icon(ui, x + 54., y, 23., S::NextFill, FG, "下一首") {
+        if icon(ui, x + 54., y, 23., S::SkipNextFill, FG, "下一首") {
             self.step(false, false)
         }
         if icon(
@@ -759,10 +799,17 @@ impl App {
                 ui.memory_mut(|m| m.stop_text_input());
             }
         }
-        if show_time {
+        let right = r.right() - 218.;
+        if self.deck.active() {
+            let badge = rect(right - 76., y - 15., 76., 30.);
+            if pill(ui, badge, None, self.deck.badge(), false) {
+                self.deck.options = true;
+            }
+        }
+        if show_time && (!self.deck.active() || r.width() > 1110.) {
             txt(
                 ui,
-                pos2(r.right() - 218., y),
+                pos2(right - if self.deck.active() { 91. } else { 0. }, y),
                 Align2::RIGHT_CENTER,
                 format!("{}  /  {}", clock_text(pos), clock_text(dur)),
                 13.,
@@ -771,7 +818,24 @@ impl App {
                 128.,
             );
         }
-        self.volume(ui, rect(r.right() - 186., y - 13., 115., 26.), false);
+        self.volume(ui, rect(r.right() - 195., y - 13., 106., 26.), false);
+        if icon(
+            ui,
+            r.right() - 67.,
+            y,
+            19.,
+            S::QuotationMarks,
+            if self.overlay.is_open() { ACC } else { DIM },
+            if self.overlay.is_open() {
+                "收起桌面歌词    Ctrl+L"
+            } else {
+                "桌面歌词    Ctrl+L"
+            },
+        ) && self.capture.is_none()
+        {
+            self.overlay.toggle();
+            ui.ctx().request_repaint();
+        }
         if icon(
             ui,
             r.right() - 29.,

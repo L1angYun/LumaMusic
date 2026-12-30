@@ -13,7 +13,10 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use ureq::{Agent, Body};
+use ureq::{
+    Agent, Body,
+    http::{HeaderMap, Response},
+};
 use url::{Host, Url};
 use zeroize::Zeroizing;
 
@@ -31,6 +34,92 @@ const AUTH_ERROR: &str = "请检查 API Key、访问权限和服务器的 API Ke
 const CANCELLED: &str = "已取消传输";
 const INCOMPLETE: &str = "未收到完整音频，请重试";
 const UNSUPPORTED: &str = "曲库返回的音频已损坏或编码不受支持";
+const CHANGED: &str = "曲库返回的音频与已缓冲内容不一致，已停止续传";
+const BAD_RANGE: &str = "曲库返回的续传区间无效，已停止续传";
+const TIMEOUT: &str = "音频传输超时，请重试";
+const AUDIO_TIMEOUT: Duration = Duration::from_secs(180);
+const RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(150), Duration::from_millis(450)];
+
+// Only a transport failure or an explicitly transient HTTP status may consume
+// another attempt. A server error page, a failed write or a mismatched prefix
+// must never be treated as a network interruption.
+enum FetchError {
+    Transient(String),
+    Permanent(String),
+}
+
+impl From<String> for FetchError {
+    fn from(message: String) -> Self {
+        Self::Permanent(message)
+    }
+}
+
+impl From<&str> for FetchError {
+    fn from(message: &str) -> Self {
+        Self::Permanent(message.into())
+    }
+}
+
+impl FetchError {
+    fn message(self) -> String {
+        match self {
+            Self::Transient(message) | Self::Permanent(message) => message,
+        }
+    }
+
+    fn io(error: &io::Error, fallback: &str) -> Self {
+        use io::ErrorKind::*;
+        if timed_out(error) {
+            return Self::Transient(TIMEOUT.into());
+        }
+        match error.kind() {
+            UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe | NotConnected
+            | ConnectionRefused => Self::Transient(fallback.into()),
+            _ => Self::Permanent(fallback.into()),
+        }
+    }
+}
+
+// The connection, first 16 bytes and all later interruptions share one budget.
+struct Attempts<'a> {
+    transfer: &'a Transfer,
+    deadline: Instant,
+    retries: usize,
+}
+
+impl Attempts<'_> {
+    fn run<T>(
+        &mut self,
+        reader: Option<&progressive::Reader>,
+        mut operation: impl FnMut(Duration) -> Result<T, FetchError>,
+    ) -> Result<T, String> {
+        let check = || {
+            self.transfer.check()?;
+            if let Some(error) = reader.and_then(progressive::Reader::error) {
+                return Err(transfer_error(self.transfer, error, INCOMPLETE));
+            }
+            self.deadline
+                .checked_duration_since(Instant::now())
+                .ok_or_else(|| TIMEOUT.into())
+        };
+        loop {
+            let result = operation(check()?);
+            self.transfer.check()?;
+            match result {
+                Ok(value) => return Ok(value),
+                Err(FetchError::Transient(_)) if self.retries < RETRY_DELAYS.len() => {
+                    let wake = Instant::now() + RETRY_DELAYS[self.retries];
+                    self.retries += 1;
+                    while let Some(delay) = wake.checked_duration_since(Instant::now()) {
+                        check()?;
+                        std::thread::sleep(delay.min(Duration::from_millis(15)));
+                    }
+                }
+                Err(error) => return Err(error.message()),
+            }
+        }
+    }
+}
 
 // One selection owns one transfer. Polling a snapshot never consumes an event
 // or grows an event queue while the window is minimized.
@@ -91,13 +180,17 @@ struct AudioReader<'a, R> {
     next_update: Instant,
 }
 
-impl<R: Read> Read for AudioReader<'_, R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+impl<R: Read> AudioReader<'_, R> {
+    fn read_checked(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         // An in-progress socket read is bounded by timeout_per_read. Never
         // forward its bytes to the sink after a cancellation.
         self.transfer.check().map_err(io::Error::other)?;
         let n = self.stream.read(buf)?;
         self.transfer.check().map_err(io::Error::other)?;
+        Ok(n)
+    }
+
+    fn advance(&mut self, n: usize) {
         self.transfer
             .received
             .fetch_add(n as u64, Ordering::Release);
@@ -113,15 +206,41 @@ impl<R: Read> Read for AudioReader<'_, R> {
                 notify(interval);
             }
         }
+    }
+
+    fn read_part(&mut self, buf: &mut [u8]) -> Result<usize, FetchError> {
+        loop {
+            match self.read_checked(buf) {
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(FetchError::io(&e, INCOMPLETE)),
+            }
+        }
+    }
+
+    fn fill(&mut self, mut buf: &mut [u8]) -> Result<(), FetchError> {
+        while !buf.is_empty() {
+            let n = self.read_part(buf)?;
+            if n == 0 {
+                return Err(FetchError::Transient(INCOMPLETE.into()));
+            }
+            buf = &mut buf[n..];
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl<R: Read> Read for AudioReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.read_checked(buf)?;
+        self.advance(n);
         Ok(n)
     }
 }
 
-fn transfer_error(transfer: &Transfer, error: io::Error, fallback: &str) -> String {
-    if transfer.check().is_err() {
-        return CANCELLED.into();
-    }
-    if matches!(
+fn timed_out(error: &io::Error) -> bool {
+    matches!(
         error.kind(),
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
     ) || matches!(
@@ -129,55 +248,101 @@ fn transfer_error(transfer: &Transfer, error: io::Error, fallback: &str) -> Stri
             .get_ref()
             .and_then(|e| e.downcast_ref::<ureq::Error>()),
         Some(ureq::Error::Timeout(_))
-    ) {
-        return "音频传输超时，请重试".into();
+    )
+}
+
+fn transfer_error(transfer: &Transfer, error: io::Error, fallback: &str) -> String {
+    // This helper receives local buffer errors. A socket abort is separately
+    // classified as transient in FetchError::io.
+    if transfer.check().is_err() || error.kind() == io::ErrorKind::ConnectionAborted {
+        return CANCELLED.into();
+    }
+    if timed_out(&error) {
+        return TIMEOUT.into();
     }
     fallback.into()
 }
 
-struct AudioResponse<'a> {
-    stream: AudioReader<'a, ureq::BodyReader<'static>>,
+struct AudioInfo {
     header: [u8; 16],
     ext: &'static str,
     expected: Option<u64>,
+    etag: Option<String>,
 }
 
-impl AudioResponse<'_> {
+type AudioStream<'a> = AudioReader<'a, ureq::BodyReader<'static>>;
+
+fn single_header<'a>(
+    headers: &'a HeaderMap,
+    name: &'static str,
+) -> Result<Option<&'a str>, FetchError> {
+    let mut values = headers.get_all(name).iter();
+    let value = values
+        .next()
+        .map(|v| v.to_str())
+        .transpose()
+        .map_err(|_| BAD_RANGE)?;
+    if values.next().is_some() {
+        return Err(BAD_RANGE.into());
+    }
+    Ok(value)
+}
+
+// Weak validators and timestamps cannot prove the exact byte representation.
+fn strong_etag(tag: &str) -> bool {
+    tag.len() <= 1024
+        && tag
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .is_some_and(|v| v.bytes().all(|c| c.is_ascii_graphic() && c != b'"'))
+}
+
+struct AudioBody {
+    body: Body,
+    length: Option<u64>,
+    etag: Option<String>,
+    partial: bool,
+}
+
+impl<R: Read> AudioReader<'_, R> {
     /// The first 16 bytes have already been checked and written. Bound the
     /// next read even for a chunked response, never publishing the extra byte.
     fn copy_remaining(
         mut self,
+        expected: Option<u64>,
         output: &mut impl Write,
         mut written: impl FnMut(u64),
-    ) -> Result<(), String> {
-        let transfer = self.stream.transfer;
-        let mut total = self.header.len() as u64;
+    ) -> Result<(), FetchError> {
+        let transfer = self.transfer;
+        let mut total = transfer.received.load(Ordering::Acquire);
+        if total > MAX_AUDIO {
+            return Err(TOO_LARGE.into());
+        }
         let mut buf = [0u8; 32 * 1024];
         loop {
             let limit = (MAX_AUDIO + 1 - total).min(buf.len() as u64) as usize;
-            let n = match self.stream.read(&mut buf[..limit]) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(transfer_error(transfer, e, INCOMPLETE)),
-            };
+            let n = self.read_part(&mut buf[..limit])?;
+            if n == 0 {
+                break;
+            }
             total += n as u64;
             if total > MAX_AUDIO {
                 return Err(TOO_LARGE.into());
             }
-            if self.expected.is_some_and(|n| n < total) {
-                return Err(INCOMPLETE.into());
+            if expected.is_some_and(|n| n < total) {
+                return Err(CHANGED.into());
             }
             transfer.check()?;
             output
                 .write_all(&buf[..n])
                 .map_err(|e| transfer_error(transfer, e, "音频缓冲失败，请检查可用空间并重试"))?;
+            self.advance(n);
             transfer.check()?;
             written(total);
         }
         transfer.check()?;
-        if self.expected.is_some_and(|n| n != total) {
-            return Err(INCOMPLETE.into());
+        if expected.is_some_and(|n| n != total) {
+            return Err(FetchError::Transient(INCOMPLETE.into()));
         }
         Ok(())
     }
@@ -286,6 +451,18 @@ impl Server {
         params: &[(&str, &str)],
         seconds: u64,
     ) -> Result<Option<Body>, String> {
+        self.post_form(endpoint, params, Duration::from_secs(seconds), None)
+            .map(|response| response.map(Response::into_body))
+            .map_err(FetchError::message)
+    }
+
+    fn post_form(
+        &self,
+        endpoint: &str,
+        params: &[(&str, &str)],
+        timeout: Duration,
+        range: Option<(u64, &str)>,
+    ) -> Result<Option<Response<Body>>, FetchError> {
         if let Some(transfer) = &self.transfer {
             transfer.check()?;
         }
@@ -296,27 +473,43 @@ impl Server {
             ("c", "LumaMusic"),
             ("f", "json"),
         ];
-        let response = self
+        let mut request = self
             .agent
             .post(url.as_str())
-            .header("Accept-Encoding", "identity")
+            .header("Accept-Encoding", "identity");
+        if let Some((start, etag)) = range {
+            request = request
+                .header("Range", format!("bytes={start}-"))
+                .header("If-Range", etag);
+        }
+        let response = request
             .config()
-            .timeout_global(Some(Duration::from_secs(seconds)))
+            .timeout_global(Some(timeout))
             .build()
             .send_form(auth.into_iter().chain(params.iter().copied()))
             .map_err(|e| match e {
-                ureq::Error::Timeout(_) => "连接曲库超时，请稍后重试",
-                _ => "无法连接曲库，请检查地址、网络和 HTTPS 证书",
+                ureq::Error::Timeout(_) => FetchError::Transient("连接曲库超时，请稍后重试".into()),
+                ureq::Error::Io(e) => {
+                    FetchError::io(&e, "无法连接曲库，请检查地址、网络和 HTTPS 证书")
+                }
+                _ => FetchError::from("无法连接曲库，请检查地址、网络和 HTTPS 证书"),
             })?;
         if let Some(transfer) = &self.transfer {
             transfer.check()?;
         }
         match response.status().as_u16() {
-            200 => Ok(Some(response.into_body())),
+            200 => Ok(Some(response)),
+            206 if range.is_some() => Ok(Some(response)),
+            206 | 416 => Err(BAD_RANGE.into()),
             300..=399 => Err("曲库返回了重定向，请直接输入目标服务器地址".into()),
             401 | 403 | 405 => Err(AUTH_ERROR.into()),
             404 | 501 => Ok(None),
-            code => Err(format!("曲库请求失败（HTTP {code}）")),
+            code @ (408 | 502 | 503 | 504) if !response.headers().contains_key("retry-after") => {
+                Err(FetchError::Transient(format!(
+                    "曲库请求失败（HTTP {code}）"
+                )))
+            }
+            code => Err(format!("曲库请求失败（HTTP {code}）").into()),
         }
     }
 
@@ -390,18 +583,90 @@ impl Server {
         Ok(songs)
     }
 
+    fn audio_body(
+        &self,
+        song: &Song,
+        timeout: Duration,
+        range: Option<(u64, u64, &str)>,
+    ) -> Result<AudioBody, FetchError> {
+        let response = self
+            .post_form(
+                "stream.view",
+                &[("id", &song.id), ("format", "raw")],
+                timeout,
+                range.map(|(start, _, tag)| (start, tag)),
+            )?
+            .ok_or("未找到 OpenSubsonic 接口，请检查服务器地址")?;
+        let headers = response.headers();
+        if single_header(headers, "content-encoding")?
+            .is_some_and(|s| !s.eq_ignore_ascii_case("identity"))
+        {
+            return Err("曲库未返回原始音频数据，无法安全续传".into());
+        }
+        if let Some(mime) = response.body().mime_type() {
+            let mime = mime.to_ascii_lowercase();
+            if mime.starts_with("text/")
+                || mime.starts_with("multipart/")
+                || mime.ends_with("json")
+                || mime.ends_with("xml")
+            {
+                return Err("曲库没有返回支持的音频，请检查格式与播放权限".into());
+            }
+        }
+        let length = response.body().content_length();
+        if length.is_some_and(|n| n > MAX_AUDIO) {
+            return Err(TOO_LARGE.into());
+        }
+        if let Some(raw) = single_header(headers, "content-length")?
+            && (raw.parse::<u64>().ok() != length
+                || length.is_none()
+                || headers.contains_key("transfer-encoding"))
+        {
+            return Err(BAD_RANGE.into());
+        }
+        let etag = single_header(headers, "etag")?
+            .filter(|s| strong_etag(s))
+            .map(str::to_owned);
+        let partial = response.status().as_u16() == 206;
+        let section = single_header(headers, "content-range")?;
+        if partial {
+            let (start, size, original) = range.ok_or(BAD_RANGE)?;
+            if start >= size || etag.as_deref() != Some(original) {
+                return Err(CHANGED.into());
+            }
+            let valid = format!("bytes {start}-{}/{size}", size - 1);
+            if !section.is_some_and(|s| s.eq_ignore_ascii_case(&valid))
+                || length.is_some_and(|n| n != size - start)
+            {
+                return Err(BAD_RANGE.into());
+            }
+        } else if section.is_some() {
+            return Err(BAD_RANGE.into());
+        }
+        Ok(AudioBody {
+            body: response.into_body(),
+            length,
+            etag,
+            partial,
+        })
+    }
+
     fn open_audio<'a>(
         &self,
         song: &Song,
         transfer: &'a Transfer,
-    ) -> Result<AudioResponse<'a>, String> {
-        let response = self.request("stream.view", &[("id", &song.id), ("format", "raw")], 180);
-        transfer.check()?;
-        let body = response?;
-        let expected = body.content_length();
-        if expected.is_some_and(|n| n > MAX_AUDIO) {
-            return Err(TOO_LARGE.into());
+        timeout: Duration,
+    ) -> Result<(AudioInfo, AudioStream<'a>), FetchError> {
+        let AudioBody {
+            body,
+            length: expected,
+            etag,
+            ..
+        } = self.audio_body(song, timeout, None)?;
+        if expected.is_some_and(|n| n < 16) {
+            return Err("曲库未返回完整的音频数据".into());
         }
+        transfer.check()?;
         transfer
             .total
             .store(expected.unwrap_or(0), Ordering::Relaxed);
@@ -411,17 +676,78 @@ impl Server {
             next_update: Instant::now(),
         };
         let mut header = [0u8; 16];
-        stream
-            .read_exact(&mut header)
-            .map_err(|e| transfer_error(transfer, e, "曲库未返回完整的音频数据"))?;
+        stream.fill(&mut header)?;
         let ext = extension(&header).ok_or("曲库没有返回支持的音频，请检查格式与播放权限")?;
         transfer.check()?;
-        Ok(AudioResponse {
+        Ok((
+            AudioInfo {
+                header,
+                ext,
+                expected,
+                etag,
+            },
             stream,
-            header,
-            ext,
-            expected,
-        })
+        ))
+    }
+
+    fn resume_audio<'a>(
+        &self,
+        song: &Song,
+        transfer: &'a Transfer,
+        timeout: Duration,
+        audio: &mut AudioInfo,
+        reader: &progressive::Reader,
+    ) -> Result<AudioStream<'a>, FetchError> {
+        let offset = reader.ready_bytes();
+        let range = audio
+            .expected
+            .zip(audio.etag.as_deref())
+            .filter(|(size, _)| *size > offset)
+            .map(|(size, tag)| (offset, size, tag));
+        let response = self.audio_body(song, timeout, range)?;
+        transfer.check()?;
+        let mut stream = AudioReader {
+            stream: response.body.into_reader(),
+            transfer,
+            next_update: Instant::now(),
+        };
+        if !response.partial {
+            // A server may ignore Range on POST. In that case (or with no
+            // strong ETag) compare every previously published byte in place.
+            if response
+                .length
+                .is_some_and(|n| n < offset || audio.expected.is_some_and(|old| n != old))
+                || audio
+                    .etag
+                    .as_ref()
+                    .zip(response.etag.as_ref())
+                    .is_some_and(|(a, b)| a != b)
+            {
+                return Err(CHANGED.into());
+            }
+            let mut buf = [0u8; 32 * 1024];
+            let mut checked = 0;
+            while checked < offset {
+                let limit = (offset - checked).min(buf.len() as u64) as usize;
+                let n = stream.read_part(&mut buf[..limit])?;
+                if n == 0 {
+                    return Err(FetchError::Transient(INCOMPLETE.into()));
+                }
+                if !reader
+                    .matches_buffered(checked, &buf[..n])
+                    .map_err(|e| transfer_error(transfer, e, INCOMPLETE))?
+                {
+                    return Err(CHANGED.into());
+                }
+                checked += n as u64;
+            }
+            audio.expected = audio.expected.or(response.length);
+            audio.etag = response.etag;
+            transfer
+                .total
+                .store(audio.expected.unwrap_or(0), Ordering::Relaxed);
+        }
+        Ok(stream)
     }
 
     /// Run on the network worker. The callback must hand the reader to a
@@ -432,26 +758,39 @@ impl Server {
         ready: impl FnOnce(progressive::Reader, &'static str),
     ) -> Result<Option<String>, String> {
         let transfer = self.transfer.clone().unwrap_or_default();
-        let audio = self.open_audio(song, &transfer)?;
+        let mut attempts = Attempts {
+            transfer: &transfer,
+            deadline: Instant::now() + AUDIO_TIMEOUT,
+            retries: 0,
+        };
+        let (mut audio, mut first) =
+            attempts.run(None, |timeout| self.open_audio(song, &transfer, timeout))?;
         let ext = audio.ext.trim_start_matches('.');
-        let expected = audio.expected;
-        let (mut writer, reader) = progressive::channel(expected);
+        let (mut writer, reader) = progressive::channel(audio.expected);
         writer
             .write_all(&audio.header)
             .map_err(|e| transfer_error(&transfer, e, "无法开始缓冲音频"))?;
+        first.advance(audio.header.len());
         transfer.check()?;
         let lyrics = server_lyrics::begin(self, song);
         if let Ok(mut pending) = transfer.lyrics.lock() {
             *pending = Some(lyrics);
         }
         let mut pending = Some(ready);
-        let result = audio.copy_remaining(&mut writer, |total| {
-            if total >= START_BUFFER
-                && expected != Some(total)
-                && let Some(ready) = pending.take()
-            {
-                ready(reader.clone(), ext);
-            }
+        let mut first = Some(first);
+        let result = attempts.run(Some(&reader), |timeout| {
+            let stream = match first.take() {
+                Some(stream) => stream,
+                None => self.resume_audio(song, &transfer, timeout, &mut audio, &reader)?,
+            };
+            stream.copy_remaining(audio.expected, &mut writer, |total| {
+                if total >= START_BUFFER
+                    && audio.expected != Some(total)
+                    && let Some(ready) = pending.take()
+                {
+                    ready(reader.clone(), ext);
+                }
+            })
         });
         if let Err(error) = result {
             // A dropped, unfinished writer reports UnexpectedEof. Preserve
@@ -487,7 +826,9 @@ impl Server {
     #[cfg(test)]
     pub(crate) fn fetch(&self, song: &Song, dir: &Path) -> Result<StreamCache, String> {
         let transfer = self.transfer.clone().unwrap_or_default();
-        let audio = self.open_audio(song, &transfer)?;
+        let (audio, mut stream) = self
+            .open_audio(song, &transfer, AUDIO_TIMEOUT)
+            .map_err(FetchError::message)?;
 
         // Do not allocate a path while connecting, waiting for headers or
         // receiving a non-audio response. Only the magic bytes choose a suffix.
@@ -497,10 +838,13 @@ impl Server {
             .audio()
             .write_all(&audio.header)
             .map_err(|_| "无法写入临时音频文件")?;
+        stream.advance(audio.header.len());
         transfer.check()?;
         // Only fetch optional text after the destination is known to work.
         let lyrics = server_lyrics::begin(self, song);
-        audio.copy_remaining(cache.audio(), |_| {})?;
+        stream
+            .copy_remaining(audio.expected, cache.audio(), |_| {})
+            .map_err(FetchError::message)?;
         let input = std::fs::File::open(cache.path()).map_err(|_| "无法读取临时音频文件")?;
         rodio::Decoder::try_from(input).map_err(|_| UNSUPPORTED)?;
         transfer.check()?;
@@ -566,6 +910,14 @@ pub(crate) mod tests {
         listener: &TcpListener,
         endpoint: &str,
     ) -> (TcpStream, HashMap<String, String>) {
+        let (socket, form, _) = request_with_headers(listener, endpoint);
+        (socket, form)
+    }
+
+    pub(super) fn request_with_headers(
+        listener: &TcpListener,
+        endpoint: &str,
+    ) -> (TcpStream, HashMap<String, String>, HashMap<String, String>) {
         listener.set_nonblocking(true).unwrap();
         let start = std::time::Instant::now();
         let socket = loop {
@@ -591,23 +943,23 @@ pub(crate) mod tests {
             line.trim(),
             format!("POST /music/rest/{endpoint}.view HTTP/1.1")
         );
-        let mut length = 0;
+        let mut headers = HashMap::new();
         loop {
             line.clear();
             assert!(reader.read_line(&mut line).unwrap() > 0);
             if line.trim().is_empty() {
                 break;
             }
-            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                length = value.trim().parse().unwrap();
-            }
+            let (name, value) = line.split_once(':').unwrap();
+            headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
         }
+        let length = headers["content-length"].parse::<usize>().unwrap();
         let mut params = vec![0u8; length];
         reader.read_exact(&mut params).unwrap();
         let form: HashMap<_, _> = url::form_urlencoded::parse(&params).into_owned().collect();
         assert_eq!(form["apiKey"], "unit+test&only");
         assert!(!form.contains_key("u") && !form.contains_key("p"));
-        (socket, form)
+        (socket, form, headers)
     }
 
     pub(crate) fn respond(

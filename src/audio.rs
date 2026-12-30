@@ -1,14 +1,20 @@
 //! Local and progressive playback. Workers own all I/O, seeking, decoding and FFT.
 //! The audio callback only consumes buffered PCM and publishes mono samples.
 use crate::progressive::Reader;
-use rodio::{Decoder, OutputStream, OutputStreamBuilder, Source};
+use rodio::{
+    Decoder, OutputStream, OutputStreamBuilder, Source,
+    cpal::{
+        self,
+        traits::{DeviceTrait, HostTrait},
+    },
+};
 use rustfft::{Fft, FftPlanner, num_complex::Complex32};
 use std::{
     fs::File,
     io::Seek,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, MutexGuard, OnceLock,
         atomic::{
             AtomicBool, AtomicU32, AtomicU64,
             Ordering::{Acquire, Relaxed, Release},
@@ -18,6 +24,90 @@ use std::{
     thread,
     time::Duration,
 };
+
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub(crate) struct OutputInfo {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Default, Debug)]
+pub(crate) struct OutputStatus {
+    pub devices: Vec<OutputInfo>,
+    /// None explicitly selects the system default. Only a successful switch
+    /// changes this preference. Keep the last request separately for retry.
+    pub selected: Option<String>,
+    pub requested: Option<String>,
+    pub active: Option<String>,
+    pub default: Option<String>,
+    pub switching: bool,
+    pub refreshing: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Default)]
+struct RouteState {
+    status: OutputStatus,
+    generation: u64,
+    scan_generation: u64,
+    warning: Option<String>,
+    scan_error: Option<String>,
+}
+
+#[derive(Default)]
+struct Routing {
+    state: Mutex<RouteState>,
+    pending: AtomicBool,
+}
+
+impl Routing {
+    // Only snapshots and request numbers live under this lock. Device
+    // enumeration, opening and stream destruction must all happen outside.
+    fn lock(&self) -> MutexGuard<'_, RouteState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn request(&self, id: Option<String>) {
+        let mut state = self.lock();
+        state.generation = state.generation.wrapping_add(1);
+        state.status.requested = id;
+        state.status.switching = true;
+        state.status.error = None;
+        state.warning = None;
+        state.scan_error = None;
+        self.pending.store(true, Release);
+    }
+
+    fn close<D>(&self, device: &mut Option<D>) {
+        *device = None;
+        self.lock().status.active = None;
+    }
+
+    // Opening an output also enumerates the current hardware. Publish that
+    // inventory so a newly connected default can be named immediately. An
+    // older background refresh cannot overwrite a more recent snapshot.
+    fn scan(&self) -> Result<Endpoints, String> {
+        let generation = {
+            let mut state = self.lock();
+            state.scan_generation = state.scan_generation.wrapping_add(1);
+            state.scan_generation
+        };
+        let result = std::panic::catch_unwind(Endpoints::scan)
+            .unwrap_or_else(|_| Err("读取音频输出设备失败".into()));
+        let mut state = self.lock();
+        if state.scan_generation == generation {
+            match &result {
+                Ok(endpoints) => {
+                    state.scan_error = None;
+                    state.status.devices.clone_from(&endpoints.info);
+                    state.status.default.clone_from(&endpoints.default);
+                }
+                Err(message) => state.scan_error = Some(message.clone()),
+            }
+        }
+        result
+    }
+}
 
 #[derive(Clone)]
 pub struct Analysis {
@@ -59,6 +149,7 @@ enum Input {
 struct OutputControl {
     paused: AtomicBool,
     warning: Mutex<Option<String>>,
+    routing: Arc<Routing>,
 }
 
 impl OutputControl {
@@ -146,32 +237,107 @@ impl Playback {
     }
 }
 
+enum Command {
+    Playback(Option<Arc<Playback>>),
+    Route,
+}
+
 pub struct Engine {
-    tx: Sender<Option<Arc<Playback>>>,
+    tx: Sender<Command>,
     thread: Option<thread::JoinHandle<()>>,
     current: Option<Arc<Playback>>,
     volume: f32,
+    routing: Arc<Routing>,
 }
 
 impl Engine {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();
+        let routing = Arc::<Routing>::default();
+        let routes = routing.clone();
         // A failed spawn disconnects the channel. play() then reports the error.
         let worker_handle = thread::Builder::new()
             .name("Luma audio".into())
-            .spawn(move || worker(rx));
+            .spawn(move || worker(rx, routes));
         Self {
             tx,
             thread: worker_handle.ok(),
             current: None,
             volume: 1.,
+            routing,
         }
+    }
+
+    pub(crate) fn outputs(&self) -> OutputStatus {
+        let state = self.routing.lock();
+        let mut status = state.status.clone();
+        if !status.switching && status.error.is_none() {
+            status.error = state.scan_error.clone();
+        }
+        status
+    }
+
+    /// In default mode use the actual endpoint for per-device lyric timing.
+    pub(crate) fn output_key(&self) -> String {
+        let state = self.routing.lock();
+        let status = &state.status;
+        status
+            .active
+            .as_ref()
+            .or(status.selected.as_ref())
+            .or(status.default.as_ref())
+            .cloned()
+            .unwrap_or_else(|| "default".into())
+    }
+
+    /// Re-selecting the same id is intentional, including None after the
+    /// user has changed the OS default while the old stream is still alive.
+    pub(crate) fn select_output(&mut self, id: Option<String>) {
+        self.routing.request(id);
+        if self.tx.send(Command::Route).is_err() {
+            let mut state = self.routing.lock();
+            state.status.switching = false;
+            state.status.error = Some("音频线程无法启动".into());
+            self.routing.pending.store(false, Release);
+        }
+    }
+
+    pub(crate) fn refresh_outputs(&mut self) {
+        {
+            let mut state = self.routing.lock();
+            if state.status.refreshing {
+                return;
+            }
+            state.status.refreshing = true;
+        }
+        let routing = self.routing.clone();
+        // Some drivers take longer to enumerate than the PCM read-ahead.
+        // Keep probing off both the UI and the active decoder thread.
+        if thread::Builder::new()
+            .name("Luma outputs".into())
+            .spawn(move || {
+                let _ = routing.scan();
+                routing.lock().status.refreshing = false;
+            })
+            .is_err()
+        {
+            let mut state = self.routing.lock();
+            state.status.refreshing = false;
+            state.scan_error = Some("无法启动音频设备检测".into());
+        }
+    }
+
+    fn output_control(&self) -> Arc<OutputControl> {
+        Arc::new(OutputControl {
+            routing: self.routing.clone(),
+            ..Default::default()
+        })
     }
 
     fn submit(&mut self, playback: Playback) -> Result<(), String> {
         self.retire(Some(&playback.source_cancel));
         let next = Arc::new(playback);
-        if self.tx.send(Some(next.clone())).is_err() {
+        if self.tx.send(Command::Playback(Some(next.clone()))).is_err() {
             next.cancel(false);
             return Err("音频线程无法启动".into());
         }
@@ -187,7 +353,7 @@ impl Engine {
             0.,
             0.,
             self.volume,
-            Arc::default(),
+            self.output_control(),
         ))
     }
 
@@ -198,6 +364,19 @@ impl Engine {
         reader: Reader,
         extension: Option<&str>,
         duration: f32,
+    ) -> Result<(), String> {
+        self.play_stream_at(reader, extension, duration, 0., false)
+    }
+
+    /// Submit the stream once at the desired clock and pause state. A quality
+    /// change must never briefly play the start of the new recording.
+    pub(crate) fn play_stream_at(
+        &mut self,
+        reader: Reader,
+        extension: Option<&str>,
+        duration: f32,
+        position: f32,
+        paused: bool,
     ) -> Result<(), String> {
         let extension = extension
             .map(|ext| ext.trim().trim_start_matches('.'))
@@ -212,7 +391,24 @@ impl Engine {
             matches!(&current.input, Input::Stream { reader: previous, .. } if previous.same_stream(&reader))
         });
         let input = Input::Stream { reader, extension };
-        let mut next = Playback::new(input, 0., duration, self.volume, Arc::default());
+        let start = if position.is_finite() {
+            position.max(0.)
+        } else {
+            0.
+        };
+        let output = self.output_control();
+        output.paused.store(paused, Release);
+        let mut next = Playback::new(
+            input,
+            if duration > 0. {
+                start.min(duration)
+            } else {
+                start
+            },
+            duration,
+            self.volume,
+            output,
+        );
         if let Some(current) = reuse {
             next.source_cancel = current.source_cancel.clone();
         }
@@ -239,7 +435,7 @@ impl Engine {
 
     pub fn stop(&mut self) {
         self.retire(None);
-        let _ = self.tx.send(None);
+        let _ = self.tx.send(Command::Playback(None));
     }
 
     pub fn seek(&mut self, seconds: f32) -> Result<(), String> {
@@ -289,6 +485,18 @@ impl Engine {
         })
     }
 
+    /// The decoder publishes the source rate before handing PCM to the device.
+    /// Device mixing may run at a different rate.
+    pub(crate) fn source_rate(&self) -> Option<u32> {
+        self.current.as_ref()?.rate.get().copied()
+    }
+
+    pub(crate) fn is_paused(&self) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|p| p.output.paused.load(Acquire))
+    }
+
     pub fn ended(&self) -> bool {
         // Seeking to the end while paused must not start the next song.
         self.current
@@ -313,12 +521,16 @@ impl Engine {
     /// never reopens a device or changes the playback position.
     pub fn take_output_warning(&mut self) -> Option<String> {
         self.current
-            .as_ref()?
-            .output
-            .warning
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
+            .as_ref()
+            .and_then(|track| {
+                track
+                    .output
+                    .warning
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+            })
+            .or_else(|| self.routing.lock().warning.take())
     }
 }
 
@@ -334,8 +546,89 @@ impl Drop for Engine {
     }
 }
 
+// CPAL 0.16 exposes a portable display name, but no portable endpoint ID.
+// Include the duplicate count so removing one of two identically named
+// endpoints does not silently retarget its sibling.
+fn describe_outputs(names: &[String]) -> Vec<OutputInfo> {
+    names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let count = names.iter().filter(|other| *other == name).count();
+            let n = 1 + names[..i].iter().filter(|other| *other == name).count();
+            OutputInfo {
+                id: format!("cpal:{count}:{n}:{name}"),
+                name: if count > 1 {
+                    format!("{name} ({n})")
+                } else {
+                    name.clone()
+                },
+            }
+        })
+        .collect()
+}
+
+fn same_endpoint(left: &cpal::Device, right: &cpal::Device) -> bool {
+    #[cfg(windows)]
+    {
+        use cpal::platform::DeviceInner::Wasapi;
+        // The WASAPI backend compares IMMDevice endpoint IDs, including
+        // devices with identical display names. ASIO is an optional feature.
+        #[allow(irrefutable_let_patterns)]
+        if let (Wasapi(a), Wasapi(b)) = (left.as_inner(), right.as_inner()) {
+            return a == b;
+        }
+    }
+    matches!((left.name(), right.name()), (Ok(a), Ok(b)) if a == b)
+}
+
+struct Endpoints {
+    devices: Vec<cpal::Device>,
+    info: Vec<OutputInfo>,
+    default: Option<String>,
+}
+
+impl Endpoints {
+    fn scan() -> Result<Self, String> {
+        let host = cpal::default_host();
+        let default = host.default_output_device();
+        let mut devices: Vec<_> = match host.output_devices() {
+            Ok(outputs) => outputs.collect(),
+            Err(_) if default.is_some() => Vec::new(),
+            Err(_) => return Err("读取音频输出设备失败".into()),
+        };
+        let index = default.map(|endpoint| {
+            if let Some(i) = devices.iter().position(|d| same_endpoint(d, &endpoint)) {
+                // Open the OS-selected handle itself in default mode.
+                devices[i] = endpoint;
+                i
+            } else {
+                devices.push(endpoint);
+                devices.len() - 1
+            }
+        });
+        let names: Vec<_> = devices
+            .iter()
+            .map(|device| {
+                device
+                    .name()
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "未命名音频设备".into())
+            })
+            .collect();
+        let info = describe_outputs(&names);
+        let default = index.map(|i| info[i].id.clone());
+        Ok(Self {
+            devices,
+            info,
+            default,
+        })
+    }
+}
+
 trait OutputDevice: Sized {
-    fn open() -> Result<Self, String>;
+    fn open(id: Option<&str>, routing: &Routing) -> Result<(Self, String), String>;
     fn failed(&self) -> bool;
     fn attach(&mut self, render: Render);
 }
@@ -346,18 +639,28 @@ struct Device {
 }
 
 impl OutputDevice for Device {
-    fn open() -> Result<Self, String> {
+    fn open(id: Option<&str>, routing: &Routing) -> Result<(Self, String), String> {
+        let mut endpoints = routing.scan()?;
+        let target = id
+            .or(endpoints.default.as_deref())
+            .ok_or("找不到系统默认音频输出设备")?;
+        let index = endpoints
+            .info
+            .iter()
+            .position(|info| info.id == target)
+            .ok_or("所选音频设备已不可用，请刷新设备列表")?;
+        let endpoint = endpoints.devices.swap_remove(index);
         let failure = Arc::new(AtomicBool::new(false));
         let errors = failure.clone();
-        let mut stream = OutputStreamBuilder::from_default_device()
+        let mut stream = OutputStreamBuilder::from_device(endpoint)
             .and_then(|builder| {
                 builder
                     .with_error_callback(move |_| errors.store(true, Release))
                     .open_stream_or_fallback()
             })
-            .map_err(|_| "无法打开默认音频输出设备，请检查设备后点击播放重试")?;
+            .map_err(|_| "无法打开音频输出设备，请检查设备后重试")?;
         stream.log_on_drop(false);
-        Ok(Self { stream, failure })
+        Ok((Self { stream, failure }, target.to_owned()))
     }
 
     fn failed(&self) -> bool {
@@ -369,17 +672,107 @@ impl OutputDevice for Device {
     }
 }
 
-fn worker(rx: Receiver<Option<Arc<Playback>>>) {
+// Prepare the new stream in silence while the old one is still usable. A
+// newer request invalidates both success and failure from a slow driver.
+// Returns true if the previous renderer is no longer attached.
+fn route_output<D: OutputDevice>(
+    routing: &Routing,
+    device: &mut Option<D>,
+    output: Option<&OutputControl>,
+    start: bool,
+) -> bool {
+    if !start && !routing.pending.load(Acquire) {
+        return false;
+    }
+    let (generation, target) = {
+        let state = routing.lock();
+        let status = &state.status;
+        let target = if status.switching {
+            &status.requested
+        } else {
+            &status.selected
+        };
+        (state.generation, target.clone())
+    };
+    let candidate = std::panic::catch_unwind(|| D::open(target.as_deref(), routing))
+        .unwrap_or_else(|_| Err("无法打开音频输出设备".into()))
+        .and_then(|(new, id)| {
+            if new.failed() {
+                Err("音频输出设备已断开".into())
+            } else {
+                Ok((new, id))
+            }
+        });
+    finish_route(routing, generation, device, output, candidate)
+}
+
+fn finish_route<D: OutputDevice>(
+    routing: &Routing,
+    generation: u64,
+    device: &mut Option<D>,
+    output: Option<&OutputControl>,
+    candidate: Result<(D, String), String>,
+) -> bool {
+    let usable = device.as_ref().is_some_and(|d| !d.failed());
+    let mut state = routing.lock();
+    if generation != state.generation {
+        drop(state);
+        return false;
+    }
+    routing.pending.store(false, Release);
+    let switching = std::mem::take(&mut state.status.switching);
+    match candidate {
+        Ok((new, id)) => {
+            let old = device.replace(new);
+            if switching {
+                state.status.selected = state.status.requested.clone();
+            }
+            if state.status.selected.is_none() {
+                state.status.default = Some(id.clone());
+            }
+            state.status.active = Some(id);
+            if switching || state.status.requested == state.status.selected {
+                state.status.error = None;
+                state.warning = None;
+            }
+            drop(state);
+            // Join the old callback before reading the last whole frame.
+            drop(old);
+            true
+        }
+        Err(message) => {
+            let message = if usable {
+                format!("{message}。继续使用原输出设备")
+            } else {
+                message
+            };
+            state.status.error = Some(message.clone());
+            if !usable && let Some(control) = output {
+                control.failed(message);
+            } else {
+                state.warning = Some(message);
+            }
+            if !usable {
+                state.status.active = None;
+                drop(state);
+                *device = None;
+            }
+            !usable
+        }
+    }
+}
+
+fn worker(rx: Receiver<Command>, routing: Arc<Routing>) {
     let mut device = None;
     let mut decoder = None;
     loop {
         // After EOF, allow the last device buffer to drain before closing WASAPI.
         // Reuse the open stream if the next song arrives in the meantime.
-        let mut request = if device.is_some() && decoder.is_none() {
+        let first = if device.is_some() && decoder.is_none() {
             match rx.recv_timeout(Duration::from_millis(400)) {
                 Ok(request) => request,
                 Err(RecvTimeoutError::Timeout) => {
-                    device = None;
+                    routing.close(&mut device);
                     continue;
                 }
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -388,15 +781,24 @@ fn worker(rx: Receiver<Option<Arc<Playback>>>) {
             let Ok(request) = rx.recv() else { return };
             request
         };
-        // Collapse intermediate drag positions before doing any file I/O.
-        while let Ok(newer) = rx.try_recv() {
-            request = newer;
+        // A wake-up for output routing must never swallow a seek or stop.
+        let mut request = None;
+        for command in std::iter::once(first).chain(rx.try_iter()) {
+            if let Command::Playback(next) = command {
+                request = Some(next);
+            }
         }
-        let Some(track) = request else {
-            device = None;
-            decoder = None;
+        let Some(Some(track)) = request else {
+            if request.is_some() {
+                routing.close(&mut device);
+                decoder = None;
+            }
+            route_output(&routing, &mut device, None, false);
             continue;
         };
+        // A playback command may have consumed the last routing wake-up.
+        // Resolve it even if this cursor fails to load or is already at EOF.
+        route_output(&routing, &mut device, Some(&track.output), false);
         if track.cancelled.load(Acquire) {
             continue;
         }
@@ -407,7 +809,7 @@ fn worker(rx: Receiver<Option<Arc<Playback>>>) {
         if let Err(error) = result {
             if !track.cancelled.load(Acquire) {
                 let _ = track.error.set(error);
-                device = None;
+                routing.close(&mut device);
             }
             decoder = None;
         } else if track.ended.load(Acquire) {
@@ -512,6 +914,34 @@ fn prepare_stream(
         }
     }
     Ok(Some(decoder))
+}
+
+/// Check the requested clock on a separate cursor without touching the
+/// output device, current track or its pause state. Only a fully received
+/// replacement may retire a working stream.
+pub(crate) fn verify_replacement(
+    reader: &Reader,
+    extension: &str,
+    target: f32,
+) -> Result<(), String> {
+    if !reader.is_complete() || !target.is_finite() || target < 0. {
+        return Err(TRANSFER_ERROR.into());
+    }
+    let input = Input::Stream {
+        reader: reader.clone(),
+        extension: Some(extension.to_owned()),
+    };
+    let probe = Playback::new(input, target, 0., 0., Arc::default());
+    let mut decoder =
+        prepare_stream(&probe, reader, Some(extension))?.ok_or("新音质无法播放到当前位置")?;
+    let (rate, channels) = audio_format(&decoder)?;
+    // Rehearse the same 40 ms used to start the rendering engine. A short
+    // but valid final packet is acceptable if it contains a complete frame.
+    let samples = ((rate / 25) as usize * channels as usize).max(channels as usize);
+    if decoder.by_ref().take(samples).count() < channels as usize || reader.error().is_some() {
+        return Err("新音质无法在当前位置解码".into());
+    }
+    Ok(())
 }
 
 fn reached_end(track: &Playback, total: Option<Duration>) -> bool {
@@ -672,14 +1102,10 @@ fn update_output<D: OutputDevice>(
     pcm: &Arc<Buffer>,
     attached: &mut bool,
 ) {
-    if device.is_none() && !track.output.paused.load(Acquire) {
-        match D::open() {
-            Ok(output) => *device = Some(output),
-            Err(message) => {
-                track.output.failed(message);
-                return;
-            }
-        }
+    let routing = &track.output.routing;
+    let start = device.is_none() && !track.output.paused.load(Acquire);
+    if route_output(routing, device, Some(&track.output), start) {
+        *attached = false;
     }
     let Some(output) = device.as_mut() else {
         return;
@@ -687,14 +1113,22 @@ fn update_output<D: OutputDevice>(
     if output.failed() {
         // Retire the old callback before exposing recovery. No other consumer
         // may advance played when a replacement reads the absolute frame.
-        *device = None;
+        routing.close(device);
         *attached = false;
         if !track.ended.load(Acquire) {
-            track
-                .output
-                .failed("音频输出中断，已暂停。请确认输出设备后点击播放继续".into());
+            let message = "音频输出中断，已暂停。请确认输出设备后点击播放继续".to_owned();
+            let mut state = routing.lock();
+            if !state.status.switching {
+                state.status.error = Some(message.clone());
+            }
+            track.output.failed(message);
         }
-    } else if !*attached && !track.cancelled.load(Acquire) && !track.output.paused.load(Acquire) {
+    } else if !*attached
+        && !track.cancelled.load(Acquire)
+        && !track.ended.load(Acquire)
+        && !track.output.paused.load(Acquire)
+        && !routing.pending.load(Acquire)
+    {
         output.attach(Render::new(track.clone(), pcm.clone()));
         *attached = true;
     }
@@ -1044,7 +1478,19 @@ mod tests {
     use super::*;
     use std::{f32::consts::TAU, io::Write};
 
-    fn queued_engine(volume: f32) -> (Engine, Receiver<Option<Arc<Playback>>>) {
+    struct PlaybackRequests(Receiver<Command>);
+
+    impl PlaybackRequests {
+        fn recv(&self) -> Result<Option<Arc<Playback>>, mpsc::RecvError> {
+            loop {
+                if let Command::Playback(request) = self.0.recv()? {
+                    return Ok(request);
+                }
+            }
+        }
+    }
+
+    fn queued_engine(volume: f32) -> (Engine, PlaybackRequests) {
         let (tx, rx) = mpsc::channel();
         (
             Engine {
@@ -1052,8 +1498,9 @@ mod tests {
                 thread: None,
                 current: None,
                 volume,
+                routing: Arc::default(),
             },
-            rx,
+            PlaybackRequests(rx),
         )
     }
 
@@ -1067,9 +1514,9 @@ mod tests {
     }
 
     impl<const AVAILABLE: bool> OutputDevice for TestOutput<AVAILABLE> {
-        fn open() -> Result<Self, String> {
-            if AVAILABLE {
-                Ok(Self::default())
+        fn open(id: Option<&str>, _: &Routing) -> Result<(Self, String), String> {
+            if AVAILABLE && id != Some("missing") {
+                Ok((Self::default(), id.unwrap_or("system").to_owned()))
             } else {
                 Err("设备不可用".into())
             }
@@ -1086,6 +1533,144 @@ mod tests {
             }
             assert!(self.render.replace(render).is_none());
         }
+    }
+
+    #[test]
+    fn output_ids_survive_unrelated_reordering_and_distinguish_duplicates() {
+        let names = ["USB".into(), "Speakers".into(), "USB".into()];
+        let devices = describe_outputs(&names);
+        assert_ne!(devices[0].id, devices[2].id);
+        assert_ne!(devices[0].name, devices[2].name);
+        let reordered = describe_outputs(&["Speakers".into(), "USB".into(), "USB".into()]);
+        assert_eq!(devices[0], reordered[1]);
+        assert_eq!(devices[1], reordered[0]);
+        assert_eq!(devices[2], reordered[2]);
+        let single = describe_outputs(&["USB".into()]);
+        assert!(devices.iter().all(|d| d.id != single[0].id));
+    }
+
+    #[test]
+    fn switching_fixed_and_default_outputs_keeps_pcm_volume_pause_and_download() {
+        let (mut engine, requests) = queued_engine(0.5);
+        let (mut writer, reader) = crate::progressive::channel(None);
+        engine.play_stream(reader.clone(), Some("wav"), 9.).unwrap();
+        engine.seek(4.).unwrap();
+        let _ = requests.recv().unwrap();
+        let track = requests.recv().unwrap().unwrap();
+        track.rate.set(8000).unwrap();
+        let pcm = Arc::new(Buffer::new(8000, 1));
+        pcm.fill(&mut std::iter::repeat(0.25), 0);
+        let mut device: Option<TestOutput<true>> = None;
+        let mut attached = false;
+        update_output(&track, &mut device, &pcm, &mut attached);
+        let render = device.as_mut().unwrap().render.as_mut().unwrap();
+        assert_eq!(render.nth(159), Some(0.125));
+        assert_eq!(engine.output_key(), "system");
+        engine.pause();
+        engine.select_output(Some("usb".into()));
+        let pending = engine.outputs();
+        assert!(pending.switching && pending.selected.is_none());
+        assert_eq!(pending.requested.as_deref(), Some("usb"));
+        assert_eq!(pending.active.as_deref(), Some("system"));
+        update_output(&track, &mut device, &pcm, &mut attached);
+        assert!(!attached && !engine.is_playing());
+        assert_eq!(engine.position(), 4.02);
+        assert_eq!(engine.output_key(), "usb");
+        assert_eq!(engine.outputs().selected.as_deref(), Some("usb"));
+        writer.write_all(b"still downloading").unwrap();
+
+        engine.resume();
+        update_output(&track, &mut device, &pcm, &mut attached);
+        // Selecting default twice must actually open a new stream each time.
+        for frame in [160, 240] {
+            let render = device.as_mut().unwrap().render.as_mut().unwrap();
+            assert_eq!(render.frame, frame);
+            assert!(Arc::ptr_eq(&render.pcm, &pcm));
+            assert_eq!(render.nth(79), Some(0.125));
+            engine.select_output(None);
+            update_output(&track, &mut device, &pcm, &mut attached);
+            let next = device.as_mut().unwrap().render.as_mut().unwrap();
+            assert_eq!((next.frame, next.gain), (frame + 80, 0.));
+            assert!(engine.is_playing() && engine.outputs().selected.is_none());
+            assert_eq!(engine.output_key(), "system");
+        }
+        assert_eq!(engine.position(), 4.04);
+        assert!(reader.error().is_none() && engine.error().is_none());
+        writer.write_all(b"more").unwrap();
+        engine.stop();
+        assert!(writer.write_all(b"stopped").is_err());
+    }
+
+    #[test]
+    fn unavailable_selection_keeps_healthy_output_but_pauses_after_disconnect() {
+        let (mut engine, requests) = queued_engine(1.);
+        engine.play(Path::new("example.wav")).unwrap();
+        let track = requests.recv().unwrap().unwrap();
+        let pcm = Arc::new(Buffer::new(8000, 1));
+        pcm.fill(&mut std::iter::repeat(0.25), 0);
+        let mut device: Option<TestOutput<true>> = None;
+        let mut attached = false;
+        engine.select_output(Some("headphones".into()));
+        update_output(&track, &mut device, &pcm, &mut attached);
+        let render = device.as_mut().unwrap().render.as_mut().unwrap();
+        assert_eq!(render.nth(159), Some(0.25));
+        engine.select_output(Some("missing".into()));
+        update_output(&track, &mut device, &pcm, &mut attached);
+        let status = engine.outputs();
+        assert_eq!(status.requested.as_deref(), Some("missing"));
+        assert_eq!(status.active.as_deref(), Some("headphones"));
+        assert_eq!(status.selected, status.active);
+        assert!(!status.switching && status.error.is_some());
+        assert!(engine.is_playing() && attached && engine.error().is_none());
+        assert_eq!(engine.take_output_warning(), status.error);
+        assert!(engine.take_output_warning().is_none());
+        let active = device.as_mut().unwrap();
+        // No fade-in or restart on a failed switch.
+        assert_eq!(active.render.as_mut().unwrap().next(), Some(0.25));
+        active.failed = true;
+        engine.select_output(Some("missing".into()));
+        update_output(&track, &mut device, &pcm, &mut attached);
+        assert!(!engine.is_playing() && !attached && device.is_none());
+        assert!(engine.outputs().active.is_none());
+        assert_eq!(engine.output_key(), "headphones");
+        assert!(engine.take_output_warning().is_some());
+        engine.select_output(None);
+        update_output(&track, &mut device, &pcm, &mut attached);
+        assert!(!engine.is_playing() && engine.outputs().error.is_none());
+        engine.resume();
+        update_output(&track, &mut device, &pcm, &mut attached);
+        assert_eq!(device.unwrap().render.unwrap().frame, 161);
+    }
+
+    #[test]
+    fn obsolete_driver_results_cannot_commit_or_clear_the_newest_request() {
+        let output = OutputControl::default();
+        let routing = &output.routing;
+        let mut device: Option<TestOutput<true>> = None;
+        assert!(route_output(routing, &mut device, Some(&output), true));
+        for stale in [Some("usb"), Some("missing")] {
+            routing.request(stale.map(str::to_owned));
+            let generation = routing.lock().generation;
+            let candidate = TestOutput::<true>::open(stale, routing);
+            // Interleave a UI request between opening and committing the stream.
+            routing.request(Some("newest".into()));
+            assert!(!finish_route(
+                routing,
+                generation,
+                &mut device,
+                Some(&output),
+                candidate
+            ));
+            let state = routing.lock();
+            assert_eq!(state.status.active.as_deref(), Some("system"));
+            assert!(state.status.switching && routing.pending.load(Acquire));
+            assert!(state.status.error.is_none() && state.warning.is_none());
+        }
+        assert!(route_output(routing, &mut device, Some(&output), false));
+        let state = routing.lock();
+        assert_eq!(state.status.selected.as_deref(), Some("newest"));
+        assert_eq!(state.status.active, state.status.selected);
+        assert!(!state.status.switching && !routing.pending.load(Acquire));
     }
 
     #[test]
@@ -1302,6 +1887,66 @@ mod tests {
         wav[44 + 2_000] = 64;
         wav[44 + 6_000] = 192;
         wav
+    }
+
+    #[test]
+    #[ignore = "requires an audio device, muted synthetic PCM only"]
+    fn muted_output_device_round_trip() {
+        fn wait(engine: &Engine, ready: impl Fn() -> bool) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !ready() {
+                assert!(engine.error().is_none(), "audio source failed");
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "audio worker timed out"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        let mut engine = Engine::new();
+        engine.set_volume(0.);
+        engine.refresh_outputs();
+        wait(&engine, || !engine.outputs().refreshing);
+        let status = engine.outputs();
+        let default = status.default.expect("no default audio device");
+        assert!(status.devices.iter().any(|d| d.id == default));
+
+        let mut wav = pulse_bytes();
+        wav.resize(64_044, 128);
+        wav[4..8].copy_from_slice(&64_036u32.to_le_bytes());
+        wav[40..44].copy_from_slice(&64_000u32.to_le_bytes());
+        let (mut writer, reader) = crate::progressive::channel(Some(wav.len() as u64));
+        writer.write_all(&wav).unwrap();
+        writer.finish().unwrap();
+        engine.play_stream(reader.clone(), Some("wav"), 8.).unwrap();
+        wait(&engine, || engine.position() > 0.1);
+        engine.pause();
+        thread::sleep(Duration::from_millis(50));
+        let paused = engine.position();
+        engine.select_output(Some(default.clone()));
+        wait(&engine, || !engine.outputs().switching);
+        let fixed = engine.outputs();
+        assert!(fixed.selected.as_ref() == Some(&default) && fixed.active == fixed.selected);
+        assert!(!engine.is_playing() && engine.position() == paused && fixed.error.is_none());
+
+        engine.resume();
+        wait(&engine, || engine.position() > paused + 0.1);
+        engine.select_output(Some("nonexistent-test-device".into()));
+        wait(&engine, || !engine.outputs().switching);
+        assert!(engine.is_playing() && engine.take_output_warning().is_some());
+        assert!(engine.outputs().active.as_ref() == Some(&default));
+        let before = engine.position();
+        engine.select_output(None);
+        wait(&engine, || !engine.outputs().switching);
+        let automatic = engine.outputs();
+        assert!(automatic.selected.is_none() && automatic.error.is_none());
+        assert!(automatic.active.is_some() && automatic.active == automatic.default);
+        assert!(engine.position() >= before && engine.is_playing());
+        wait(&engine, || engine.position() > before + 0.1);
+        assert!(reader.error().is_none() && engine.error().is_none());
+        engine.stop();
+        wait(&engine, || engine.outputs().active.is_none());
     }
 
     fn pulse_file() -> (tempfile::TempDir, PathBuf) {

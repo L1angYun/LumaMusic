@@ -3,9 +3,9 @@ use crate::{
     design::*,
     karaoke,
     library::{self, History, Library, Line, Playlist, Track},
-    order, pacing, playlist, qq, qqview, report, sources, visuals,
+    order, pacing, playlist, qq, qqview, sources, visuals,
 };
-use chrono::{Datelike, Local};
+use chrono::Local;
 use egui::*;
 use std::{
     collections::HashSet,
@@ -24,12 +24,20 @@ mod immersive;
 mod lyric_editor;
 #[path = "lyric_finder.rs"]
 mod lyric_finder;
+#[path = "output_settings.rs"]
+mod output_settings;
 #[path = "playlist_update.rs"]
 mod playlist_update;
+#[path = "qq_account.rs"]
+mod qq_account;
+#[path = "qq_transport.rs"]
+mod qq_transport;
 #[path = "scene_picker.rs"]
 mod scene_picker;
 #[path = "session.rs"]
 mod session;
+#[path = "version_picker.rs"]
+mod version_picker;
 use session::{QueueId, ServerQueue};
 #[path = "player.rs"]
 mod player;
@@ -37,6 +45,8 @@ mod player;
 mod relink;
 #[path = "shell.rs"]
 mod shell;
+#[path = "window_drag.rs"]
+mod window_drag;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Page {
@@ -46,7 +56,6 @@ enum Page {
     List(usize),
     Qq,
     Server,
-    Report,
     Settings,
 }
 enum Msg {
@@ -74,12 +83,15 @@ pub struct App {
     page: Page,
     query: String,
     sort: u8,
-    year: i32,
     current: Option<usize>,
     queue: Vec<QueueId>,
     back: order::Shuffle<QueueId>,
     cycle_mode: u8,
     engine: audio::Engine,
+    output: output_settings::OutputSettings,
+    media: crate::system_media::SystemMedia,
+    overlay: crate::lyric_overlay::Overlay,
+    versions: version_picker::Versions,
     loaded: bool,
     resume_at: f32,
     volume: f32,
@@ -134,6 +146,8 @@ pub struct App {
     pending: HashSet<PathBuf>,
     busy: usize,
     qq: qqview::QqView,
+    deck: qq_transport::Deck,
+    account: qq_account::Account,
     sources: sources::Sources,
     capture: Option<Capture>,
 }
@@ -166,7 +180,7 @@ fn worker<T: Send + 'static>(
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let ctx = &cc.egui_ctx;
-        setup(ctx);
+        setup_native(ctx);
         let args: Vec<String> = std::env::args().collect();
         let arg = |k: &str| args.windows(2).find(|p| p[0] == k).map(|p| p[1].as_str());
         let sample_window = args.iter().any(|a| a == "--sample-window");
@@ -195,6 +209,7 @@ impl App {
                     .unwrap_or(default_frames),
                 sample_window,
             )
+            .sample_updates(args.iter().any(|a| a == "--sample-updates"))
             .scenarios(sample_scroll, restore, scenes, cc)
             .sample_player(player, !args.iter().any(|a| a == "--from-dock"))
         });
@@ -208,7 +223,17 @@ impl App {
         } else {
             Library::load()
         };
-        Self::with_state(ctx, visuals::Visuals::from_state(cc), lib, &args, capture)
+        let mut player =
+            Self::with_state(ctx, visuals::Visuals::from_state(cc), lib, &args, capture);
+        if player.capture.is_none() {
+            player.engine.refresh_outputs();
+            #[cfg(windows)]
+            {
+                window_drag::attach(cc);
+                player.account.restore_saved(ctx);
+            }
+        }
+        player
     }
     fn with_state(
         ctx: &Context,
@@ -278,19 +303,23 @@ impl App {
             }
         });
         let now = Instant::now();
+        let quality = crate::qq_native::Quality::from_key(lib.settings["qq_quality"].as_str());
         let mut a = Self {
             ctx: ctx.clone(),
             catalog_cache: Default::default(),
             page: Page::Home,
             query: String::new(),
             sort: 0,
-            year: Local::now().year(),
             current: restored.current,
             queue: restored.queue.into_iter().map(QueueId::Local).collect(),
             resume_at: restored.seconds,
             back: Default::default(),
             cycle_mode: s["cycle"].as_u64().unwrap_or(0).min(3) as u8,
             engine,
+            output: Default::default(),
+            media: Default::default(),
+            overlay: Default::default(),
+            versions: Default::default(),
             loaded: false,
             volume,
             previous: volume.max(0.4),
@@ -343,7 +372,9 @@ impl App {
             thumbs: crate::artwork::Cache::new(200),
             pending: HashSet::new(),
             busy: 0,
-            qq: Default::default(),
+            qq: qqview::QqView::landing(),
+            deck: qq_transport::Deck::new(quality),
+            account: Default::default(),
             sources: Default::default(),
             capture,
             lib,
@@ -417,8 +448,35 @@ impl App {
             }
             a.page = match arg("--page") {
                 Some("qq") => {
+                    a.qq.select_section(0);
                     if let Some(q) = arg("--query") {
                         a.qq.submit(ctx, q.into())
+                    }
+                    Page::Qq
+                }
+                Some("discover") => Page::Qq,
+                Some("qqradio") => {
+                    a.qq.sample_radio();
+                    Page::Qq
+                }
+                Some("qqcharts") => {
+                    a.qq.select_section(3);
+                    Page::Qq
+                }
+                Some("qqaccount") => {
+                    a.account.open();
+                    Page::Qq
+                }
+                Some("qqquality") => {
+                    a.deck.options = true;
+                    Page::Qq
+                }
+                Some("qqplaylist") => {
+                    if let Some(id) = arg("--playlist")
+                        .and_then(|value| value.parse::<i64>().ok())
+                        .filter(|i| *i > 0)
+                    {
+                        a.qq.open_list(id);
                     }
                     Page::Qq
                 }
@@ -426,12 +484,11 @@ impl App {
                     a.qq.select_section(2);
                     Page::Qq
                 }
-                Some("qqreport") => {
-                    a.qq.select_section(3);
-                    Page::Qq
-                }
-                Some("qqlists") => {
+                Some(page @ ("qqlists" | "qqversion")) => {
                     a.qq.select_list(0);
+                    if page == "qqversion" {
+                        a.choose_version(0, 0);
+                    }
                     Page::Qq
                 }
                 Some("lyricfind") => {
@@ -450,11 +507,14 @@ impl App {
                     a.queue_open = true;
                     Page::Home
                 }
-                Some("report") => Page::Report,
                 Some("settings") => Page::Settings,
                 Some("server") => Page::Server,
                 _ => Page::Home,
             };
+        } else if args.iter().any(|a| a == "--qq-login") {
+            // Open the account chooser only. Scanning still needs an explicit selection.
+            a.page = Page::Qq;
+            a.account.open();
         }
         a
     }
@@ -467,6 +527,9 @@ impl App {
         self.notice = Some((Instant::now(), s.into()));
     }
     fn track(&self) -> Track {
+        if let Some(t) = &self.deck.track {
+            return t.clone();
+        }
         self.remote
             .as_ref()
             .map(|r| r.0.clone())
@@ -479,10 +542,25 @@ impl App {
             .iter()
             .filter_map(|i| self.lib.tracks.get(i.local()?).map(|t| &t.path))
             .collect();
+        let (current, seconds, occurrence) = self.deck.bookmark.unwrap_or_else(|| {
+            (
+                self.current,
+                if self.remote.is_some() {
+                    0.
+                } else {
+                    self.position()
+                },
+                if self.current.is_some() {
+                    self.occurrence()
+                } else {
+                    0
+                },
+            )
+        });
         serde_json::json!({
-            "queue":queue, "occurrence":if self.current.is_some() { self.occurrence() } else { 0 },
-            "seconds": if self.remote.is_some() {0.} else {self.position()},
-            "current":self.current.and_then(|i|self.lib.tracks.get(i)).map(|t|&t.path),
+            "queue":queue, "occurrence":occurrence,
+            "seconds":seconds,"qq_quality":self.deck.quality.key(),
+            "current":current.and_then(|i|self.lib.tracks.get(i)).map(|t|&t.path),
             "remember":self.remember, "mode":self.mode, "volume":self.volume,
             "glass":self.glass, "intensity":self.intensity, "scene_fps":self.scene_fps,
             "cycle":self.cycle_mode, "reduced":self.reduced, "steady_desktop":self.steady
@@ -518,7 +596,7 @@ impl App {
                 r.center().x,
                 r.center().y,
                 r.width() * 0.44,
-                S::Music1,
+                S::Music,
                 pale(165),
             );
         }
@@ -611,7 +689,7 @@ impl App {
                 r.center().x,
                 r.center().y,
                 r.width() * 0.51,
-                S::Music1,
+                S::Music,
                 pale(168),
             );
         }
@@ -737,7 +815,7 @@ impl App {
                         self.back.slot = slot;
                         self.queue
                             .extend((before..self.lib.tracks.len()).map(QueueId::Local));
-                        if self.current.is_none() && self.remote.is_none() {
+                        if self.current.is_none() && self.remote.is_none() && !self.deck.active() {
                             self.current = Some(before);
                             self.load_art(ctx);
                         }
@@ -808,7 +886,7 @@ impl App {
                     }
                 }
                 Msg::Art(p, linked, img, palette, lines) => {
-                    if self.remote.is_none() && p == self.track().path {
+                    if !self.deck.active() && self.remote.is_none() && p == self.track().path {
                         if self.track().lyric_file == linked {
                             self.lines = lines;
                         }
@@ -825,6 +903,9 @@ impl App {
         }
     }
     fn cadence(&self, ctx: &Context) -> pacing::Cadence {
+        if window_drag::moving() {
+            return pacing::Cadence::After(Duration::from_millis(34));
+        }
         ctx.input(|i| {
             pacing::State {
                 focused: i.focused,
@@ -854,17 +935,88 @@ impl App {
         ))
     }
 
+    fn media_input(&mut self) {
+        use crate::system_media::Command;
+        // Drain bounded bursts so holding a button cannot starve decoder progress.
+        for n in 0..16 {
+            let Some(command) = self.media.try_recv() else {
+                break;
+            };
+            if n == 15 {
+                self.ctx.request_repaint();
+            }
+            if !self.loaded && self.server_queue.pending.is_none() {
+                continue;
+            }
+            match command {
+                Command::Play if !self.engine.is_playing() && !self.sources.song_pending() => {
+                    self.toggle()
+                }
+                Command::Pause if self.engine.is_playing() || self.sources.song_pending() => {
+                    self.toggle()
+                }
+                Command::Next => self.step(false, false),
+                Command::Previous => self.step(true, false),
+                Command::Seek(t) if self.loaded && !self.sources.song_pending() => self.seek(t),
+                _ => {}
+            }
+        }
+    }
+    fn sync_media(&mut self, ctx: &Context, frame: &eframe::Frame) {
+        if self.capture.is_some() {
+            return;
+        }
+        let track = self
+            .deck
+            .track
+            .as_ref()
+            .or_else(|| self.remote.as_ref().map(|r| &r.0))
+            .or_else(|| self.current.and_then(|i| self.lib.tracks.get(i)));
+        let playing = self.engine.is_playing();
+        let pos = self.position();
+        if self.overlay.is_open() {
+            let offset = self.device_offset();
+            self.overlay.set_reduced(self.reduced);
+            self.overlay.show(
+                ctx,
+                track.unwrap_or(&Track::default()),
+                &self.lines,
+                pos,
+                offset,
+                playing,
+            );
+        }
+        let duration = if self.loaded { self.duration() } else { 0. };
+        if let Err(error) = self.media.sync(
+            ctx,
+            frame,
+            track.filter(|_| self.loaded),
+            playing,
+            pos,
+            duration,
+        ) {
+            self.say(error);
+        }
+    }
     fn tick(&mut self, ctx: &Context) {
         self.events(ctx);
+        if self.capture.is_none() {
+            self.poll_output();
+            self.media_input();
+        }
         let now = Instant::now();
+        self.poll_qq(ctx);
+        self.poll_account(ctx);
         if self
             .timer
             .take_if_due(now, self.loaded && self.engine.ended())
         {
+            self.cancel_qq_buffering();
             self.sources.cancel_song();
             self.server_queue.pending = None;
             if self.engine.ended() {
                 self.engine.stop();
+                self.release_qq_audio();
                 self.loaded = false;
                 self.resume_at = 0.;
             } else if self.engine.is_playing() {
@@ -883,14 +1035,20 @@ impl App {
                 self.say(message);
             }
             if let Some(e) = self.engine.error() {
+                if self.deck.active() {
+                    self.qq_decode_error(e.clone());
+                }
                 self.say(e);
                 self.engine.stop();
                 self.loaded = false;
             } else {
                 let pos = self.engine.position();
                 let delta = self.ledger.delta(pos, dt);
-                if self.remember && delta > 0. {
+                if !self.deck.active() && self.remember && delta > 0. {
                     self.record_progress(delta);
+                }
+                if !self.deck.active() {
+                    self.poll_lyric_loop();
                 }
                 if self.engine.ended() {
                     self.step(false, true);
@@ -898,18 +1056,26 @@ impl App {
             }
         }
         self.poll_server(ctx);
+        self.poll_versions();
         if self.engine.is_playing() {
             let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
             if !self.reduced && !minimized {
                 self.time += dt.min(0.12);
             }
         }
+        if self.overlay.is_open()
+            && !self.reduced
+            && self.engine.is_playing()
+            && !self.lines.is_empty()
+        {
+            pacing::after(ctx, Duration::from_millis(33));
+        }
         match self.cadence(ctx) {
             pacing::Cadence::Idle => {}
             pacing::Cadence::After(delay) => pacing::after(ctx, delay),
             pacing::Cadence::Vsync => ctx.request_repaint(),
         }
-        if self.dirty {
+        if self.dirty && !window_drag::moving() {
             if self.last_save.elapsed() >= Duration::from_secs(8) {
                 self.save_now()
             } else {
@@ -925,7 +1091,18 @@ impl App {
                 .filter_map(|f| f.path.clone())
                 .collect::<Vec<_>>()
         });
-        if !dropped.is_empty() && self.lyric_editor.is_none() && self.finder.is_none() {
+        if !dropped.is_empty()
+            && self.lyric_editor.is_none()
+            && self.finder.is_none()
+            && !self.versions.open()
+        {
+            if self.deck.active()
+                && let [file] = dropped.as_slice()
+                && crate::qq_text_import::extra_extension(file)
+            {
+                self.attach_qq_words(file);
+                return;
+            }
             let (lyrics, files): (Vec<_>, Vec<_>) = dropped.into_iter().partition(|p| {
                 p.extension().is_some_and(|e| {
                     ["lrc", "qrc", "ttml"]
@@ -935,6 +1112,10 @@ impl App {
             });
             if !files.is_empty() {
                 self.scan_with_lyrics(files, lyrics);
+            } else if let [file] = lyrics.as_slice()
+                && self.deck.active()
+            {
+                self.attach_qq_words(file);
             } else if let ([file], Some(i), None) =
                 (lyrics.as_slice(), self.current, self.remote.as_ref())
             {
@@ -978,6 +1159,12 @@ impl App {
             self.scene_fps,
             self.pure,
         );
+        let report = if crate::qq_catalog_port::enabled() {
+            let (lists, songs, search) = self.qq.sample_counts();
+            format!("{report}\ncatalog=stdio playlists={lists} songs={songs} search={search}")
+        } else {
+            report
+        };
         if let Err(error) = fs::write(c.out.with_extension("txt"), report) {
             eprintln!("Could not save snapshot diagnostics: {error}");
         }
@@ -997,12 +1184,25 @@ impl eframe::App for App {
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
         BASE.to_normalized_gamma_f32()
     }
-    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
         if self.page != Page::Server || self.deep {
             self.sources.deactivate();
         }
         self.tick(ctx);
-        self.shortcuts(ctx);
+        let can_drag = !self.full
+            && !self.reveal.lifting()
+            && !Popup::is_any_open(ctx)
+            && self.finder.is_none()
+            && self.lyric_editor.is_none()
+            && !self.versions.open()
+            && !self.library_action_open()
+            && self.relocation.is_none()
+            && !self.updates.reviewing()
+            && (self.page != Page::Qq || self.deep || !self.qq.dialog_open());
+        window_drag::begin_layout(ctx.pixels_per_point(), can_drag);
+        if !self.account.visible() && !self.deck.options {
+            self.shortcuts(ctx);
+        }
         if let Some((open, banner)) = self.capture.as_ref().and_then(Capture::player_request) {
             self.deep = open;
             self.reveal.from_banner = banner;
@@ -1044,10 +1244,17 @@ impl eframe::App for App {
             });
         self.lyric_dialog(ctx);
         self.lyrics_window(ctx);
+        self.version_dialog(ctx);
+        self.qq_options(ctx);
+        self.account_window(ctx);
+        self.sync_media(ctx, frame);
         self.snapshot(ctx);
     }
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.account.close();
+        crate::qq_native::disconnect();
         self.save_now();
+        self.media.clear();
         self.engine.stop();
         if let Some(gl) = gl {
             self.fx.destroy(gl);

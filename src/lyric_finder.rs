@@ -2,7 +2,8 @@
 //! No audio, library paths or account material ever leave the player here.
 use super::*;
 use crate::{
-    lyric_sources::{self, Candidate},
+    library::{QqList, QqSong},
+    lyric_sources::{self, Candidate, Lyrics},
     qq_share::Share,
     qqmeta::Hit,
 };
@@ -37,11 +38,11 @@ enum Choices {
         raw: String,
         lines: Vec<Line>,
         source: &'static str,
-        summary: String,
+        version: Box<PreviewVersion>,
     },
 }
 impl Choices {
-    fn preview(raw: String, summary: String, source: &'static str) -> Reply {
+    fn preview(Lyrics { raw, song }: Lyrics, source: &'static str) -> Reply {
         let lines = if source == AMLL {
             crate::ttml::parse(&raw)
         } else {
@@ -50,18 +51,29 @@ impl Choices {
         if lines.is_empty() {
             return Err("没有有效的歌词行，请尝试其他版本".into());
         }
+        let version = Box::new(PreviewVersion {
+            summary: if song.title.is_empty() && !song.mid.is_empty() {
+                format!("QQ 音乐 · {}", song.mid)
+            } else {
+                summary(&song.title, &song.artist, &song.album)
+            },
+            song,
+            span: lyric_span(&lines),
+            review: None,
+        });
         Ok(Self::Preview {
             raw,
             lines,
             source,
-            summary,
+            version,
         })
     }
-    fn amll(key: QqKey, summary: String, active: &AtomicBool) -> Reply {
-        let Some(raw) = lyric_sources::amll(&key.0, key.1, active)? else {
+    fn amll(key: QqKey, mut song: QqSong, active: &AtomicBool) -> Reply {
+        let Some(lyrics) = lyric_sources::amll(&key.0, key.1, active)? else {
             return Err(LookupError::Missing(key));
         };
-        Self::preview(raw, summary, AMLL)
+        song.mid = qq_label(&key);
+        Self::preview(lyrics.with_selection(song), AMLL)
     }
 }
 type Reply = Result<Choices, LookupError>;
@@ -77,11 +89,141 @@ impl Drop for Pending {
     }
 }
 
-#[derive(PartialEq, Eq)]
-struct Replacement {
-    target: PathBuf,
-    original: PathBuf,
+struct PreviewVersion {
+    song: QqSong,
+    summary: String,
+    span: Option<(f32, f32)>,
+    review: Option<Review>,
+}
+
+// The public suggestion contains no recording length. A locally saved QQ
+// playlist may know it. Never infer it from a title, a filename or the lyrics.
+fn qq_duration(mid: &str, lists: &[QqList]) -> Option<f32> {
+    if mid.is_empty() {
+        return None;
+    }
+    let mut times = lists
+        .iter()
+        .flat_map(|list| &list.songs)
+        .filter(|song| song.mid == mid && song.duration.is_finite() && song.duration > 0.)
+        .map(|song| song.duration);
+    let first = times.next()?;
+    let (mut low, mut high) = (first, first);
+    for t in times {
+        low = low.min(t);
+        high = high.max(t);
+        if high - low > 3. {
+            return None;
+        }
+    }
+    Some(first)
+}
+
+// Count only actual timing marks, including explicit word ends outside the
+// first 200 displayed rows. Companion text never contributes a timestamp.
+fn lyric_span(lines: &[Line]) -> Option<(f32, f32)> {
+    let mut first = f32::INFINITY;
+    let mut last = f32::NEG_INFINITY;
+    for line in lines {
+        for seconds in std::iter::once(line.time)
+            .chain(line.end)
+            .chain(line.words.iter().map(|w| w.0))
+            .chain(line.word_ends.iter().flatten().copied())
+            .filter(|v| v.is_finite() && *v >= 0.)
+        {
+            first = first.min(seconds);
+            last = last.max(seconds);
+        }
+    }
+    (first <= last).then_some((first, last))
+}
+
+#[derive(Clone)]
+struct Review {
+    local: Track,
     generation: u64,
+    timing: String,
+    warning: String,
+}
+
+impl Review {
+    fn current(&self, t: &Track, generation: u64) -> bool {
+        let local = &self.local;
+        self.generation == generation
+            && local.path == t.path
+            && local.lyric_file == t.lyric_file
+            && local.title == t.title
+            && local.artist == t.artist
+            && local.album == t.album
+            && local.duration.to_bits() == t.duration.to_bits()
+            && local.lyric_delay_ms == t.lyric_delay_ms
+    }
+
+    fn new(version: &PreviewVersion, track: &Track, generation: u64) -> Self {
+        let mut song = version.song.clone();
+        let mut local = track.clone();
+        // An ID-only link or an untagged recording is not a title mismatch.
+        // Exclude unknown fields from the shared QQ recording comparison.
+        let known_title = !song.title.trim().is_empty() && !local.title.trim().is_empty();
+        if !known_title {
+            song.title = "未标注".into();
+            local.title.clone_from(&song.title);
+        }
+        let unknown_album = |a: &str| {
+            matches!(
+                a.trim().to_ascii_lowercase().as_str(),
+                "" | "未知专辑" | "未知" | "unknown album" | "unknown" | "<unknown>"
+            )
+        };
+        if unknown_album(&song.album) || unknown_album(&local.album) {
+            song.album.clear();
+            local.album.clear();
+        }
+        let row =
+            qq::match_rows(std::slice::from_ref(&song), std::slice::from_ref(&local)).remove(0);
+        let mut reasons = Vec::new();
+        if row.kind == qq::MatchKind::Missing {
+            let reason = if row.candidates.is_empty() {
+                qq::candidate_reason(&song, &local)
+            } else {
+                row.reason
+            };
+            let reason = reason.replace("歌单", "候选");
+            reasons.push(if known_title {
+                reason
+            } else {
+                reason
+                    .replace("歌名、歌手相同", "歌手相同")
+                    .replace("歌名相同 · ", "")
+            });
+        }
+        let mut timing = vec![format!("本地 {}", duration_label(track.duration))];
+        if song.duration > 0. && song.duration.is_finite() {
+            timing.push(format!("候选 {}", duration_label(song.duration)));
+        }
+        if let Some((start, end)) = version.span {
+            timing.push(format!("歌词 {}–{}", clock_text(start), clock_text(end)));
+            // A long intro, a short lyric or an instrumental outro says
+            // nothing about recording length. Only an overrun is evidence.
+            let delay = track.lyric_delay_ms as f32 / 1000.;
+            if let Some(over) = time_difference(end + delay, track.duration).filter(|v| *v > 8.) {
+                let adjusted = if delay == 0. { "" } else { "校时后" };
+                reasons.insert(0, format!("歌词{adjusted}超出本地时长 {over:.0} 秒"));
+            }
+        }
+        if reasons.is_empty()
+            && !song.album.is_empty()
+            && version_name(&song.album) != version_name(&local.album)
+        {
+            timing.push("专辑不同".into());
+        }
+        Self {
+            local: track.clone(),
+            generation,
+            timing: timing.join(" · "),
+            warning: reasons.join(" · "),
+        }
+    }
 }
 
 pub(super) struct Finder {
@@ -97,7 +239,7 @@ pub(super) struct Finder {
     error: String,
     target: Option<PathBuf>,
     filter: String,
-    replace: Option<Replacement>,
+    replace: Option<Review>,
     generation: u64,
     direct_edit: bool,
 }
@@ -177,7 +319,7 @@ impl Finder {
             self.error = "未能启动查询".into();
         }
     }
-    fn poll(&mut self) {
+    fn poll(&mut self, lists: &[QqList]) {
         use std::sync::mpsc::TryRecvError;
         let Some(pending) = self.pending.as_ref() else {
             return;
@@ -186,6 +328,15 @@ impl Finder {
             Err(TryRecvError::Empty) => return,
             Err(_) => self.error = "歌词查询已中断".into(),
             Ok(Ok(mut c)) => {
+                if let Choices::Preview {
+                    source, version, ..
+                } = &mut c
+                    && *source == AMLL
+                    && version.song.duration <= 0.
+                    && let Some(duration) = qq_duration(&version.song.mid, lists)
+                {
+                    version.song.duration = duration;
+                }
                 self.rank(&mut c);
                 // While loading a candidate the list stays available for retry.
                 // A successful preview can return to it without another request.
@@ -231,13 +382,14 @@ impl Finder {
         self.reset_results();
         if let Some(key) = self.id.clone() {
             self.missing.remove(&key);
-            let name = if self.title.is_empty() {
-                format!("QQ 音乐 · {}", qq_label(&key))
-            } else {
-                summary(&self.title, &self.artist, &self.album)
+            let song = QqSong {
+                title: self.title.clone(),
+                artist: self.artist.clone(),
+                album: self.album.clone(),
+                ..Default::default()
             };
             self.request(ctx, "正在查询 AMLL 歌词", move |active| {
-                Choices::amll(key, name, active)
+                Choices::amll(key, song, active)
             });
         }
     }
@@ -454,8 +606,12 @@ impl Finder {
         let mut choose = None;
         let mut load = None;
         let mut content = r;
-        let message = if self.replace.is_some() {
-            "该曲目已关联歌词，确认更换？原文件仍保留。"
+        let message = if let Some(check) = &self.replace {
+            match (check.local.lyric_file.is_some(), check.warning.is_empty()) {
+                (true, true) => "该曲目已关联歌词，确认更换？原文件仍保留。",
+                (true, false) => "版本可能不符。仍要更换歌词？原文件会保留。",
+                (false, _) => "版本可能不符。仍要关联到这首歌？",
+            }
         } else {
             &self.error
         };
@@ -534,9 +690,10 @@ impl Finder {
                     raw: _,
                     lines,
                     source,
-                    summary,
+                    version,
                 } = data
                 {
+                    let summary = &version.summary;
                     let info = if lines.iter().any(|l| !l.words.is_empty()) {
                         "逐字"
                     } else if lines[0].time >= 0. {
@@ -554,6 +711,23 @@ impl Finder {
                         .truncate(),
                     )
                     .on_hover_text(summary);
+                    if let Some(check) = &version.review {
+                        if !check.warning.is_empty() {
+                            ui.add(
+                                Label::new(
+                                    RichText::new(format!("请核对版本 · {}", check.warning))
+                                        .font(font(14., 1))
+                                        .color(HEART),
+                                )
+                                .wrap(),
+                            );
+                        }
+                        ui.add(
+                            Label::new(RichText::new(&check.timing).font(font(13., 0)).color(DIM))
+                                .truncate(),
+                        )
+                        .on_hover_text(&check.timing);
+                    }
                     ui.separator();
                 } else {
                     let header = match data {
@@ -604,10 +778,7 @@ impl Finder {
                                     let (info, mismatch) = candidate_info(h, self.duration);
                                     let details = summary(&h.artist, &h.album, "");
                                     if pick(ui, i, &h.title, &details, &info, mismatch) {
-                                        load = Some((
-                                            h.id,
-                                            summary(&h.title, &details, &duration_label(h.seconds)),
-                                        ));
+                                        load = Some(h.clone());
                                     }
                                 }
                             }
@@ -641,12 +812,26 @@ impl Finder {
             let key = (h.mid, h.numeric_id);
             self.missing.remove(&key);
             self.request(ui.ctx(), "正在查询 AMLL 歌词", move |active| {
-                Choices::amll(key, summary(&h.title, &h.artist, &h.album), active)
+                let song = QqSong {
+                    title: h.title,
+                    artist: h.artist,
+                    album: h.album,
+                    ..Default::default()
+                };
+                Choices::amll(key, song, active)
             });
         }
-        if let Some((id, name)) = load {
+        if let Some(h) = load {
             self.request(ui.ctx(), "正在获取 LRCLIB 歌词", move |active| {
-                Choices::preview(lyric_sources::lrc(id, active)?, name, LRCLIB)
+                let song = QqSong {
+                    title: h.title,
+                    artist: h.artist,
+                    album: h.album,
+                    duration: h.seconds,
+                    ..Default::default()
+                };
+                let lyrics = lyric_sources::lrc(h.id, active)?.with_selection(song);
+                Choices::preview(lyrics, LRCLIB)
             });
         }
     }
@@ -684,6 +869,17 @@ impl Finder {
             self.previous = Some(previous);
         }
         self.target = Some(track.path.clone());
+        self.review(track);
+    }
+    fn review(&mut self, track: &Track) {
+        if let Some(Choices::Preview { version, .. }) = &mut self.choices
+            && version
+                .review
+                .as_ref()
+                .is_none_or(|r| !r.current(track, self.generation))
+        {
+            version.review = Some(Review::new(version, track, self.generation));
+        }
     }
     fn reconcile(&mut self, tracks: &[Track]) {
         if self.target.is_none() {
@@ -697,13 +893,15 @@ impl Finder {
             return;
         };
         let track = &tracks[i];
-        if self.replace.as_ref().is_some_and(|same| {
-            same.target != track.path
-                || track.lyric_file.as_ref() != Some(&same.original)
-                || same.generation != self.generation
-        }) {
+        self.duration = track.duration;
+        self.review(track);
+        if self
+            .replace
+            .as_ref()
+            .is_some_and(|r| !r.current(track, self.generation))
+        {
             self.replace = None;
-            self.error = "歌词关联已改变，请重新确认".into();
+            self.error = "本地歌曲或歌词关联已改变，请重新核对".into();
         }
     }
     fn ready(&self, tracks: &[Track]) -> bool {
@@ -719,19 +917,25 @@ impl Finder {
         if self.pending.is_some() {
             return None;
         }
-        let Some(Choices::Preview { raw, .. }) = &self.choices else {
-            return None;
-        };
         let i = self.index(tracks)?;
         let track = &tracks[i];
-        let expected = track.lyric_file.as_ref().map(|old| Replacement {
-            target: track.path.clone(),
-            original: old.clone(),
-            generation: self.generation,
-        });
+        self.review(track);
+        let Some(Choices::Preview { raw, version, .. }) = &self.choices else {
+            return None;
+        };
+        let check = version.review.as_ref()?;
+        let needs_confirmation = track.lyric_file.is_some() || !check.warning.is_empty();
         self.error.clear();
-        if self.replace.take() != expected {
-            self.replace = expected;
+        let confirmed = self.replace.take();
+        if confirmed
+            .as_ref()
+            .is_some_and(|old| !old.current(track, self.generation))
+        {
+            self.error = "本地歌曲或歌词关联已改变，请重新核对".into();
+            return None;
+        }
+        if needs_confirmation && confirmed.is_none() {
+            self.replace = Some(check.clone());
             return None;
         }
         // Confirmation is single-use even on write failure.
@@ -759,7 +963,7 @@ impl Finder {
         }
         let selected = self
             .index(tracks)
-            .map(|i| format!("{} · {}", tracks[i].title, tracks[i].artist))
+            .map(|i| summary(&tracks[i].title, &tracks[i].artist, &tracks[i].album))
             .unwrap_or_else(|| "选择要关联的本地歌曲".into());
         ui.scope_builder(
             UiBuilder::new()
@@ -929,6 +1133,7 @@ impl App {
                 title: t.title.clone(),
                 artist: query_artist(t),
                 mid: String::new(),
+                album_mid: String::new(),
                 numeric_id: None,
                 album: t.album.clone(),
             };
@@ -939,8 +1144,8 @@ impl App {
         let Some(mut f) = self.finder.take() else {
             return;
         };
+        f.poll(&self.lib.qq_lists);
         f.reconcile(&self.lib.tracks);
-        f.poll();
         let mut close = false;
         let mut edit = false;
         let mut bind = false;
@@ -989,7 +1194,7 @@ impl App {
                     action(1.),
                     None,
                     if f.replace.is_some() {
-                        "取消更换"
+                        "取消确认"
                     } else {
                         "关闭"
                     },
@@ -1006,8 +1211,14 @@ impl App {
                         ui,
                         action(0.),
                         None,
-                        if f.replace.is_some() {
-                            "确认换歌词"
+                        if let Some(check) = &f.replace {
+                            if check.warning.is_empty() {
+                                "确认换歌词"
+                            } else if check.local.lyric_file.is_some() {
+                                "仍要更换"
+                            } else {
+                                "仍要关联"
+                            }
                         } else {
                             "关联歌词"
                         },
@@ -1035,6 +1246,14 @@ impl App {
     }
 }
 
+#[cfg(test)]
+fn sample_lyrics(raw: &str) -> Lyrics {
+    Lyrics {
+        raw: raw.to_owned(),
+        song: QqSong::default(),
+    }
+}
+
 #[test]
 fn invalid_source_text_and_unrelated_queries_are_ignored() {
     for s in [
@@ -1050,8 +1269,8 @@ fn invalid_source_text_and_unrelated_queries_are_ignored() {
         assert!(!safe_input(s));
     }
     assert!(safe_input("甲 / 乙"));
-    assert!(Choices::preview("not XML".into(), "test".into(), AMLL).is_err());
-    assert!(Choices::preview("[00:02.11]测试".into(), "test".into(), LRCLIB).is_ok());
+    assert!(Choices::preview(sample_lyrics("not XML"), AMLL).is_err());
+    assert!(Choices::preview(sample_lyrics("[00:02.11]测试"), LRCLIB).is_ok());
 }
 
 #[cfg(test)]
@@ -1072,6 +1291,7 @@ mod tests {
             Hit {
                 title: "甲".into(),
                 mid: String::new(),
+                album_mid: String::new(),
                 numeric_id: None,
                 artist: "示例".into(),
                 album: String::new(),
@@ -1083,17 +1303,225 @@ mod tests {
 
     fn deliver(f: &mut Finder, reply: Reply) {
         assert!(f.begin_request("示例").send(reply).is_ok());
-        f.poll();
+        f.poll(&[]);
         assert!(f.pending.is_none());
     }
 
     fn preview(f: &mut Finder) {
         let text = format!("[00:01]{}", f.title);
-        deliver(f, Choices::preview(text, "示例".into(), LRCLIB));
+        deliver(f, Choices::preview(sample_lyrics(&text), LRCLIB));
     }
 
     fn no_write(_: &str) -> Result<PathBuf, String> {
         panic!("must not save an unconfirmed or stale preview")
+    }
+
+    fn recording() -> Track {
+        Track {
+            artist: "青瓦".into(),
+            album: "小镇年历".into(),
+            duration: 180.,
+            ..track("纸屋")
+        }
+    }
+
+    fn version(title: &str, artist: &str, album: &str, seconds: f32) -> QqSong {
+        QqSong {
+            title: title.into(),
+            artist: artist.into(),
+            album: album.into(),
+            duration: seconds,
+            ..Default::default()
+        }
+    }
+
+    fn review_for(song: QqSong, raw: &str, local: &Track) -> Review {
+        let lyrics = sample_lyrics(raw).with_selection(song);
+        let Ok(Choices::Preview { version, .. }) = Choices::preview(lyrics, LRCLIB) else {
+            panic!("expected a valid synthetic preview");
+        };
+        Review::new(&version, local, 1)
+    }
+
+    #[test]
+    fn obvious_recording_conflicts_use_the_selected_version_and_the_actual_target() {
+        let local = recording();
+        for (candidate, reason) in [
+            (version("纸屋 (Live)", "青瓦", "", 0.), "现场版"),
+            (version("纸屋（伴奏）", "青瓦", "", 180.), "伴奏版"),
+            (
+                version("纸屋", "青瓦", "小镇年历演唱会", 180.),
+                "专辑版本不同",
+            ),
+            (version("纸屋", "红砖", "", 180.), "歌手不同"),
+            (version("纸船", "青瓦", "", 180.), "歌名不同"),
+            (version("纸屋", "青瓦", "", 171.), "时长差 9 秒"),
+            (version("纸屋", "青瓦", "", 210.), "时长差 30 秒"),
+        ] {
+            let check = review_for(candidate, "[01:00]云沿屋檐拐弯", &local);
+            assert!(check.warning.contains(reason), "{}", check.warning);
+            assert!(!check.warning.contains("歌单"));
+        }
+    }
+
+    #[test]
+    fn amll_supplements_duration_once_from_consistent_exact_mid_matches() {
+        let tracks = [recording()];
+        let mut f = finder(tracks.first());
+        let mut chosen = version("纸屋", "青瓦", "", 0.);
+        chosen.mid = "qA8".into();
+        let imported = |mid: &str, duration| QqSong {
+            mid: mid.into(),
+            duration,
+            ..chosen.clone()
+        };
+        let mut lists = [QqList::new(
+            "示例".into(),
+            vec![
+                imported("Qa8", 181.),
+                imported("qA8", 204.),
+                imported("qA8", 205.),
+            ],
+        )];
+        assert_eq!(qq_duration("QA8", &lists), None);
+        assert_eq!(qq_duration("", &lists), None);
+        let lyrics = sample_lyrics(r#"<tt><body><p begin="2s">屋檐清晨</p></body></tt>"#)
+            .with_selection(chosen.clone());
+        assert!(
+            f.begin_request("测试")
+                .send(Choices::preview(lyrics, AMLL))
+                .is_ok()
+        );
+        f.poll(&lists);
+        assert!(f.save_preview(&tracks, no_write).is_none());
+        assert!(f.replace.as_ref().unwrap().warning.contains("时长差 24 秒"));
+        lists[0].songs.push(imported("qA8", 177.));
+        assert_eq!(qq_duration("qA8", &lists), None);
+    }
+
+    #[test]
+    fn partial_credits_compilations_unknown_times_or_sparse_lyrics_do_not_force_a_warning() {
+        let local = recording();
+        let same = version("纸屋", "青瓦 / 石阶", "精选集", 183.);
+        let check = review_for(same, "[02:00]木门轻响\n[02:03]风落在台阶上", &local);
+        assert!(check.warning.is_empty());
+        assert!(check.timing.contains("专辑不同"));
+        assert!(check.timing.contains("2:00–2:03"));
+        for (song, raw) in [
+            (QqSong::default(), "纯音乐"),
+            (version("纸屋", "未知歌手", "", 0.), "[00:02]一小段"),
+            (version("纸屋", "青瓦", "", 188.), "[03:08]淡出"),
+        ] {
+            assert!(review_for(song, raw, &local).warning.is_empty());
+        }
+        let instrumental = Track {
+            title: "纸屋（纯音乐）".into(),
+            ..recording()
+        };
+        assert!(
+            review_for(
+                version("纸屋（纯音乐）", "青瓦", "", 0.),
+                "器乐",
+                &instrumental
+            )
+            .warning
+            .is_empty()
+        );
+        let unknown = Track {
+            duration: 0.,
+            ..recording()
+        };
+        assert!(
+            review_for(QqSong::default(), "[08:00]一行", &unknown)
+                .warning
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn preview_checks_all_sung_word_ends_preserves_companions_and_asks_once_for_both_risks() {
+        let xml = r#"<tt xmlns:m="urn:example"><body><p begin="80s">
+            <span begin="80s" end="82s">小路</span><span begin="82s" end="100s">向北</span>
+            <span m:role="x-translation" begin="0s" end="311s">A lane north</span>
+            <span m:role="x-roman" begin="1s" end="420s">xiao lu xiang bei</span>
+        </p></body></tt>"#;
+        let tracks = [Track {
+            duration: 90.,
+            lyric_file: Some("previous.lrc".into()),
+            ..recording()
+        }];
+        let mut f = finder(None);
+        deliver(&mut f, Choices::preview(sample_lyrics(xml), AMLL));
+        f.select_target(&tracks[0]);
+        let Some(Choices::Preview { version, lines, .. }) = &f.choices else {
+            panic!()
+        };
+        assert_eq!(version.span, Some((80., 100.)));
+        assert_eq!(lines[0].translation, "A lane north");
+        assert_eq!(lines[0].romanization, "xiao lu xiang bei");
+        assert!(f.save_preview(&tracks, no_write).is_none());
+        assert!(
+            f.replace
+                .as_ref()
+                .unwrap()
+                .warning
+                .contains("超出本地时长 10 秒")
+        );
+        let saved = f.save_preview(&tracks, |raw| {
+            assert_eq!(raw, xml);
+            Ok("accepted.ttml".into())
+        });
+        assert_eq!(saved, Some((0, "accepted.ttml".into())));
+        assert!(f.replace.is_none());
+    }
+
+    #[test]
+    fn unbound_conflict_requires_fresh_consent_after_metadata_changes_or_a_write_error() {
+        let mut tracks = [recording()];
+        let mut f = finder(tracks.first());
+        let data = sample_lyrics("[02:03]云落在手心").with_selection(version(
+            "纸屋",
+            "青瓦",
+            "小镇年历",
+            220.,
+        ));
+        deliver(&mut f, Choices::preview(data, LRCLIB));
+        f.reconcile(&tracks);
+        assert!(f.save_preview(&tracks, no_write).is_none());
+        assert!(f.replace.as_ref().unwrap().local.lyric_file.is_none());
+        tracks[0].duration = 191.;
+        f.reconcile(&tracks);
+        assert!(f.replace.is_none());
+        assert!(f.save_preview(&tracks, no_write).is_none());
+        assert!(f.replace.as_ref().unwrap().warning.contains("29 秒"));
+        tracks[0].artist = "斜坡".into();
+        assert!(f.save_preview(&tracks, no_write).is_none());
+        assert!(f.replace.is_none());
+        assert!(f.save_preview(&tracks, no_write).is_none());
+        assert!(f.save_preview(&tracks, |_| Err("未写入".into())).is_none());
+        assert!(f.replace.is_none());
+        assert!(f.save_preview(&tracks, no_write).is_none());
+        assert!(f.save_preview(&tracks, |_| Ok("new.lrc".into())).is_some());
+    }
+
+    #[test]
+    fn final_marks_beyond_the_preview_limit_are_checked_with_the_tracks_existing_delay() {
+        let mut text = String::new();
+        for i in 0..201 {
+            text.push_str(&format!("[{:02}:{:02}]格子{}\n", i / 60, i % 60, i));
+        }
+        let mut local = Track {
+            duration: 191.,
+            ..recording()
+        };
+        let check = review_for(QqSong::default(), &text, &local);
+        assert!(check.warning.contains("超出本地时长 9 秒"));
+        local.lyric_delay_ms = -2_000;
+        assert!(
+            review_for(QqSong::default(), &text, &local)
+                .warning
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1103,12 +1531,12 @@ mod tests {
         let tx = f.begin_request("旧版本");
         let active = f.pending.as_ref().unwrap().active.clone();
         assert!(
-            tx.send(Choices::preview("[00:02]旧".into(), "旧".into(), LRCLIB))
+            tx.send(Choices::preview(sample_lyrics("[00:02]旧"), LRCLIB))
                 .is_ok()
         );
         f.title = "分享：https://i2.y.qq.com/a/song/Ab42?from=example#extra".into();
         f.change_query();
-        f.poll();
+        f.poll(&[]);
         assert!(!active.load(Ordering::Relaxed));
         assert_eq!(f.id, Some(("Ab42".into(), None)));
         assert!(f.title.is_empty() && f.artist.is_empty() && f.album.is_empty());
@@ -1139,6 +1567,7 @@ mod tests {
             artist: "示例".into(),
             album: "乙".into(),
             mid: mid.into(),
+            album_mid: String::new(),
             numeric_id: id,
         };
         deliver(
@@ -1223,7 +1652,7 @@ mod tests {
                 .send(Err(LookupError::Missing(("A1".into(), None))))
                 .is_err()
         );
-        f.poll();
+        f.poll(&[]);
         assert!(f.missing.is_empty() && f.error.is_empty());
     }
 
@@ -1238,7 +1667,7 @@ mod tests {
         assert!(f.save_preview(&tracks, no_write).is_none());
         preview(&mut f);
         drop(f.begin_request("示例"));
-        f.poll();
+        f.poll(&[]);
         assert!(!f.ready(&tracks));
         assert!(f.save_preview(&tracks, no_write).is_none());
         preview(&mut f);
@@ -1246,7 +1675,7 @@ mod tests {
         f.pending = None;
         assert!(
             stale
-                .send(Choices::preview("旧".into(), "旧".into(), LRCLIB))
+                .send(Choices::preview(sample_lyrics("旧"), LRCLIB))
                 .is_err()
         );
         assert!(f.save_preview(&tracks, no_write).is_none());
@@ -1287,11 +1716,11 @@ mod tests {
         let pending = f.begin_request("示例");
         assert!(
             pending
-                .send(Choices::preview("旧".into(), "旧".into(), LRCLIB))
+                .send(Choices::preview(sample_lyrics("旧"), LRCLIB))
                 .is_ok()
         );
         f.select_target(&tracks[1]);
-        f.poll();
+        f.poll(&[]);
         assert_eq!(f.title, "乙");
         assert!(!f.ready(&tracks));
         assert!(f.save_preview(&tracks, no_write).is_none());

@@ -1,8 +1,19 @@
 //! Public catalog, user-owned playlists and the optional personal music assistant.
 #[path = "qq_collection.rs"]
 mod collection;
+#[path = "qq_home.rs"]
+mod home;
 #[path = "qq_personal.rs"]
 mod personal;
+#[path = "qq_public_list.rs"]
+mod public_list;
+#[path = "qq_ranks.rs"]
+mod ranks;
+#[cfg(test)]
+#[path = "qq_search_tests.rs"]
+mod search_tests;
+#[path = "qq_song_menu.rs"]
+mod song_menu;
 use crate::design::*;
 use crate::{
     library::Track,
@@ -13,15 +24,34 @@ use crate::{
     qq_share::Share,
 };
 use egui::*;
+use luma_core::library::ServerBinding;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, TryRecvError},
+    },
     thread,
 };
 
 pub enum Action {
+    Account,
+    AddToQueue {
+        song: QqSong,
+        next: bool,
+    },
+    Favorite(QqSong),
+    MyPlaylists,
+    Daily,
+    Browse(Share, String),
+    Quality,
     Play(usize),
+    OnlineList(i64),
+    OnlineSong {
+        songs: Vec<QqSong>,
+        slot: usize,
+    },
     Lyrics(Hit, Option<usize>),
     Import,
     Export(usize),
@@ -29,6 +59,16 @@ pub enum Action {
     Search(String),
     Server(String, String),
     Refresh(i64),
+    ChooseServer {
+        list: usize,
+        row: usize,
+    },
+    RestoreServers(usize),
+    MixedQueue {
+        list: usize,
+        row: Option<usize>,
+        playable: Vec<(usize, Option<usize>)>,
+    },
     Save(QqList),
     Bind {
         list: usize,
@@ -69,7 +109,120 @@ impl Action {
 
 struct Request {
     query: String,
-    result: Receiver<Result<qqmeta::Results, String>>,
+    result: Receiver<qqmeta::Batch<qqmeta::Results>>,
+}
+
+#[derive(Default)]
+struct MoreSongs {
+    page: i64,
+    answer: Option<Receiver<qqmeta::Batch<Vec<Hit>>>>,
+    boundaries: Vec<usize>,
+    failed: Option<String>,
+}
+impl MoreSongs {
+    fn first(n: usize, more: bool) -> Self {
+        Self {
+            page: if more && n > 0 { 2 } else { 0 },
+            boundaries: vec![0, n],
+            ..Self::default()
+        }
+    }
+    fn request(&mut self, ctx: &Context, query: &str) {
+        if self.answer.is_some()
+            || self.page < 2
+            || self.page > 50
+            || validate_keyword(query).is_err()
+            || contains_key(query)
+        {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let key = query.to_owned();
+        let wake = ctx.clone();
+        let page = self.page;
+        self.failed = None;
+        if thread::Builder::new()
+            .name("Luma QQ search page".into())
+            .spawn(move || {
+                let result = crate::qq_native::song_search(&key, page);
+                if tx.send(result).is_ok() {
+                    wake.request_repaint();
+                }
+            })
+            .is_ok()
+        {
+            self.answer = Some(rx);
+        } else {
+            self.failed = Some("暂时无法继续加载".into());
+        }
+    }
+    fn poll(&mut self, rows: &mut Vec<Hit>) {
+        let Some(rx) = &self.answer else { return };
+        let reply = match rx.try_recv() {
+            Ok(v) => v,
+            Err(TryRecvError::Empty) => return,
+            Err(_) => Err("加载已中断，请重试".to_string()),
+        };
+        self.answer = None;
+        match reply {
+            Ok((items, more)) => {
+                let len = items.len();
+                self.failed = None;
+                let duplicate = (more || len == 30)
+                    && self.boundaries.windows(2).any(|pair| {
+                        rows.get(pair[0]..pair[1]).is_some_and(|prior| {
+                            prior
+                                .iter()
+                                .map(|s| &s.mid)
+                                .eq(items.iter().map(|s| &s.mid))
+                        })
+                    });
+                if len == 0 || duplicate {
+                    self.page = 0;
+                    return;
+                }
+                rows.extend(items);
+                self.boundaries.push(rows.len());
+                self.page = if !more || self.page >= 50 {
+                    0
+                } else {
+                    self.page + 1
+                };
+            }
+            Err(reason) => self.failed = Some(reason),
+        }
+    }
+    fn control(&self, ui: &mut Ui, row: Rect) -> bool {
+        let rect = center(row.center().x, row.center().y, 150., 34.);
+        if self.answer.is_some() {
+            Spinner::new().size(18.).paint_at(ui, rect);
+            false
+        } else {
+            if let Some(error) = &self.failed {
+                label(
+                    ui,
+                    row.left(),
+                    row.center().y,
+                    error,
+                    13.,
+                    0,
+                    DIM,
+                    rect.left() - row.left() - 8.,
+                );
+            }
+            pill(
+                ui,
+                rect,
+                None,
+                if self.failed.is_some() {
+                    "重试"
+                } else {
+                    "加载更多歌曲"
+                },
+                false,
+            )
+        }
+    }
 }
 
 // The worker can outlive the displayed search. Only Pending owns its reply.
@@ -103,12 +256,19 @@ impl LocalMatch {
 #[derive(Default)]
 pub struct QqView {
     section: usize,
+    playing: Option<song_menu::Current>,
+    account: Option<String>,
+    detail: Option<public_list::Detail>,
+    feed: crate::qq_feed::Feed,
+    albums: crate::qq_feed::Albums,
+    ranks: ranks::Ranks,
     collection: collection::Collection,
     personal: personal::Personal,
     query: String,
     focus_input: bool,
     state: SearchState,
     active: Option<Request>,
+    more: MoreSongs,
     queued: Option<String>,
     hits: qqmeta::Results,
     category: usize,
@@ -119,6 +279,66 @@ pub struct QqView {
 }
 
 impl QqView {
+    pub(crate) fn sample_radio(&mut self) {
+        if crate::qq_catalog_port::enabled() {
+            self.feed.source = crate::qq_feed::SongSource::Radio;
+        }
+    }
+    pub(crate) fn sample_counts(&self) -> (usize, usize, usize) {
+        (
+            self.feed.lists().len(),
+            self.feed.songs().len(),
+            self.hits[0].len(),
+        )
+    }
+    pub fn landing() -> Self {
+        Self {
+            section: 4,
+            ..Default::default()
+        }
+    }
+    pub fn set_playback(&mut self, mid: Option<&str>, playing: bool) {
+        self.playing = mid.map(|v| song_menu::Current {
+            mid: Id::new(v),
+            playing,
+        });
+    }
+    pub fn set_account(&mut self, name: Option<String>) {
+        if self.account != name {
+            self.detail = None;
+            self.account = name;
+        }
+    }
+    pub fn open_daily(&mut self, list: QqList) {
+        self.detail = Some(public_list::Detail::daily(list));
+    }
+    pub fn open_works(&mut self, share: Share, title: String) {
+        if matches!(share, Share::Album(_) | Share::Singer(_)) {
+            self.detail = Some(public_list::Detail::works(share, title));
+        }
+    }
+    pub fn open_personal(&mut self, id: i64, title: String) {
+        if id > 0 {
+            self.detail = Some(public_list::Detail::personal(id, title));
+        }
+    }
+    pub fn open_list(&mut self, id: i64) {
+        if id > 0 {
+            // Keep the originating tab and its scroll offset for Back.
+            self.detail = Some(public_list::Detail::new(id));
+        }
+    }
+    pub fn server_ready(&mut self, ready: &Arc<HashSet<ServerBinding>>) {
+        self.collection.server_ready(ready);
+    }
+    pub fn remember_version(
+        &mut self,
+        list: &QqList,
+        row: usize,
+        choice: crate::library::QqBinding,
+    ) {
+        self.collection.remember_binding(list, row, choice);
+    }
     pub fn library_changed(&mut self) {
         self.collection.invalidate();
         self.personal.library_changed();
@@ -128,22 +348,22 @@ impl QqView {
         }
     }
     pub fn dialog_open(&self) -> bool {
-        self.section == 1 && self.collection.dialog_open()
+        self.detail.is_none() && self.section == 1 && self.collection.dialog_open()
     }
     pub fn focus_search(&mut self) {
-        self.section = 0;
+        self.select_section(0);
         self.focus_input = true;
     }
     pub fn select_list(&mut self, i: usize) {
-        self.section = 1;
+        self.select_section(1);
         self.collection.select(i);
     }
     pub fn select_section(&mut self, n: usize) {
-        self.section = n.min(3);
-    }
-    pub fn stage_refresh(&mut self, id: i64) {
-        self.personal.set_playlist(id);
-        self.section = 2;
+        self.detail = None;
+        self.section = match n {
+            0..=3 => n,
+            _ => 4,
+        };
     }
     fn index_songs(&mut self, tracks: &[Track]) {
         if self.local.len() != self.hits[0].len()
@@ -191,27 +411,48 @@ impl QqView {
             }
         });
         let title = name.unwrap_or_else(|| format!("QQ 音乐{kind}链接"));
-        let url = s.url();
+        let identifier = match &s {
+            Share::Song(mid) | Share::Album(mid) | Share::Singer(mid) => mid.clone(),
+            Share::Playlist(id) => id.to_string(),
+        };
         let compact = r.height() < 148.;
         let line = if compact { 26. } else { 32. };
         label(ui, x, y + 15., title, 19., 2, FG, r.width());
-        label(ui, x, y + 15. + line, &url, 14., 0, DIM, r.width());
-        let top = y + line * 2. + if compact { 6. } else { 12. };
-        let width = ((r.width() - 16.) / 3.).clamp(90., 142.);
-        let slot = |i: f32| rect(x + i * (width + 8.), top, width, 35.);
-        if pill(
+        label(
             ui,
-            slot(0.),
-            (width >= 120.).then_some(S::OpenWithOtherApp),
-            "打开官网",
-            false,
-        ) {
-            return Some(Action::Open(url));
-        }
-        let detail = match (s, item) {
-            (Share::Song(_), Some(song)) => {
+            x,
+            y + 15. + line,
+            format!("{kind}编号  {identifier}"),
+            14.,
+            0,
+            DIM,
+            r.width(),
+        );
+        let top = y + line * 2. + if compact { 6. } else { 12. };
+        let width = ((r.width() - 24.) / 4.).clamp(70., 142.);
+        let slot = |i: f32| rect(x + i * (width + 8.), top, width, 35.);
+        let detail = match (&s, item) {
+            (Share::Song(mid), Some(song)) => {
                 let matched = self.local[0].index();
-                if pill(ui, slot(1.), None, "找逐字歌词", true) {
+                if pill(
+                    ui,
+                    slot(0.),
+                    (width >= 104.).then_some(S::PlayFill),
+                    "QQ 播放",
+                    true,
+                ) {
+                    let recording = imported_song(mid, lists)
+                        .cloned()
+                        .unwrap_or_else(|| QqSong {
+                            mid: mid.clone(),
+                            ..Default::default()
+                        });
+                    return Some(Action::OnlineSong {
+                        songs: vec![recording],
+                        slot: 0,
+                    });
+                }
+                if pill(ui, slot(1.), None, "找逐字歌词", false) {
                     return Some(Action::Lyrics(song.clone(), matched));
                 }
                 if let Some(i) = matched
@@ -225,6 +466,7 @@ impl QqView {
                 {
                     return Some(Action::Play(i));
                 }
+                share_button(ui, slot(if matched.is_some() { 3. } else { 2. }), &s);
                 if matches!(self.local[0], LocalMatch::Ambiguous) {
                     "本地有多个版本，请在关联歌词时选择文件。"
                 } else {
@@ -232,14 +474,30 @@ impl QqView {
                 }
             }
             (Share::Playlist(id), _) => {
-                if pill(ui, slot(1.), None, "转到个人助手", true) {
-                    self.personal.set_playlist(id);
-                    self.section = 2;
-                    ui.ctx().request_repaint();
+                if pill(
+                    ui,
+                    slot(0.),
+                    (width >= 104.).then_some(S::Playlist),
+                    "查看歌单",
+                    true,
+                ) {
+                    return Some(Action::OnlineList(*id));
                 }
-                "在个人助手中确认查询歌单，需要个人授权。"
+                share_button(ui, slot(1.), &s);
+                "打开后可逐首播放或保存到本机歌单。"
             }
-            _ => "详情将在系统浏览器中打开。",
+            _ => {
+                let label = if matches!(s, Share::Album(_)) {
+                    "查看专辑"
+                } else {
+                    "歌手作品"
+                };
+                if pill(ui, slot(0.), None, label, true) {
+                    return Some(Action::Browse(s.clone(), String::new()));
+                }
+                share_button(ui, slot(1.), &s);
+                "进入歌曲列表可直接播放或保存到本机歌单。"
+            }
         };
         if r.bottom() - top >= 71. {
             label(ui, x, top + 60., detail, 14., 0, DIM, r.width());
@@ -249,7 +507,7 @@ impl QqView {
 
     /// Home-page and in-page submissions share one worker and one replaceable slot.
     pub fn submit(&mut self, ctx: &Context, query: String) {
-        self.section = 0;
+        self.select_section(0);
         self.discard_results();
         ctx.request_repaint();
         if contains_key(&query) {
@@ -281,6 +539,7 @@ impl QqView {
 
     fn discard_results(&mut self) {
         self.state = SearchState::Idle;
+        self.more = Default::default();
         self.queued = None;
         self.hits = Default::default();
         self.category = 0;
@@ -294,7 +553,7 @@ impl QqView {
         let started = thread::Builder::new()
             .name("Luma QQ search".into())
             .spawn(move || {
-                let response = std::panic::catch_unwind(|| qqmeta::search(&keyword))
+                let response = std::panic::catch_unwind(|| qqmeta::first_page(&keyword))
                     .unwrap_or_else(|_| Err("搜索失败，请稍后重试".into()));
                 if tx.send(response).is_ok() {
                     repaint.request_repaint();
@@ -323,10 +582,11 @@ impl QqView {
             self.launch(ctx, next);
         } else if current {
             match result {
-                Ok(hits) => {
+                Ok((hits, more)) => {
                     self.state = SearchState::Ready;
                     self.reset_scroll = [true; 3];
                     self.category = hits.iter().position(|g| !g.is_empty()).unwrap_or(0);
+                    self.more = MoreSongs::first(hits[0].len(), more);
                     self.hits = hits;
                 }
                 Err(message) => self.state = SearchState::Failed(message),
@@ -344,6 +604,8 @@ impl QqView {
         reduced: bool,
     ) -> Option<Action> {
         self.poll(ui.ctx());
+        self.more.poll(&mut self.hits[0]);
+        self.albums.poll(ui.ctx());
         ui.scope_builder(
             UiBuilder::new()
                 .id_salt("qq-search-page")
@@ -358,6 +620,13 @@ impl QqView {
                 let compact = r.height() < 510.;
                 let compact_width = r.width() < 405.;
                 let action_width = if compact_width { 80. } else { 116. };
+                let account_width = if compact_width {
+                    114.
+                } else if self.account.is_some() {
+                    170.
+                } else {
+                    148.
+                };
                 let tabs_y = y + if compact { 40. } else { 52. };
                 let tabs_height = if compact { 36. } else { 42. };
                 label(
@@ -368,42 +637,77 @@ impl QqView {
                     if compact { 26. } else { 30. },
                     2,
                     FG,
-                    r.width() - 2. * action_width - 16.,
+                    r.width() - account_width - action_width - 22.,
                 );
                 if pill(
                     ui,
-                    rect(right - 2. * action_width - 9., y + 2., action_width, 36.),
-                    (!compact_width).then_some(S::OpenWithOtherApp),
-                    "打开官网",
-                    false,
+                    rect(right - account_width, y + 2., account_width, 36.),
+                    (!compact_width).then_some(S::ContactsCircleFill),
+                    match self.account.as_deref() {
+                        None => "登录 QQ 音乐",
+                        Some(name) if name.trim().is_empty() => "QQ 音乐账号",
+                        Some(name) => name,
+                    },
+                    true,
                 ) {
-                    return Some(Action::Open("https://y.qq.com/".into()));
+                    return Some(Action::Account);
                 }
                 if pill(
                     ui,
-                    rect(right - action_width, y + 2., action_width, 36.),
+                    rect(
+                        right - account_width - 9. - action_width,
+                        y + 2.,
+                        action_width,
+                        36.,
+                    ),
                     (!compact_width).then_some(S::Import),
                     "导入歌单",
                     false,
                 ) {
                     return Some(Action::Import);
                 }
-                let sections = ["搜索", "我的歌单", "个人助手", "听歌报告"];
+                if r.width() >= 530.
+                    && pill(
+                        ui,
+                        rect(
+                            right - account_width - action_width - 112.,
+                            y + 2.,
+                            94.,
+                            36.,
+                        ),
+                        Some(S::SoundWave),
+                        "音质",
+                        false,
+                    )
+                {
+                    return Some(Action::Quality);
+                }
+                let sections = [
+                    (4, "推荐"),
+                    (0, "搜索"),
+                    (3, "排行榜"),
+                    (1, "本机歌单"),
+                    (2, "个人助手"),
+                ];
                 let mut left = x;
                 let mut underline = None;
-                for (i, name) in sections.iter().enumerate() {
-                    let w = if i == 0 { 44. } else { 74. };
+                for (i, name) in sections {
+                    let w = match i {
+                        0 | 4 => 44.,
+                        3 => 58.,
+                        _ => 74.,
+                    };
                     let area = rect(left, tabs_y, w, tabs_height);
                     let resp = hit(ui, area, ("qq-section", i));
                     if resp.clicked() {
-                        self.section = i;
+                        self.select_section(i);
                     }
                     let on = i == self.section;
                     label(
                         ui,
                         left + 2.,
                         area.center().y,
-                        *name,
+                        name,
                         16.,
                         if on { 2 } else { 1 },
                         if on {
@@ -419,6 +723,19 @@ impl QqView {
                         underline = Some((left + 2., w - 10.));
                     }
                     left += w + if compact_width { 9. } else { 18. };
+                }
+                if self.section == 4
+                    && self.account.is_some()
+                    && self.detail.is_none()
+                    && right - left >= 192.
+                {
+                    let y = tabs_y + (tabs_height - 30.) * 0.5 - 2.;
+                    if pill(ui, rect(right - 190., y, 91., 30.), None, "每日推荐", false) {
+                        return Some(Action::Daily);
+                    }
+                    if pill(ui, rect(right - 91., y, 91., 30.), None, "我的歌单", false) {
+                        return Some(Action::MyPlaylists);
+                    }
                 }
                 ui.painter().hline(
                     r.x_range(),
@@ -442,11 +759,35 @@ impl QqView {
                 let gap = if compact { 10. } else { 16. };
                 let top = tabs_y + tabs_height + gap;
                 let content = rect(x, top, r.width(), r.bottom() - top);
+                if let Some(detail) = &mut self.detail {
+                    self.feed.poll(ui.ctx());
+                    return match detail.show(ui, content, &self.feed, self.playing) {
+                        Some(public_list::Event::Back) => {
+                            self.detail = None;
+                            ui.ctx().request_repaint();
+                            None
+                        }
+                        Some(public_list::Event::Send(action)) => Some(action),
+                        None => None,
+                    };
+                }
+                if self.section == 4 {
+                    self.feed.begin(ui.ctx(), false);
+                    self.feed.poll(ui.ctx());
+                    return home::show(ui, content, &mut self.feed, self.playing);
+                }
+                if self.section == 3 {
+                    if let Some((id, title)) = self.ranks.show(ui, content) {
+                        self.detail = Some(public_list::Detail::chart(id, title));
+                        ui.ctx().request_repaint();
+                    }
+                    return None;
+                }
                 if self.section == 1 {
                     return self.collection.show(ui, content, tracks, lists);
                 }
-                if self.section >= 2 {
-                    return self.personal.show(ui, content, tracks, self.section == 3);
+                if self.section == 2 {
+                    return self.personal.show(ui, content, tracks, false);
                 }
                 let bar = rect(x, top, r.width(), if compact { 42. } else { 46. });
                 self.search_bar(ui, bar, glass, reduced);
@@ -512,21 +853,38 @@ impl QqView {
                 .iter()
                 .filter(|m| matches!(m, LocalMatch::Ambiguous))
                 .count();
-            let summary = if duplicates > 0 {
-                format!("本地匹配 {matched} 首  ·  {duplicates} 首有多个版本")
-            } else {
-                format!("本地匹配 {matched} 首")
-            };
-            txt(
-                ui,
-                pos2(save.left() - 12., save.center().y),
-                Align2::RIGHT_CENTER,
-                summary,
-                13.,
-                0,
-                DIM,
-                save.left() - start - 16.,
-            );
+            let mut summary_right = save.left() - 9.;
+            if summary_right - start >= 132.
+                && let Some(slot) = hits.iter().position(|row| !row.mid.is_empty())
+            {
+                let play = rect(summary_right - 111., r.top(), 111., 33.);
+                if pill(ui, play, Some(S::PlayFill), "播放全部", true) {
+                    return Some(Action::OnlineSong {
+                        songs: search_songs(hits),
+                        slot,
+                    });
+                }
+                summary_right = play.left() - 9.;
+            }
+            if (matched > 0 || duplicates > 0) && summary_right - start >= 92. {
+                let summary = if duplicates > 0 && summary_right - start >= 219. {
+                    format!("本地匹配 {matched} 首  ·  {duplicates} 首有多个版本")
+                } else if matched == 0 {
+                    format!("{duplicates} 首有多个版本")
+                } else {
+                    format!("本地匹配 {matched} 首")
+                };
+                txt(
+                    ui,
+                    pos2(summary_right - 4., save.center().y),
+                    Align2::RIGHT_CENTER,
+                    summary,
+                    13.,
+                    0,
+                    DIM,
+                    summary_right - start - 8.,
+                );
+            }
             let name = format!("搜索 · {}", self.query);
             let saved = existing_list(lists, &name, hits);
             if pill(
@@ -556,23 +914,39 @@ impl QqView {
             "qq-results-albums",
         ][index];
         let reset = std::mem::take(&mut self.reset_scroll[index]);
-        rows(ui, area, id, hits.len(), reset, |ui, row, i| {
+        let count = hits.len() + usize::from(index == 0 && self.more.page > 0);
+        let mut fetch = false;
+        let result = rows(ui, area, id, count, reset, |ui, row, i| {
+            if i == hits.len() {
+                fetch = self.more.control(ui, row);
+                return None;
+            }
             let local = if index == 0 {
                 &self.local[i]
             } else {
                 &LocalMatch::Missing
             };
-            draw_result_row(
-                ui,
-                row,
-                &hits[i],
-                i,
-                local.index(),
-                index,
-                matches!(local, LocalMatch::Ambiguous),
-            )
+            let cover = if index != 1 && row.width() >= 480. {
+                self.albums.show(ui.ctx(), &hits[i].album_mid)
+            } else {
+                None
+            };
+            let kind = match index {
+                1 => ResultKind::Singer,
+                2 => ResultKind::Album(cover),
+                _ => {
+                    ResultKind::Catalog(cover, matches!(local, LocalMatch::Ambiguous), self.playing)
+                }
+            };
+            result_row(ui, row, &hits[i], i, local.index(), kind, || {
+                search_songs(hits)
+            })
             .map(|a| a.in_queue(i, self.local.iter().map(LocalMatch::index)))
-        })
+        });
+        if fetch {
+            self.more.request(ui.ctx(), &self.query);
+        }
+        result
     }
 
     fn search_bar(&mut self, ui: &mut Ui, r: Rect, glass: bool, reduced: bool) {
@@ -729,7 +1103,7 @@ impl QqView {
             SearchState::Failed(error) => ("未能完成搜索", error, &[Retry, Edit]),
             SearchState::Ready => (
                 "没有找到相关结果",
-                "公开搜索只提供部分建议，试试缩短歌名或换用歌手名。",
+                "没找到相关歌曲，试试缩短歌名或换用歌手名。",
                 &[Edit, Lyrics],
             ),
             SearchState::Idle if self.query.contains("://") => (
@@ -739,7 +1113,7 @@ impl QqView {
             ),
             SearchState::Idle => (
                 "搜索 QQ 音乐",
-                "无需登录即可搜歌、查歌词。匹配到本地文件后可直接播放。",
+                "输入歌名、歌手或专辑，也可以直接粘贴 QQ 音乐分享链接。",
                 if has_lists {
                     &[Lyrics, Lists, Authorize]
                 } else {
@@ -776,7 +1150,7 @@ impl QqView {
                     p.circle_stroke(c, radius, Stroke::new(1_f32, pale(18)));
                 }
                 p.circle_filled(c, 18., Color32::from_rgb(48, 68, 100));
-                draw(ui, c.x, c.y, 21., S::Music2, ACC);
+                draw(ui, c.x, c.y, 21., S::MusicNote, ACC);
             }
             let lens = c + vec2(25., 22.);
             if glass {
@@ -827,12 +1201,12 @@ impl QqView {
         let left = x - (n * (width + gap) - gap) * 0.5;
         for (i, action) in actions.iter().enumerate() {
             let (title, symbol) = match action {
-                Lyrics => ("查找歌词", S::Music1),
-                Lists => ("我的歌单", S::Playlist),
+                Lyrics => ("查找歌词", S::Music),
+                Lists => ("本机歌单", S::Playlist),
                 Authorize => ("个人授权", S::Key),
                 Retry => ("重新搜索", S::Refresh),
                 Edit => ("修改搜索", S::Search),
-                Cancel => ("停止等待", S::Close1),
+                Cancel => ("停止等待", S::Close),
             };
             let button = rect(left + i as f32 * (width + gap), y + 58., width, 36.);
             if !pill(ui, button, (width >= 108.).then_some(symbol), title, false) {
@@ -849,6 +1223,7 @@ impl QqView {
                     };
                     return Some(Action::Lyrics(
                         Hit {
+                            album_mid: String::new(),
                             numeric_id: None,
                             mid: String::new(),
                             title: title.into(),
@@ -922,18 +1297,21 @@ fn validate_keyword(s: &str) -> Result<(), &'static str> {
 }
 
 fn search_list(name: String, hits: &[Hit]) -> QqList {
-    QqList::new(
-        name,
-        hits.iter()
-            .map(|hit| QqSong {
-                mid: hit.mid.clone(),
-                title: hit.title.clone(),
-                artist: hit.artist.clone(),
-                album: hit.album.clone(),
-                ..Default::default()
-            })
-            .collect(),
-    )
+    QqList::new(name, search_songs(hits))
+}
+
+fn search_song(hit: &Hit) -> QqSong {
+    QqSong {
+        mid: hit.mid.clone(),
+        title: hit.title.clone(),
+        artist: hit.artist.clone(),
+        album: hit.album.clone(),
+        ..Default::default()
+    }
+}
+
+fn search_songs(hits: &[Hit]) -> Vec<QqSong> {
+    hits.iter().map(search_song).collect()
 }
 
 // Only an identical ordered snapshot is a duplicate. A changed version,
@@ -990,29 +1368,96 @@ fn rows<T>(
     selected
 }
 
+fn copied(ui: &Ui, id: Id) -> bool {
+    let now = ui.input(|i| i.time);
+    ui.data(|data| data.get_temp::<f64>(id))
+        .is_some_and(|until| until > now)
+}
+
+fn copy_share(ui: &Ui, id: Id, share: &Share) {
+    let url = share.url();
+    if !url.is_empty() {
+        ui.ctx().copy_text(url);
+        let until = ui.input(|i| i.time) + 1.6;
+        ui.data_mut(|data| data.insert_temp(id, until));
+        ui.ctx().request_repaint();
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(1610));
+    }
+}
+
+fn share_button(ui: &mut Ui, r: Rect, share: &Share) {
+    let id = ui.make_persistent_id(("copied", share));
+    let caption = if copied(ui, id) {
+        "已复制"
+    } else {
+        "复制分享"
+    };
+    if pill(
+        ui,
+        r,
+        (r.width() >= 104.).then_some(S::Copy),
+        caption,
+        false,
+    ) {
+        copy_share(ui, id, share);
+    }
+}
+
+enum ResultKind {
+    /// Saved lists can explicitly prefer a matched file.
+    Song,
+    /// A catalog row plays the selected platform's version on the title.
+    Catalog(Option<TextureId>, bool, Option<song_menu::Current>),
+    Singer,
+    Album(Option<TextureId>),
+}
+
+// Build a snapshot only for a QQ play click. The original position identifies
+// an occurrence even when another row has the same MID or no MID at all.
+fn online_song(item: &Hit, slot: usize, songs: impl FnOnce() -> Vec<QqSong>) -> Action {
+    if item.mid.is_empty() {
+        Action::Search(format!("{} {}", item.title, item.artist))
+    } else {
+        Action::OnlineSong {
+            songs: songs(),
+            slot,
+        }
+    }
+}
+
 fn result_row(
     ui: &mut Ui,
     r: Rect,
     item: &Hit,
     index: usize,
     local: Option<usize>,
-    category: usize,
+    kind: ResultKind,
+    songs: impl FnOnce() -> Vec<QqSong>,
 ) -> Option<Action> {
-    draw_result_row(ui, r, item, index, local, category, false)
-}
-
-fn draw_result_row(
-    ui: &mut Ui,
-    r: Rect,
-    item: &Hit,
-    index: usize,
-    local: Option<usize>,
-    category: usize,
-    ambiguous: bool,
-) -> Option<Action> {
+    let song = matches!(kind, ResultKind::Song | ResultKind::Catalog(..));
+    let ambiguous = matches!(kind, ResultKind::Catalog(_, true, _));
+    let mut r = r;
+    let mut current = None;
+    if let ResultKind::Catalog(_, _, now) = kind
+        && !item.mid.is_empty()
+    {
+        if let Some(action) =
+            song_menu::show(ui, r, index, now.is_some(), song_menu::Item::Search(item))
+        {
+            return Some(action);
+        }
+        current = now.and_then(|playing| playing.status(&item.mid));
+        r.max.x -= 37.;
+    }
+    let primary_online = matches!(kind, ResultKind::Catalog(..)) && !item.mid.is_empty();
+    let art = match kind {
+        ResultKind::Catalog(cover, _, _) | ResultKind::Album(cover) => cover,
+        _ => None,
+    };
     let y = r.center().y;
     let compact = r.width() < 480.;
-    let narrow_actions = r.width() < 700. && category == 0;
+    let narrow_actions = r.width() < 700. && song;
     let icon_link = narrow_actions || compact;
     let external = rect(
         r.right() - if icon_link { 44. } else { 110. },
@@ -1020,36 +1465,38 @@ fn draw_result_row(
         if icon_link { 38. } else { 102. },
         36.,
     );
-    let play = rect(external.left() - 100., y - 18., 96., 36.);
+    let cloud_icon = matches!(kind, ResultKind::Catalog(..)) && local.is_none();
+    let play_width = if cloud_icon { 40. } else { 96. };
+    let play = rect(external.left() - play_width - 4., y - 18., play_width, 36.);
     let lyrics_width = if narrow_actions { 36. } else { 64. };
     let lyric = rect(play.left() - lyrics_width - 6., y - 18., lyrics_width, 36.);
     let content = rect(
         r.left(),
         r.top(),
-        if category == 0 {
-            lyric.left()
-        } else {
-            external.left()
-        } - r.left(),
+        if song { lyric.left() } else { external.left() } - r.left(),
         r.height(),
     );
-    let row_action = if ambiguous {
-        "多个本地文件符合条件。存为歌单后可选择版本，点击此处打开官网。"
-    } else if local.is_some() {
+    let row_action = if local.is_some() && !primary_online {
         "播放本地文件"
     } else if item.mid.is_empty() {
         "查询 QQ 音乐"
+    } else if ambiguous {
+        "播放 QQ 音乐版本。存为歌单后可选择本地版本。"
+    } else if song {
+        "从这首歌开始播放 QQ 音乐"
     } else {
-        "打开 QQ 音乐官方页面"
+        "查看歌曲列表"
     };
     let row = hit(ui, content, ("qq-title", index))
         .on_hover_text(format!("{}\n{}\n{}", item.title, item.artist, row_action));
     let link = hit(ui, external, ("qq-link", index)).on_hover_text(if item.mid.is_empty() {
         "在 QQ 音乐搜索"
+    } else if song {
+        "从这首歌开始播放 QQ 音乐"
     } else {
-        "播放权限和歌词由 QQ 音乐官网提供"
+        "复制分享链接"
     });
-    if category == 0 {
+    if song {
         let response = hit(ui, lyric, ("qq-find-lyrics", index))
             .on_hover_text("按 QQ 歌曲标识查逐字歌词或按曲名查 LRC");
         let color = if response.hovered() || response.has_focus() {
@@ -1075,7 +1522,7 @@ fn draw_result_row(
             return Some(Action::Lyrics(item.clone(), local));
         }
     }
-    let button = (category == 0).then(|| hit(ui, play, ("qq-play", index)));
+    let button = song.then(|| hit(ui, play, ("qq-play", index)));
     let play_hover = button
         .as_ref()
         .is_some_and(|b| b.hovered() || b.has_focus());
@@ -1085,7 +1532,9 @@ fn draw_result_row(
         ui.painter().rect_filled(r, 12., pale(12));
     }
     let start = r.left() + if compact { 10. } else { 52. };
-    if !compact {
+    if !compact && art.is_some() {
+        home::cover_art(ui, center(r.left() + 22., y, 39., 39.), art);
+    } else if !compact {
         txt(
             ui,
             pos2(r.left() + 22., y),
@@ -1110,7 +1559,7 @@ fn draw_result_row(
         &item.title,
         16.,
         1,
-        FG,
+        if current.is_some() { ACC } else { FG },
         end - start - 12.,
     );
     let artist_x = if ambiguous {
@@ -1132,7 +1581,7 @@ fn draw_result_row(
         ui,
         artist_x,
         y + 12.,
-        if category == 1 {
+        if matches!(kind, ResultKind::Singer) {
             "歌手"
         } else if item.artist.is_empty() {
             "未知歌手"
@@ -1163,30 +1612,27 @@ fn draw_result_row(
         }
         draw(ui, play.left() + 16., y, 16., S::PlayFill, ACC);
         label(ui, play.left() + 30., y, "本地播放", 14., 1, ACC, 64.);
-        if row.clicked() || button.is_some_and(|b| b.clicked()) {
+        if (!primary_online && row.clicked()) || button.is_some_and(|b| b.clicked()) {
             return Some(Action::Play(i));
         }
-    } else if category == 0 {
+    } else if song {
         let b = button.unwrap();
-        label(
-            ui,
-            play.left() + 9.,
-            y,
-            "个人曲库",
-            14.,
-            0,
-            if play_hover { ACC } else { DIM },
-            82.,
-        );
+        let color = if play_hover { ACC } else { DIM };
+        if cloud_icon {
+            draw(ui, play.center().x, y, 18., S::Cloud, color);
+        } else {
+            label(ui, play.left() + 9., y, "个人曲库", 14., 0, color, 82.);
+        }
         if b.on_hover_text("在个人服务器上按歌名和歌手查找").clicked() {
             return Some(Action::Server(item.title.clone(), item.artist.clone()));
         }
     }
-    let tint = if link.hovered() || link.has_focus() {
+    let tint = if link.hovered() || link.has_focus() || primary_online {
         ACC
     } else {
         DIM
     };
+    let copied_id = ui.make_persistent_id(("copied-result", index, &item.mid));
     if !icon_link {
         label(
             ui,
@@ -1194,10 +1640,12 @@ fn draw_result_row(
             y,
             if item.mid.is_empty() {
                 "搜索歌曲"
-            } else if category == 0 {
-                "官方页面"
+            } else if song {
+                "QQ 播放"
+            } else if copied(ui, copied_id) {
+                "已复制"
             } else {
-                "官方详情"
+                "复制分享"
             },
             14.,
             0,
@@ -1212,23 +1660,30 @@ fn draw_result_row(
         18.,
         if item.mid.is_empty() {
             S::Search
+        } else if current == Some(true) {
+            S::SoundWave
+        } else if song {
+            S::PlayFill
         } else {
-            S::OpenWithOtherApp
+            S::Copy
         },
         tint,
     );
-    if link.clicked() || (local.is_none() && row.clicked()) {
-        let target = match category {
-            1 => Share::Singer(item.mid.clone()),
-            2 => Share::Album(item.mid.clone()),
-            _ => Share::Song(item.mid.clone()),
+    if link.clicked() || ((local.is_none() || primary_online) && row.clicked()) {
+        if !song && item.mid.is_empty() {
+            return Some(Action::Search(item.title.clone()));
         }
-        .url();
-        return Some(if target.is_empty() {
-            Action::Search(format!("{} {}", item.title, item.artist))
-        } else {
-            Action::Open(target)
-        });
+        let target = match kind {
+            ResultKind::Singer => Share::Singer(item.mid.clone()),
+            ResultKind::Album(_) => Share::Album(item.mid.clone()),
+            ResultKind::Song | ResultKind::Catalog(..) => {
+                return Some(online_song(item, index, songs));
+            }
+        };
+        if row.clicked() {
+            return Some(Action::Browse(target, item.title.clone()));
+        }
+        copy_share(ui, copied_id, &target);
     }
     None
 }
@@ -1254,14 +1709,19 @@ fn artists(s: &str) -> Vec<String> {
     names
 }
 
-fn shared_song(mid: &str, lists: &[QqList]) -> Hit {
-    // Resolve metadata from a user's own imports without forwarding a share URL.
-    let song = lists
+fn imported_song<'a>(mid: &str, lists: &'a [QqList]) -> Option<&'a QqSong> {
+    lists
         .iter()
         .flat_map(|list| &list.songs)
-        .find(|song| song.mid == mid && !song.title.is_empty());
+        .find(|song| song.mid == mid && !song.title.is_empty())
+}
+
+fn shared_song(mid: &str, lists: &[QqList]) -> Hit {
+    // Resolve metadata from a user's own imports without forwarding a share URL.
+    let song = imported_song(mid, lists);
     Hit {
         mid: mid.into(),
+        album_mid: String::new(),
         numeric_id: mid.parse().ok().filter(|&i| i > 0),
         title: song.map(|s| s.title.clone()).unwrap_or_default(),
         artist: song.map(|s| s.artist.clone()).unwrap_or_default(),
@@ -1323,6 +1783,7 @@ mod tests {
 
     fn sample() -> Hit {
         Hit {
+            album_mid: String::new(),
             numeric_id: None,
             mid: "sample".into(),
             title: "测试歌曲".into(),
@@ -1388,7 +1849,8 @@ mod tests {
             query: "新查询".into(),
             ..Default::default()
         };
-        tx.send(Ok([vec![sample()], vec![], vec![]])).unwrap();
+        tx.send(Ok(([vec![sample()], vec![], vec![]], false)))
+            .unwrap();
         page.poll(&Context::default());
         assert!(page.hits.iter().all(Vec::is_empty) && page.active.is_none());
         assert!(matches!(page.state, SearchState::Idle));
@@ -1440,7 +1902,8 @@ mod tests {
             if stopped {
                 page.discard_results();
             }
-            tx.send(Ok([vec![], vec![sample()], vec![]])).unwrap();
+            tx.send(Ok(([vec![], vec![sample()], vec![]], false)))
+                .unwrap();
             page.poll(&ctx);
             assert!(page.active.is_none());
             assert_eq!(page.query, "歌手");
@@ -1497,7 +1960,7 @@ mod tests {
 
     // Drive the same egui interactions as the desktop. Restrict keyboard
     // submissions to a local share parser; never spin up a network worker.
-    fn frame(
+    pub(super) fn frame(
         ctx: &Context,
         page: &mut QqView,
         events: Vec<Event>,
@@ -1532,7 +1995,7 @@ mod tests {
         (action, labels)
     }
 
-    fn click(pos: Pos2) -> Vec<Event> {
+    pub(super) fn click(pos: Pos2) -> Vec<Event> {
         let press = |pressed| Event::PointerButton {
             pos,
             button: PointerButton::Primary,
@@ -1540,6 +2003,91 @@ mod tests {
             modifiers: Modifiers::NONE,
         };
         vec![Event::PointerMoved(pos), press(true), press(false)]
+    }
+
+    // Exercise real row hit targets. Multiple rows can have the same caption.
+    pub(super) fn click_label(
+        label: &str,
+        occurrence: usize,
+        mut show: impl FnMut(&mut Ui, Rect) -> Option<Action>,
+    ) -> Action {
+        let ctx = Context::default();
+        crate::design::setup(&ctx);
+        let area = rect(0., 0., 980., 580.);
+        let mut render = |events| {
+            let mut action = None;
+            let output = ctx.run(
+                RawInput {
+                    screen_rect: Some(area),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        if let Some(a) = show(ui, area) {
+                            action = Some(a);
+                        }
+                    });
+                },
+            );
+            (action, output.shapes)
+        };
+        let (idle, shapes) = render(Vec::new());
+        assert!(idle.is_none());
+        let pos = shapes
+            .into_iter()
+            .filter_map(|shape| {
+                let Shape::Text(t) = shape.shape else {
+                    return None;
+                };
+                let bounds = t.visual_bounding_rect();
+                (t.galley.text() == label && shape.clip_rect.contains(bounds.center()))
+                    .then_some(bounds.center())
+            })
+            .nth(occurrence)
+            .unwrap_or_else(|| panic!("missing {label} #{occurrence}"));
+        render(click(pos)).0.expect("no row action")
+    }
+
+    #[test]
+    fn online_search_keeps_missing_and_repeated_rows_separate_from_local_play() {
+        let hits = vec![
+            sample(),
+            Hit {
+                mid: String::new(),
+                title: "无编号".into(),
+                ..sample()
+            },
+            sample(),
+        ];
+        let expected = search_songs(&hits);
+        let mut page = QqView {
+            hits: [hits, vec![sample()], vec![sample()]],
+            local: vec![
+                LocalMatch::Unique(8, "a".into()),
+                LocalMatch::Missing,
+                LocalMatch::Unique(8, "a".into()),
+            ],
+            ..Default::default()
+        };
+        let mut select = |label, n| click_label(label, n, |ui, r| page.results(ui, r, &[]));
+        assert!(matches!(select("播放全部", 0),
+            Action::OnlineSong { slot: 0, songs } if songs == expected));
+        assert!(matches!(select("QQ 播放", 1),
+            Action::OnlineSong { slot: 2, songs } if songs == expected));
+        assert!(matches!(select("测试歌曲", 1),
+            Action::OnlineSong { slot: 2, songs } if songs == expected));
+        assert!(matches!(select("本地播放", 1),
+            Action::Queue { slot: 1, tracks } if tracks == [8, 8]));
+        assert!(matches!(select("找歌词", 1), Action::Lyrics(hit, None) if hit.mid.is_empty()));
+        assert!(matches!(select("搜索歌曲", 0), Action::Search(query) if query.contains("无编号")));
+        for category in [1, 2] {
+            page.category = category;
+            let action = click_label("测试歌曲", 0, |ui, r| page.results(ui, r, &[]));
+            assert!(
+                matches!(action, Action::Browse(dest,name) if name == sample().title && matches!(dest,Share::Album(_)|Share::Singer(_)))
+            );
+        }
     }
 
     #[test]
@@ -1593,14 +2141,93 @@ mod tests {
     }
 
     #[test]
+    fn account_action_does_not_require_a_skills_connection() {
+        let ctx = Context::default();
+        crate::design::setup(&ctx);
+        let mut page = QqView::default();
+        let (_, labels) = frame(&ctx, &mut page, vec![], &[], &[]);
+        for label in ["登录 QQ 音乐", "推荐", "搜索", "本机歌单", "个人助手"] {
+            assert!(labels.contains_key(label), "missing {label}");
+        }
+        for removed in ["音乐馆", "听歌报告", "收听核对"] {
+            assert!(!labels.contains_key(removed));
+        }
+        let (action, _) = frame(&ctx, &mut page, click(labels["登录 QQ 音乐"]), &[], &[]);
+        assert!(matches!(action, Some(Action::Account)));
+        page.set_account(Some("示例昵称".into()));
+        let (_, labels) = frame(&ctx, &mut page, vec![], &[], &[]);
+        let (action, _) = frame(&ctx, &mut page, click(labels["示例昵称"]), &[], &[]);
+        assert!(matches!(action, Some(Action::Account)));
+        assert!(page.active.is_none() && !labels.contains_key("登录 QQ 音乐"));
+    }
+
+    #[test]
+    fn album_only_copies_a_canonical_share_when_the_copy_control_is_clicked() {
+        let ctx = Context::default();
+        crate::design::setup(&ctx);
+        let album = sample();
+        let render = |events| {
+            let area = rect(0., 0., 800., 64.);
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(area),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        let action =
+                            result_row(ui, area, &album, 0, None, ResultKind::Album(None), || {
+                                panic!("copy must not build a song queue")
+                            });
+                        assert!(action.is_none());
+                    });
+                },
+            )
+            .platform_output
+            .commands
+        };
+        assert!(render(vec![]).is_empty());
+        let commands = render(click(pos2(740., 32.)));
+        let expected = Share::Album(album.mid.clone()).url();
+        assert!(
+            matches!(commands.as_slice(), [OutputCommand::CopyText(value)] if value == &expected)
+        );
+    }
+
+    #[test]
+    fn shared_song_and_playlist_have_native_actions() {
+        let ctx = Context::default();
+        crate::design::setup(&ctx);
+        let mut page = QqView::default();
+        let source = QqSong {
+            mid: "Ab7".into(),
+            title: "示例".into(),
+            duration: 212.,
+            ..Default::default()
+        };
+        let lists = [QqList::new("示例歌单".into(), vec![source.clone()])];
+        page.submit(&ctx, Share::Song("Ab7".into()).url());
+        let (_, controls) = frame(&ctx, &mut page, vec![], &[], &lists);
+        assert!(controls.contains_key("复制分享") && !controls.contains_key("打开官网"));
+        let (action, _) = frame(&ctx, &mut page, click(controls["QQ 播放"]), &[], &lists);
+        assert!(matches!(action, Some(Action::OnlineSong { songs, slot: 0 }) if songs == [source]));
+        page.submit(&ctx, Share::Playlist(4242).url());
+        let (_, controls) = frame(&ctx, &mut page, vec![], &[], &lists);
+        let (action, _) = frame(&ctx, &mut page, click(controls["查看歌单"]), &[], &lists);
+        assert!(matches!(action, Some(Action::OnlineList(4242))));
+        assert!(page.active.is_none());
+    }
+
+    #[test]
     fn enter_identifies_share_and_the_lyrics_action_keeps_its_song_id() {
         let ctx = Context::default();
         crate::design::setup(&ctx);
         let mut page = QqView::default();
-        page.select_section(3);
+        page.select_section(2);
         page.focus_search();
         let (_, controls) = frame(&ctx, &mut page, vec![], &[], &[]);
-        for label in ["导入歌单", "个人授权", "查找歌词", "听歌报告"] {
+        for label in ["导入歌单", "个人授权", "查找歌词", "个人助手"] {
             assert!(
                 controls.contains_key(label),
                 "missing {label} in {controls:?}"
@@ -1622,6 +2249,35 @@ mod tests {
         let events = click(controls["找逐字歌词"]);
         let (action, _) = frame(&ctx, &mut page, events, &[], &[]);
         assert!(matches!(action, Some(Action::Lyrics(song, None)) if song.mid == "Ab7"));
+    }
+
+    #[test]
+    fn secondary_click_on_a_search_row_adds_that_recording_as_next() {
+        let ctx = Context::default();
+        crate::design::setup(&ctx);
+        let mut page = QqView {
+            query: "示例".into(),
+            state: SearchState::Ready,
+            hits: [vec![sample()], vec![], vec![]],
+            ..Default::default()
+        };
+        page.set_playback(Some("current"), true);
+        let (_, labels) = frame(&ctx, &mut page, vec![], &[], &[]);
+        let mut secondary = click(labels["测试歌曲"]);
+        for event in &mut secondary {
+            if let Event::PointerButton { button, .. } = event {
+                *button = PointerButton::Secondary;
+            }
+        }
+        let (action, _) = frame(&ctx, &mut page, secondary, &[], &[]);
+        assert!(action.is_none());
+        frame(&ctx, &mut page, vec![], &[], &[]);
+        let (_, labels) = frame(&ctx, &mut page, vec![], &[], &[]);
+        assert!(labels.contains_key("加入播放队列"), "{:?}", labels.keys());
+        let (action, _) = frame(&ctx, &mut page, click(labels["下一首播放"]), &[], &[]);
+        assert!(
+            matches!(action, Some(Action::AddToQueue { song, next: true }) if song == search_song(&sample()))
+        );
     }
 
     #[test]

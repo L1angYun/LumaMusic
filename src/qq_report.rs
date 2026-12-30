@@ -5,7 +5,9 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta};
+use chrono::{
+    DateTime, Datelike, Days, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone,
+};
 use egui::{Button, RichText, Ui, vec2};
 use serde_json::Value;
 
@@ -20,6 +22,38 @@ pub enum Period {
     Day,
     Week,
     Month,
+}
+
+/// The Skills API takes a calendar day or the Monday of a calendar week.
+/// It ignores dates on monthly reports.
+pub(crate) fn report_date(period: Period, selected: NaiveDate) -> Option<NaiveDate> {
+    match period {
+        Period::Day => Some(selected),
+        Period::Week => selected.checked_sub_days(Days::new(u64::from(
+            selected.weekday().num_days_from_monday(),
+        ))),
+        Period::Month => None,
+    }
+}
+
+pub(crate) fn report_start_time(period: Period, selected: NaiveDate) -> Result<i64, String> {
+    let today = Local::now().date_naive();
+    if selected > today {
+        return Err("请选择今天或更早的日期".into());
+    }
+    let date = report_date(period, selected)
+        .filter(|date| (1..=9999).contains(&date.year()))
+        .ok_or("所选日期超出听歌报告范围")?;
+    midnight_seconds(date, &Local)
+        .ok_or_else(|| "所选日期在本地时区没有唯一的零点，请更换日期".into())
+}
+
+// Resolve the target midnight in its own time zone rules. Subtracting whole
+// 24-hour intervals from today's offset is wrong across daylight-saving changes.
+fn midnight_seconds(date: NaiveDate, zone: &impl TimeZone) -> Option<i64> {
+    zone.from_local_datetime(&date.and_time(NaiveTime::MIN))
+        .single()
+        .map(|t| t.timestamp())
 }
 
 pub(crate) const DEVICES: [Devices; 4] = [
@@ -111,8 +145,8 @@ impl DayComparison {
         }
     }
 
-    fn reading(&self, today: NaiveDate, device: Devices) -> Option<Reading> {
-        if self.date != Some(today) {
+    fn reading(&self, selected_day: NaiveDate, device: Devices) -> Option<Reading> {
+        if self.date != Some(selected_day) {
             return None;
         }
         self.readings[DEVICES.iter().position(|&d| d == device)?]
@@ -122,7 +156,7 @@ impl DayComparison {
     pub(crate) fn show(
         &self,
         ui: &mut Ui,
-        today: NaiveDate,
+        selected_day: NaiveDate,
         selected: Devices,
         enabled: bool,
     ) -> Option<Devices> {
@@ -135,7 +169,7 @@ impl DayComparison {
                 ui.columns(row.len(), |cells| {
                     for (cell, &device) in cells.iter_mut().zip(row) {
                         let name = device_title(device).trim_start_matches('仅').trim();
-                        let reading = self.reading(today, device);
+                        let reading = self.reading(selected_day, device);
                         let total = reading.map_or_else(|| "—".into(), |r| clock(r.seconds));
                         let color = if device == selected {
                             ACC
@@ -178,15 +212,15 @@ impl DayComparison {
                     }
                 });
             }
-            let summary = match self.reading(today, selected) {
+            let summary = match self.reading(selected_day, selected) {
                 Some(r) => format!(
                     "{} · {} {} 查询成功 · {}",
-                    today.format("%m 月 %d 日"),
+                    selected_day.format("%m 月 %d 日"),
                     device_title(selected),
                     r.time.format("%H:%M:%S"),
                     r.change()
                 ),
-                None if self.date == Some(today) => {
+                None if self.date == Some(selected_day) => {
                     format!(
                         "{} · 暂无读数，点击对应的设备范围即可查询",
                         device_title(selected)
@@ -272,13 +306,13 @@ pub fn parse(v: &Value, period: Period) -> Result<Report, String> {
 }
 
 fn nonnegative_i32(v: &Value) -> Option<i32> {
-    i32::try_from(v.as_u64()?).ok()
+    i32::try_from(listen_count(v)?).ok()
 }
 
 // int64 counters can be serialized as decimal strings to preserve precision.
 fn listen_count(v: &Value) -> Option<i64> {
     if let Some(s) = v.as_str() {
-        if !s.bytes().all(|c| c.is_ascii_digit()) {
+        if s.len() > 19 || !s.bytes().all(|c| c.is_ascii_digit()) {
             return None;
         }
         return s.parse().ok();
@@ -324,6 +358,7 @@ fn songs(entries: &[Value], counted: bool) -> Vec<Hit> {
                 String::new()
             };
             Some(Hit {
+                album_mid: String::new(),
                 numeric_id: None,
                 mid: mid.into(),
                 title: title.into(),
@@ -337,25 +372,47 @@ fn songs(entries: &[Value], counted: bool) -> Vec<Hit> {
 // dataTime is a month string. Compare calendar values rather than list order,
 // the date the provider exported the data, or lexicographic string order.
 fn calendar_month(value: &Value) -> Option<(u16, u8)> {
-    let s = value.as_str()?.trim();
-    if s.len() > 48 {
+    let numeric;
+    let s = if let Some(s) = value.as_str() {
+        s.trim()
+    } else {
+        // Only unambiguous compact calendar dates. Never interpret a Unix
+        // timestamp or a lone month number as a year and month.
+        numeric = value.as_u64()?.to_string();
+        numeric.as_str()
+    };
+    if s.len() > 48 || !s.get(..4)?.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     // Validate the whole date, including leap days. The written month belongs
     // to the report, so converting a timestamp to UTC could move it a month.
-    if s.as_bytes().get(7) == Some(&b'-') || (s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit()))
-    {
-        let date = match s.len() {
-            8 => NaiveDate::parse_from_str(s, "%Y%m%d").ok()?,
-            10 => NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()?,
-            _ => DateTime::parse_from_rfc3339(s)
-                .map(|v| v.date_naive())
-                .or_else(|_| {
-                    NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f").map(|v| v.date())
-                })
-                .ok()?,
-        };
-        return (date.year() > 0).then_some((date.year() as u16, date.month() as u8));
+    let date = if s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit()) {
+        NaiveDate::parse_from_str(s, "%Y%m%d").ok()
+    } else if s.contains(['T', ' ']) {
+        DateTime::parse_from_rfc3339(s)
+            .map(|v| v.date_naive())
+            .ok()
+            .or_else(|| {
+                [
+                    "%Y-%m-%dT%H:%M:%S%.f",
+                    "%Y-%m-%d %H:%M:%S%.f",
+                    "%Y-%m-%d %H:%M",
+                    "%Y/%m/%d %H:%M:%S",
+                ]
+                .iter()
+                .find_map(|fmt| NaiveDateTime::parse_from_str(s, fmt).ok().map(|v| v.date()))
+            })
+    } else if s.len() >= 8 {
+        ["%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d", "%Y年%m月%d日"]
+            .iter()
+            .find_map(|fmt| NaiveDate::parse_from_str(s, fmt).ok())
+    } else {
+        None
+    };
+    if let Some(date) = date {
+        return (1..=9999)
+            .contains(&date.year())
+            .then_some((date.year() as u16, date.month() as u8));
     }
     let (year, month) = if s.len() == 6 && s.bytes().all(|b| b.is_ascii_digit()) {
         s.split_at(4)
@@ -364,6 +421,7 @@ fn calendar_month(value: &Value) -> Option<(u16, u8)> {
     } else {
         s.split_once(['-', '/', '.'])?
     };
+    let (year, month) = (year.trim(), month.trim());
     if year.len() != 4
         || !(1..=2).contains(&month.len())
         || !year
@@ -389,6 +447,22 @@ struct MonthSummary {
 impl MonthSummary {
     fn has_data(&self) -> bool {
         self.count.is_some() || !self.tracks.is_empty() || self.highlight.is_some()
+    }
+
+    fn add_detail(&mut self, detail: &Value) {
+        self.count = self.count.or_else(|| listen_count(&detail["listenCount"]));
+        // monthDetailList[].songs has no documented unit for sum.
+        self.add_songs(items(&detail["songs"]), false);
+        if self.exported.is_none() {
+            self.exported = text(&detail["exportTime"])
+                .filter(|s| {
+                    s.len() <= 64
+                        && s.bytes().any(|b| b.is_ascii_digit())
+                        && s.chars()
+                            .all(|c| c.is_ascii_digit() || "-/:. +TZ年月日时分秒".contains(c))
+                })
+                .map(|s| format!("报告导出时间 {s}"));
+        }
     }
 
     fn add_songs(&mut self, entries: &[Value], counted: bool) {
@@ -438,38 +512,89 @@ impl MonthSummary {
                 })
                 .or_else(|| {
                     text(&top["midnightSong"]["songName"]).map(|name| format!("深夜单曲《{name}》"))
+                })
+                .or_else(|| {
+                    ["repeatSong", "midnightSong"].iter().find_map(|&field| {
+                        text(&top[field]["singerName"]).map(|name| format!("演唱者 {name}"))
+                    })
                 });
+        }
+    }
+
+    fn add_overview(&mut self, data: &Value) {
+        self.add_top(data);
+        let mut facts = self.highlight.take().into_iter().collect::<Vec<_>>();
+        if let Some(hour) = nonnegative_i32(&data["preferHour"]["preferHour"]).filter(|&h| h < 24) {
+            facts.push(format!("常听时段 {hour} 点"));
+        }
+        if let Some(days) = nonnegative_i32(&data["consDays"]["conDays"]) {
+            facts.push(format!("连续听歌 {days} 天"));
+        }
+        if let Some(n) = nonnegative_i32(&data["consDays"]["topListen"]) {
+            facts.push(format!("单日最多 {n} 首"));
+        }
+        if let Some(name) = text(&data["consDays"]["singerDay"]["singerName"]) {
+            facts.push(format!("连续收听天数最多的歌手 {name}"));
+        }
+        if let Some(n) = nonnegative_i32(&data["newSongs"]["newSongCount"]) {
+            facts.push(format!("新听歌曲 {n} 首"));
+        }
+        for (key, name) in [("nichePercent", "小众歌曲"), ("hotPercent", "热门歌曲")] {
+            if let Some(n) = nonnegative_i32(&data["nicheSongs"][key]).filter(|&n| n <= 100) {
+                facts.push(format!("{name} {n}%"));
+            }
+        }
+        if let Some(name) = items(&data["topGenre"]["genre2Count"])
+            .iter()
+            .find_map(|genre| text(&genre["name"]))
+        {
+            facts.push(format!("常听流派 {name}"));
+        }
+        // Display the number of returned cities without putting location
+        // names or internal IDs in the summary.
+        let cities = items(&data["listenCityInfo"])
+            .iter()
+            .filter(|city| text(&city["cityName"]).is_some())
+            .count();
+        if cities != 0 {
+            facts.push(format!("听歌城市 {cities} 座"));
+        }
+        self.highlight = (!facts.is_empty()).then(|| facts.join(" · "));
+        // These lists are examples, not additional monthly play counts.
+        if self.tracks.is_empty() {
+            for (section, field) in [
+                ("preferHour", "songListen"),
+                ("consDays", "songListen"),
+                ("topGenre", "genreSong"),
+                ("newSongs", "list"),
+                ("nicheSongs", "list"),
+            ] {
+                self.add_songs(items(&data[section][field]), false);
+                if !self.tracks.is_empty() {
+                    break;
+                }
+            }
         }
     }
 }
 
 fn month(data: &Value) -> Result<Report, String> {
     let mut months = BTreeMap::<_, MonthSummary>::new();
+    let mut undated_detail = MonthSummary::default();
     for detail in items(&data["monthDetailList"]) {
-        let Some(date) = calendar_month(&detail["dataTime"]) else {
-            continue;
-        };
-        let summary = months.entry(date).or_default();
-        summary.count = summary
-            .count
-            .or_else(|| listen_count(&detail["listenCount"]));
-        // monthDetailList[].songs has no documented unit for sum.
-        summary.add_songs(items(&detail["songs"]), false);
-        if summary.exported.is_none() {
-            summary.exported = text(&detail["exportTime"])
-                .filter(|s| {
-                    s.len() <= 64
-                        && s.bytes().any(|b| b.is_ascii_digit())
-                        && s.chars()
-                            .all(|c| c.is_ascii_digit() || "-/:. +TZ年月日时分秒".contains(c))
-                })
-                .map(|s| format!("报告导出时间 {s}"));
+        if let Some(date) = calendar_month(&detail["dataTime"]) {
+            months.entry(date).or_default().add_detail(detail);
+        } else if !undated_detail.has_data() {
+            // A missing or unfamiliar date should not discard a valid count.
+            // Do not combine details which cannot be tied to the same month.
+            undated_detail = MonthSummary::default();
+            undated_detail.add_detail(detail);
         }
     }
     // A top-level summary never identifies a calendar month, even when the
     // response contains a single dated detail. Keep it as a separate fallback.
     let mut undated = MonthSummary::default();
-    undated.add_top(data);
+    undated.add_overview(data);
     for top in items(&data["topDataList"]) {
         if let Some(date) = calendar_month(&top["month"]) {
             months.entry(date).or_default().add_top_data(top);
@@ -479,7 +604,12 @@ fn month(data: &Value) -> Result<Report, String> {
     }
     let (heading, summary) = match months.into_iter().rfind(|(_, summary)| summary.has_data()) {
         Some(((year, month), summary)) => (format!("{year} 年 {month} 月 · 听歌月报"), summary),
-        None if undated.has_data() => ("听歌月报 · 未标明月份".into(), undated),
+        // An explicit total from one detail is stronger than an undated
+        // overview. Preserve real zeroes even when other summaries exist.
+        None if undated.has_data() && undated_detail.count.is_none() => {
+            ("听歌月报 · 未标明月份".into(), undated)
+        }
+        None if undated_detail.has_data() => ("听歌月报 · 未标明月份".into(), undated_detail),
         None => return Err("QQ 音乐暂未提供有效的月度听歌数据".into()),
     };
     // Neither top-song counts nor individual artist durations are a total.
@@ -505,6 +635,44 @@ fn month(data: &Value) -> Result<Report, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reports_use_calendar_mondays_and_local_midnight_seconds() {
+        let monday = NaiveDate::from_ymd_opt(2020, 12, 28).unwrap();
+        for delta in 0..7 {
+            let day = monday.checked_add_days(Days::new(delta)).unwrap();
+            assert_eq!(report_date(Period::Day, day), Some(day));
+            assert_eq!(report_date(Period::Week, day), Some(monday));
+            assert_eq!(report_date(Period::Month, day), None);
+        }
+        let midnight = monday.and_time(NaiveTime::MIN).and_utc().timestamp();
+        for offset in [8 * 3600, -5 * 3600, 0, 5 * 3600 + 30 * 60] {
+            let zone = chrono::FixedOffset::east_opt(offset).unwrap();
+            assert_eq!(
+                midnight_seconds(monday, &zone),
+                Some(midnight - i64::from(offset))
+            );
+        }
+        assert!(report_start_time(Period::Day, NaiveDate::MIN).is_err());
+        assert!(report_start_time(Period::Week, NaiveDate::MAX).is_err());
+    }
+
+    #[test]
+    fn switching_historical_days_never_carries_over_another_device_or_delta() {
+        let first = NaiveDate::from_ymd_opt(2020, 2, 29).unwrap();
+        let second = first.succ_opt().unwrap();
+        let mut comparison = DayComparison::default();
+        comparison.record(first, NaiveTime::MIN, Devices::Pc, 82);
+        comparison.record(first, NaiveTime::MIN, Devices::All, 91);
+        assert!(comparison.reading(second, Devices::All).is_none());
+        comparison.record(second, NaiveTime::MIN, Devices::All, 12);
+        assert!(comparison.reading(first, Devices::All).is_none());
+        assert!(comparison.reading(second, Devices::Pc).is_none());
+        assert_eq!(
+            comparison.reading(second, Devices::All).unwrap().previous,
+            None
+        );
+    }
 
     #[test]
     fn comparisons_use_the_last_success_in_the_same_day_and_scope_only() {
@@ -812,6 +980,137 @@ mod tests {
         assert!(report.heading.contains("2024 年 2 月"));
         assert!(report.primary.contains("16 次"));
         assert_eq!(report.songs[0].title, "同月");
+    }
+
+    #[test]
+    fn compact_numeric_and_written_dates_pair_only_with_their_own_month() {
+        for value in [
+            json!(202402),
+            json!(20240229),
+            json!("2024/2/29"),
+            json!("2024.02.29"),
+            json!("2024年2月29日"),
+            json!("2024 年 2 月"),
+            json!("2024-02-29 18:35:07"),
+            json!("2024-02-01 00:00"),
+            json!("2024/02/29 18:35:07"),
+        ] {
+            assert_eq!(calendar_month(&value), Some((2024, 2)), "{value}");
+        }
+        for value in [
+            json!(20230229),
+            json!(202413),
+            json!(1709164800),
+            json!("2024/02/30"),
+            json!("-002-03"),
+        ] {
+            assert_eq!(calendar_month(&value), None, "{value}");
+        }
+        let r = parse(
+            &json!({"monthData":{
+                "monthDetailList":[{"dataTime":"2024-02-01 00:00:00","listenCount":"12"}],
+                "topDataList":[
+                    {"month":202401,"topSong":[{"songMid":"Old","songName":"上月"}]},
+                    {"month":202402,"topSong":[{"songMid":"Now","songName":"当月","sum":"3"}]}
+                ]
+            }}),
+            Period::Month,
+        )
+        .unwrap();
+        assert!(r.heading.starts_with("2024 年 2 月"));
+        assert_eq!(r.songs.len(), 1);
+        assert_eq!(r.songs[0].mid, "Now");
+        assert_eq!(r.songs[0].album, "3 次");
+    }
+
+    #[test]
+    fn missing_month_keeps_an_individual_detail_without_inferring_its_date() {
+        let zero = parse(
+            &json!({"monthData":{
+                "monthDetailList":[{"listenCount":0}],
+                "topSong":[{"songMid":"A","songName":"未标明月份的另一份汇总","sum":4}]
+            }}),
+            Period::Month,
+        )
+        .unwrap();
+        assert_eq!(zero.primary, "当月听歌 0 次，未提供总时长");
+        assert!(zero.songs.is_empty());
+        for unknown in [
+            Value::Null,
+            json!("未指定"),
+            json!("2026-13"),
+            json!(1709164800),
+        ] {
+            let r = parse(
+                &json!({"monthData":{"monthDetailList":[
+                    {"dataTime":unknown,"listenCount":"24","exportTime":"2026-08-01",
+                     "songs":[{"songMid":"A","songName":"合成曲","sum":200}]},
+                    {"listenCount":777,"songs":[{"songMid":"B","songName":"另一份明细"}]}
+                ]}}),
+                Period::Month,
+            )
+            .unwrap();
+            assert!(r.heading.contains("未标明月份"));
+            assert_eq!(r.primary, "当月听歌 24 次，未提供总时长");
+            assert_eq!(r.songs.len(), 1);
+            assert_eq!(r.songs[0].mid, "A");
+            assert!(r.songs[0].album.is_empty());
+        }
+        let r = parse(
+            &json!({"monthData":{"monthDetailList":[
+                {"listenCount":700,"songs":[{"songMid":"B","songName":"缺少日期"}]},
+                {"dataTime":"2026/03","songs":[{"songMid":"A","songName":"三月"}]}
+            ]}}),
+            Period::Month,
+        )
+        .unwrap();
+        assert!(r.heading.contains("2026 年 3 月"));
+        assert_eq!(r.primary, "未提供听歌总时长和总次数");
+        assert_eq!(r.songs[0].mid, "A");
+    }
+
+    #[test]
+    fn an_aggregate_without_details_is_useful_and_does_not_imply_a_play_count() {
+        for (overview, expected) in [
+            (json!({"preferHour":{"preferHour":0}}), "常听时段 0 点"),
+            (json!({"consDays":{"conDays":"12"}}), "连续听歌 12 天"),
+            (json!({"consDays":{"topListen":18}}), "单日最多 18 首"),
+            (json!({"newSongs":{"newSongCount":0}}), "新听歌曲 0 首"),
+            (json!({"nicheSongs":{"nichePercent":16}}), "小众歌曲 16%"),
+            (
+                json!({"topGenre":{"genre2Count":[{"name":"合成风格","sum":4}]}}),
+                "常听流派 合成风格",
+            ),
+            (
+                json!({"listenCityInfo":[{"cityName":"合成城市"}]}),
+                "听歌城市 1 座",
+            ),
+        ] {
+            let report = parse(&json!({"monthData":overview}), Period::Month).unwrap();
+            assert!(report.heading.contains("未标明月份"));
+            assert_eq!(report.secondary, expected);
+            assert_eq!(report.primary, "未提供听歌总时长和总次数");
+            assert!(report.day_seconds.is_none());
+        }
+        let report = parse(
+            &json!({"monthData":{
+                "monthDetailList":null, "topSong":null,
+                "newSongs":{"list":[{"songMid":"A","songName":"示例","sum":19}]}
+            }}),
+            Period::Month,
+        )
+        .unwrap();
+        assert_eq!(report.songs.len(), 1);
+        assert!(report.songs[0].album.is_empty());
+        for value in [
+            json!({"consDays":{"conDays":-1}}),
+            json!({"preferHour":{"preferHour":24}}),
+            json!({"nicheSongs":{"hotPercent":101}}),
+            json!({"newSongs":{"newSongCount":"-1"}}),
+            json!({"listenCityInfo":[{}],"topGenre":{"genre2Count":[{"sum":10}]}}),
+        ] {
+            assert!(parse(&json!({"monthData":value}), Period::Month).is_err());
+        }
     }
 
     #[test]

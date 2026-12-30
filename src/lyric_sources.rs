@@ -2,6 +2,7 @@
 //! https://github.com/amll-dev/amll-ttml-db/wiki/使用歌词
 //! https://lrclib.net/docs#api-v2-beta
 
+use crate::library::QqSong;
 use serde_json::Value;
 use std::{
     sync::{
@@ -32,6 +33,65 @@ pub struct Candidate {
     pub album: String,
     pub seconds: f32,
     pub synced: bool,
+}
+
+/// Keep the selected recording with its unmodified text. A shared QQ link
+/// can have only a MID, so fill missing credits from the TTML header.
+#[derive(Debug, PartialEq)]
+pub struct Lyrics {
+    pub raw: String,
+    pub song: QqSong,
+}
+
+fn usable_credit(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 2048 && !value.chars().any(char::is_control)
+}
+
+fn ttml_credits(doc: &roxmltree::Document<'_>) -> QqSong {
+    let mut song = QqSong::default();
+    let mut singers = Vec::new();
+    for meta in doc
+        .root_element()
+        .children()
+        .filter(|n| n.tag_name().name() == "head")
+        .flat_map(|n| n.descendants())
+        .filter(|n| n.tag_name().name() == "meta")
+        .take(128)
+    {
+        let value = meta.attribute("value").unwrap_or_default().trim();
+        if !usable_credit(value) {
+            continue;
+        }
+        match meta.attribute("key").unwrap_or_default() {
+            "musicName" if song.title.is_empty() => song.title = value.into(),
+            "album" if song.album.is_empty() => song.album = value.into(),
+            "artists" if singers.len() < 16 && !singers.contains(&value) => singers.push(value),
+            _ => {}
+        }
+    }
+    song.artist = singers.join(" / ");
+    // TTML body duration describes the document, not the audio recording.
+    song
+}
+
+impl Lyrics {
+    pub fn with_selection(mut self, mut selected: QqSong) -> Self {
+        // A provider's generic title must not erase a selected edition suffix.
+        if selected.title.trim().is_empty() {
+            selected.title = self.song.title;
+        }
+        if selected.artist.trim().is_empty() {
+            selected.artist = self.song.artist;
+        }
+        if selected.album.trim().is_empty() {
+            selected.album = self.song.album;
+        }
+        if !selected.duration.is_finite() || selected.duration <= 0. {
+            selected.duration = self.song.duration;
+        }
+        self.song = selected;
+        self
+    }
 }
 
 enum Kind {
@@ -148,7 +208,7 @@ fn get(url: &str, kind: Kind, active: &AtomicBool) -> Result<Option<Vec<u8>>, St
 }
 
 /// Only an actual miss on all available identifiers is an unlisted version.
-pub fn amll(mid: &str, id: Option<u64>, active: &AtomicBool) -> Result<Option<String>, String> {
+pub fn amll(mid: &str, id: Option<u64>, active: &AtomicBool) -> Result<Option<Lyrics>, String> {
     amll_with(mid, id, |url| get(url, Kind::Ttml, active))
 }
 
@@ -156,7 +216,7 @@ fn amll_with(
     mid: &str,
     id: Option<u64>,
     mut fetch: impl FnMut(&str) -> Result<Option<Vec<u8>>, String>,
-) -> Result<Option<String>, String> {
+) -> Result<Option<Lyrics>, String> {
     let numeric = id.filter(|n| *n > 0).map(|n| n.to_string());
     if (mid.is_empty() && numeric.is_none())
         || mid.len() > 64
@@ -178,19 +238,22 @@ fn amll_with(
         if text.starts_with('\u{feff}') {
             text.remove(0);
         }
-        let valid = text.len() <= MAX_BYTES
-            && roxmltree::Document::parse_with_options(
-                &text,
-                roxmltree::ParsingOptions {
-                    allow_dtd: false,
-                    nodes_limit: 100_000,
-                },
-            )
-            .is_ok_and(|doc| doc.root_element().tag_name().name() == "tt");
-        if !valid || crate::ttml::parse(&text).is_empty() {
+        if text.len() > MAX_BYTES {
+            return Err(INVALID.into());
+        }
+        let doc = roxmltree::Document::parse_with_options(
+            &text,
+            roxmltree::ParsingOptions {
+                allow_dtd: false,
+                nodes_limit: 100_000,
+            },
+        )
+        .map_err(|_| "AMLL 未返回可用的 TTML 歌词")?;
+        if doc.root_element().tag_name().name() != "tt" || crate::ttml::parse(&text).is_empty() {
             return Err("AMLL 未返回可用的 TTML 歌词".into());
         }
-        return Ok(Some(text));
+        let song = ttml_credits(&doc);
+        return Ok(Some(Lyrics { raw: text, song }));
     }
     Ok(None)
 }
@@ -266,7 +329,7 @@ fn candidates(bytes: &[u8]) -> Result<Vec<Candidate>, String> {
     Ok(results)
 }
 
-pub fn lrc(id: u64, active: &AtomicBool) -> Result<String, String> {
+pub fn lrc(id: u64, active: &AtomicBool) -> Result<Lyrics, String> {
     if id == 0 {
         return Err("请选择有效的歌词版本".into());
     }
@@ -274,7 +337,7 @@ pub fn lrc(id: u64, active: &AtomicBool) -> Result<String, String> {
     record(&bytes, id)
 }
 
-fn record(bytes: &[u8], id: u64) -> Result<String, String> {
+fn record(bytes: &[u8], id: u64) -> Result<Lyrics, String> {
     let doc: Value = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
     if doc["id"].as_u64() != Some(id) {
         return Err("返回的歌曲与所选版本不符".into());
@@ -301,7 +364,29 @@ fn record(bytes: &[u8], id: u64) -> Result<String, String> {
             .first()
             .is_some_and(|l| !timed || l.time >= 0.)
         {
-            return Ok(text.to_owned());
+            let credit = |key: &str| {
+                doc[key]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| usable_credit(s))
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            let duration = doc["duration"].as_f64().unwrap_or_default() as f32;
+            return Ok(Lyrics {
+                raw: text.to_owned(),
+                song: QqSong {
+                    title: credit("trackName"),
+                    artist: credit("artistName"),
+                    album: credit("albumName"),
+                    duration: if duration.is_finite() && duration > 0. {
+                        duration
+                    } else {
+                        0.
+                    },
+                    ..Default::default()
+                },
+            });
         }
     }
     Err("所选版本没有可用的歌词文本".into())
@@ -311,6 +396,54 @@ fn record(bytes: &[u8], id: u64) -> Result<String, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn bare_mid_uses_only_head_credits_and_never_infers_song_length_from_a_short_document() {
+        let xml = r#"<tt xmlns:a="urn:example"><head><metadata>
+            <a:meta key="musicName" value="纸屋"/>
+            <a:meta key="album" value="风铃"/>
+            <a:meta key="artists" value="青瓦"/>
+            <a:meta key="artists" value="白墙"/>
+            <a:meta key="artists" value="青瓦"/>
+        </metadata></head><body dur="3s"><a:meta key="artists" value="无关内容"/>
+        <p begin="1s">小风铃亮了</p></body></tt>"#;
+        let sheet = amll_with("A3", None, |_| Ok(Some(xml.as_bytes().to_vec())))
+            .unwrap()
+            .unwrap();
+        assert_eq!(sheet.song.title, "纸屋");
+        assert_eq!(sheet.song.artist, "青瓦 / 白墙");
+        assert_eq!(sheet.song.album, "风铃");
+        assert_eq!(sheet.song.duration, 0.);
+        let selected = QqSong {
+            title: "纸屋（现场版）".into(),
+            mid: "A3".into(),
+            ..Default::default()
+        };
+        let merged = sheet.with_selection(selected);
+        assert_eq!(merged.song.title, "纸屋（现场版）");
+        assert_eq!(merged.song.artist, "青瓦 / 白墙");
+        assert_eq!(merged.raw, xml);
+    }
+
+    #[test]
+    fn lyric_record_fills_missing_metadata_without_replacing_the_selected_recording() {
+        let row = json!({
+            "id":12, "trackName":"纸屋", "artistName":"青瓦", "albumName":"小镇年历",
+            "duration":217.5, "syncedLyrics":"[00:30]瓦片收集雨声"
+        });
+        let sheet = record(row.to_string().as_bytes(), 12).unwrap();
+        assert_eq!(sheet.song.duration, 217.5);
+        let chosen = QqSong {
+            title: "纸屋 (Remix)".into(),
+            duration: 221.,
+            ..Default::default()
+        };
+        let merged = sheet.with_selection(chosen);
+        assert_eq!(merged.song.duration, 221.);
+        assert_eq!(merged.song.title, "纸屋 (Remix)");
+        assert_eq!(merged.song.artist, "青瓦");
+        assert_eq!(merged.song.album, "小镇年历");
+    }
 
     #[test]
     fn amll_trusts_only_alphanumeric_keys_and_uses_numeric_id_after_404() {
@@ -326,7 +459,7 @@ mod tests {
             seen.push(url.to_owned());
             Ok((seen.len() == 2).then(|| xml.as_bytes().to_vec()))
         });
-        assert_eq!(result.unwrap().as_deref(), Some(xml));
+        assert_eq!(result.unwrap().unwrap().raw, xml);
         assert_eq!(
             seen,
             [format!("{AMLL}/aB02.ttml"), format!("{AMLL}/42.ttml")]
@@ -350,7 +483,7 @@ mod tests {
             assert_eq!(url, format!("{AMLL}/73.ttml"));
             Ok(Some(format!("\u{feff}{xml}").into_bytes()))
         });
-        assert_eq!(found.unwrap().as_deref(), Some(xml));
+        assert_eq!(found.unwrap().unwrap().raw, xml);
         let mut seen = Vec::new();
         let miss = amll_with("A77", Some(77), |url| {
             seen.push(url.to_owned());
@@ -423,7 +556,10 @@ mod tests {
     #[test]
     fn selected_record_prefers_timings_and_rejects_different_ids() {
         let mut row = json!({"id":8,"syncedLyrics":"[00:01]甲","plainLyrics":"乙"});
-        assert_eq!(record(row.to_string().as_bytes(), 8).unwrap(), "[00:01]甲");
+        assert_eq!(
+            record(row.to_string().as_bytes(), 8).unwrap().raw,
+            "[00:01]甲"
+        );
         assert!(record(row.to_string().as_bytes(), 9).is_err());
         for invalid in [
             Value::Null,
@@ -432,7 +568,7 @@ mod tests {
             json!("[00:01]\0甲"),
         ] {
             row["syncedLyrics"] = invalid;
-            assert_eq!(record(row.to_string().as_bytes(), 8).unwrap(), "乙");
+            assert_eq!(record(row.to_string().as_bytes(), 8).unwrap().raw, "乙");
         }
         row["instrumental"] = json!(true);
         assert!(record(row.to_string().as_bytes(), 8).is_err());

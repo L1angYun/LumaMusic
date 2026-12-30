@@ -159,7 +159,7 @@ struct Occurrences {
 
 pub fn compare(previous: &QqList, incoming: &QqList) -> Preview {
     let mut updated = incoming.clone();
-    // Never adopt another device's paths. Carry a portable pause only if
+    // Never adopt another device's paths or server choices. Carry a pause only if
     // this device has no explicit, still-compatible choice of its own.
     updated.bindings.clear();
     let mut preview = Preview {
@@ -210,8 +210,8 @@ pub fn compare(previous: &QqList, incoming: &QqList) -> Preview {
         }
     }
     for &row in incoming.bindings.keys() {
-        if incoming.binding(row) == QqBinding::Disabled
-            && preview.updated.binding(row) == QqBinding::Auto
+        if incoming.active_binding(row) == Some(&QqBinding::Disabled)
+            && preview.updated.active_binding(row).is_none()
         {
             preview.updated.set_binding(row, QqBinding::Disabled);
             preview.newly_paused += 1;
@@ -266,6 +266,35 @@ mod tests {
         assert_eq!(p.updated.binding(0), local);
         assert_eq!(p.updated.binding(1), Disabled);
         assert!(!compare(&p.updated, &imported).changed);
+    }
+
+    #[test]
+    fn server_choices_follow_repeated_occurrences_and_never_arrive_from_another_device() {
+        let remote = |digit: &str| {
+            QqBinding::Server(crate::library::ServerBinding {
+                key: digit.repeat(64),
+                title: "另一录音".into(),
+                artist: "甲".into(),
+                album: "合辑".into(),
+                duration_ms: 180_250,
+            })
+        };
+        let a = song("A", "原曲");
+        let b = song("B", "另一首");
+        let mut old = list(vec![a.clone(), b.clone(), a.clone()]);
+        let mut incoming = list(vec![b.clone(), a.clone(), a.clone()]);
+        assert!(old.set_binding(0, remote("a")));
+        assert!(old.set_binding(2, remote("b")));
+        assert!(incoming.set_binding(0, remote("c")));
+        assert!(incoming.set_binding(1, Disabled));
+        let preview = compare(&old, &incoming);
+        assert_eq!((preview.kept_choices, preview.lost_choices), (2, 0));
+        assert_eq!(preview.updated.binding(0), Auto);
+        assert_eq!(preview.updated.binding(1), remote("a"));
+        assert_eq!(preview.updated.binding(2), remote("b"));
+        let ambiguous = compare(&old, &list(vec![b, a]));
+        assert_eq!((ambiguous.kept_choices, ambiguous.lost_choices), (0, 2));
+        assert_eq!(ambiguous.updated.binding(1), Auto);
     }
 
     #[test]

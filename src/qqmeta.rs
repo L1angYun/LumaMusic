@@ -1,5 +1,4 @@
-//! Public suggestions. The service chooses the size and order of each group.
-//! Its count isn't a page size or a promise of more results.
+//! Native song search with a public suggestion index for artists and albums.
 use serde_json::Value;
 use std::{borrow::Cow, collections::HashMap};
 
@@ -11,12 +10,15 @@ const INVALID_RESPONSE: &str = "QQ 音乐返回的搜索建议格式有误，请
 pub struct Hit {
     pub mid: String,
     pub numeric_id: Option<u64>,
+    pub album_mid: String,
     pub title: String,
     pub artist: String,
     pub album: String,
 }
 
 pub type Results = [Vec<Hit>; 3];
+/// The service decides if there is another page before row validation.
+pub type Batch<T> = Result<(T, bool), String>;
 
 fn entity(name: &str) -> Option<char> {
     match name {
@@ -185,6 +187,23 @@ fn hit(item: &Value, kind: &str) -> Option<Hit> {
     Some(Hit {
         mid: mid.to_owned(),
         numeric_id,
+        album_mid: if kind == "album" {
+            mid.to_owned()
+        } else if kind == "song" {
+            [
+                item.get("albummid"),
+                item.get("albumMid"),
+                item["album"].get("mid"),
+            ]
+            .into_iter()
+            .flatten()
+            .find_map(Value::as_str)
+            .filter(|s| s.len() == 14 && s.bytes().all(|c| c.is_ascii_alphanumeric()))
+            .unwrap_or_default()
+            .to_owned()
+        } else {
+            String::new()
+        },
         title,
         artist: if kind == "singer" {
             String::new()
@@ -296,13 +315,42 @@ fn checked_query(query: &str) -> Result<&str, &'static str> {
 }
 
 pub fn search(query: &str) -> Result<Results, String> {
+    first_page(query).map(|(items, _)| items)
+}
+
+pub fn first_page(query: &str) -> Batch<Results> {
     let query = checked_query(query)?;
+    // A full song search and the artist/album suggestion index are separate
+    // providers. The UI must remain usable when either one is unavailable.
+    std::thread::scope(|scope| {
+        let full = scope.spawn(|| crate::qq_native::song_search(query, 1));
+        let index = suggestions(query);
+        let songs = full
+            .join()
+            .unwrap_or_else(|_| Err("暂时无法读取完整歌曲列表".into()));
+        merge_index(index, songs)
+    })
+}
+fn merge_index(index: Result<Results, String>, songs: Batch<Vec<Hit>>) -> Batch<Results> {
+    match (index, songs) {
+        (Ok(mut found), Ok((songs, more))) if !songs.is_empty() => {
+            found[0] = songs;
+            Ok((found, more))
+        }
+        (Ok(found), _) => Ok((found, false)),
+        (Err(_), Ok((songs, more))) if !songs.is_empty() => Ok(([songs, vec![], vec![]], more)),
+        (Err(error), _) => Err(error),
+    }
+}
+fn suggestions(query: &str) -> Result<Results, String> {
     let mut response = ureq::get("https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg")
+        .header("Accept-Encoding", "identity")
         .query("key", query)
         .query("format", "json")
         .query("outCharset", "utf-8")
         .config()
-        .timeout_global(Some(std::time::Duration::from_secs(15)))
+        .timeout_global(Some(std::time::Duration::from_secs(7)))
+        .max_redirects(0)
         .build()
         .call()
         .map_err(request_error)?;

@@ -108,7 +108,7 @@ impl Dialog {
                     DIM,
                     r.width() - 152.,
                 );
-                if icon(ui, r.right() - 15., y + 14., 18., S::Close1, DIM, "关闭") {
+                if icon(ui, r.right() - 15., y + 14., 18., S::Close, DIM, "关闭") {
                     decision = Some(Decision::Cancel);
                 }
                 label(

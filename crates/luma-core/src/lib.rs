@@ -7,6 +7,8 @@ pub mod clock;
 pub mod library;
 pub mod lyric_clock;
 pub mod lyrics;
+#[cfg(test)]
+mod matching_corpus;
 pub mod order;
 pub mod progressive;
 pub mod qm_catalog;

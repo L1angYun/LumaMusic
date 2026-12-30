@@ -1,4 +1,23 @@
 use super::*;
+
+// Give the dialog's own title a second drag handle. Leave the close
+// affordance, buttons and code image entirely outside this hit region.
+pub(super) fn dialog_drag(ui: &mut Ui, mut header: Rect) {
+    header.max.x -= 40.;
+    window_drag::caption(header);
+    if !ui.input(|i| i.viewport().fullscreen.unwrap_or(false))
+        && ui
+            .interact(
+                header,
+                ui.make_persistent_id("dialog-title-drag"),
+                Sense::drag(),
+            )
+            .drag_started_by(PointerButton::Primary)
+    {
+        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+    }
+}
+
 impl App {
     pub(super) fn desktop(&mut self, ui: &mut Ui, r: Rect) {
         let side = (r.width() * 0.174).clamp(174., 228.);
@@ -12,6 +31,9 @@ impl App {
         let w = body.width();
         match self.page {
             Page::Qq => {
+                self.qq
+                    .set_playback(self.deck.current_mid(), self.engine.is_playing());
+                self.qq.server_ready(self.sources.ready_versions());
                 if let Some(a) = self.qq.show(
                     ui,
                     body,
@@ -30,6 +52,15 @@ impl App {
                         }
                         qqview::Action::Import => self.import(),
                         qqview::Action::Export(index) => self.export_qq(index),
+                        qqview::Action::ChooseServer { list, row } => {
+                            self.choose_version(list, row)
+                        }
+                        qqview::Action::RestoreServers(list) => self.restore_versions(list),
+                        qqview::Action::MixedQueue {
+                            list,
+                            row,
+                            playable,
+                        } => self.start_mixed(list, row, playable),
                         qqview::Action::Bind { list, row, choice } => {
                             if self
                                 .lib
@@ -48,10 +79,11 @@ impl App {
                             self.page = Page::Server;
                         }
                         qqview::Action::Save(list) => self.stage_playlist(list),
-                        qqview::Action::Refresh(id) => self.qq.stage_refresh(id),
+                        qqview::Action::Refresh(id) => self.qq.open_personal(id, String::new()),
                         qqview::Action::Remove(i) => {
                             if i < self.lib.qq_lists.len() {
                                 self.lib.qq_lists.remove(i);
+                                self.qq_refresh_favorite();
                                 self.dirty = true;
                                 self.say("已移除歌单，音乐文件保留");
                             }
@@ -63,12 +95,22 @@ impl App {
                             self.query.clear();
                             self.dirty = true;
                         }
-                        qqview::Action::Open(url) => ui.ctx().open_url(OpenUrl::new_tab(url)),
+                        qqview::Action::OnlineList(id) => self.qq.open_list(id),
+                        qqview::Action::OnlineSong { songs, slot } => self.start_qq(songs, slot),
+                        qqview::Action::Open(url) => self.open_qq_action(url),
+                        qqview::Action::Account => self.account.open(),
+                        qqview::Action::AddToQueue { song, next } => self.queue_qq_song(song, next),
+                        qqview::Action::Favorite(song) => self.save_qq_like(song, false),
+                        qqview::Action::MyPlaylists => self.account.show_playlists(ui.ctx()),
+                        qqview::Action::Daily => self.account.show_daily(ui.ctx()),
+                        qqview::Action::Browse(target, title) => self.qq.open_works(target, title),
+                        qqview::Action::Quality => self.deck.options = true,
                     }
                 }
             }
             Page::Server => {
                 label(ui, x, y + 20., "个人服务器", 28., 2, FG, w);
+                self.version_return(ui, body);
                 if let Some(selection) = self
                     .sources
                     .show(ui, rect(x, y + 64., w, body.height() - 68.))
@@ -77,43 +119,6 @@ impl App {
                 }
                 if let Some((id, song)) = self.sources.take_next() {
                     self.enqueue_remote(id, song);
-                }
-            }
-            Page::Report => {
-                label(ui, x, y + 20., "本机年报", 28., 2, FG, w);
-                if !self.lib.history.is_empty()
-                    && pill(
-                        ui,
-                        rect(body.right() - 129., y + 2., 129., 36.),
-                        Some(S::Download),
-                        "导出年报",
-                        false,
-                    )
-                {
-                    if let Some(bytes) = crate::year::export(&self.lib, self.year) {
-                        let dir = library::data_dir();
-                        if let Some(out) = rfd::FileDialog::new()
-                            .set_directory(&dir)
-                            .set_file_name(format!("Luma-{}.json", self.year))
-                            .add_filter("本机年报", &["json"])
-                            .save_file()
-                        {
-                            match crate::year::save_report(&out, &dir, &bytes) {
-                                Ok(()) => self.say("本机年报已导出"),
-                                Err(e) => self.say(e),
-                            }
-                        }
-                    } else {
-                        self.say("所选年份暂无播放记录")
-                    }
-                }
-                if let Some(i) = report::show(
-                    ui,
-                    rect(x, y + 58., w, body.height() - 60.),
-                    &self.lib,
-                    &mut self.year,
-                ) {
-                    self.start_at(i, (0..self.lib.tracks.len()).collect())
                 }
             }
             Page::Settings => self.settings(ui, body),
@@ -223,6 +228,9 @@ impl App {
             r.width() - 52.,
         );
         if response.clicked() {
+            if page == Page::Qq && active {
+                self.qq.select_section(4);
+            }
             self.page = page;
             self.query.clear();
             self.sort = 0;
@@ -256,28 +264,21 @@ impl App {
         let sh = if h < 565. { 38. } else { 43. };
         let row = |y| rect(13., y, w - 26., sh - 2.);
         label(ui, 27., 87., "音乐服务", 12., 1, QUIET, w - 55.);
-        self.nav(ui, row(105.), Page::Qq, "QQ 音乐", S::Music2);
-        self.nav(
-            ui,
-            row(105. + sh),
-            Page::Server,
-            "个人服务器",
-            S::CloudCloudDrive,
-        );
+        self.nav(ui, row(105.), Page::Qq, "QQ 音乐", S::MusicNote);
+        self.nav(ui, row(105. + sh), Page::Server, "个人服务器", S::Cloud);
         let y = 148. + sh * 2.;
         label(ui, 27., y - 20., "我的音乐", 12., 1, QUIET, w - 55.);
         for (n, (p, t, i)) in [
-            (Page::Home, "曲库", S::Music1),
+            (Page::Home, "曲库", S::Music),
             (Page::Fav, "我喜欢", S::Favorites),
-            (Page::Recent, "最近播放", S::Recent),
-            (Page::Report, "本机年报", S::SoundWave),
+            (Page::Recent, "最近播放", S::ClockFill),
         ]
         .into_iter()
         .enumerate()
         {
             self.nav(ui, row(y + sh * n as f32), p, t, i);
         }
-        let a = y + 4. * sh + 31.;
+        let a = y + 3. * sh + 31.;
         label(ui, 27., a, "我的歌单", 12., 1, QUIET, 90.);
         if icon(ui, w - 33., a, 16., S::Add, DIM, "新建歌单") {
             self.new_list = Some(String::new());
@@ -311,20 +312,52 @@ impl App {
         self.nav(ui, row(h - sh - 14.), Page::Settings, "设置", S::Settings);
     }
 
-    fn topbar(&mut self, ui: &mut Ui, b: Rect, r: Rect) {
-        let top = ui.interact(
-            rect(1., 1., r.width() - 128., 66.),
-            Id::new("move"),
-            Sense::click_and_drag(),
-        );
-        let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
-        if top.drag_started() {
-            ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+    fn title_drag(&self, ui: &mut Ui, bar: Rect, id: Id) {
+        if self.full || !bar.is_positive() {
+            return;
         }
-        if top.double_clicked() {
+        window_drag::caption(bar.shrink2(vec2(5., 5.)));
+        let response = ui.interact(bar, id, Sense::click_and_drag());
+        if response.drag_started_by(PointerButton::Primary) {
+            ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+        } else if response.double_clicked_by(PointerButton::Primary) {
+            let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
             ui.ctx()
                 .send_viewport_cmd(ViewportCommand::Maximized(!maximized));
         }
+    }
+
+    // egui's modal backdrop correctly blocks all windows below it. Register
+    // just the non-client controls on the modal layer, without re-enabling
+    // navigation, the playlist, or the search field beneath the dialog.
+    pub(super) fn qq_window_chrome(&self, ui: &mut Ui) {
+        if self.full {
+            return;
+        }
+        let r = ui.ctx().screen_rect();
+        let old_clip = ui.clip_rect();
+        let top = (ui.min_rect().top() - 25. - r.top()).clamp(0., 67.);
+        ui.set_clip_rect(r);
+        let width = r.width() - if self.deep { 230. } else { 128. };
+        let left = if self.deep { 68. } else { 1. };
+        self.title_drag(
+            ui,
+            rect(r.left() + left, r.top() + 1., width - left, top - 1.),
+            ui.make_persistent_id("qq-window-title"),
+        );
+        if !self.deep {
+            let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+            self.window_buttons(ui, r, r.top() + 37., maximized);
+        }
+        ui.set_clip_rect(old_clip);
+    }
+
+    fn topbar(&mut self, ui: &mut Ui, b: Rect, r: Rect) {
+        let modal = self.account.visible() || self.deck.options;
+        if !modal {
+            self.title_drag(ui, rect(1., 1., r.width() - 128., 66.), Id::new("move"));
+        }
+        let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
         let y = 37.;
         let x = b.left();
         if matches!(
@@ -333,6 +366,10 @@ impl App {
         ) {
             let wide = (b.width() - 360.).clamp(236., 400.);
             let field = rect(x, y - 18., wide, 36.);
+            if !modal {
+                window_drag::exclude(field.expand(3.));
+                window_drag::exclude(rect(r.right() - 302., y - 22., 164., 44.));
+            }
             if self.glass {
                 crate::glass::surface(
                     ui,
@@ -361,7 +398,7 @@ impl App {
                 TextEdit::store_state(ui.ctx(), resp.id, Default::default());
                 self.say(qqview::KEY_WARNING);
             } else if !self.query.is_empty() {
-                if icon(ui, field.right() - 20., y, 15., S::Close1, DIM, "清空搜索") {
+                if icon(ui, field.right() - 20., y, 15., S::Close, DIM, "清空搜索") {
                     self.query.clear();
                 }
                 if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
@@ -394,15 +431,24 @@ impl App {
                 self.pick(true)
             }
         } else {
+            if !modal {
+                window_drag::exclude(center(x + 12., y, 38., 38.));
+            }
             if icon(ui, x + 12., y, 19., S::ChevronBackward, DIM, "返回曲库") {
                 self.page = Page::Home;
                 self.query.clear();
             }
             label(ui, x + 33., y, "曲库", 14., 1, DIM, 100.);
         }
-        for (n, tip) in ["最小化", "切换最大化", "关闭"].into_iter().enumerate() {
+        if !modal {
+            self.window_buttons(ui, r, y, maximized);
+        }
+    }
+    pub(super) fn window_buttons(&self, ui: &mut Ui, r: Rect, y: f32, maximized: bool) {
+        let size_tip = if maximized { "还原" } else { "最大化" };
+        for (n, tip) in ["最小化", size_tip, "关闭"].into_iter().enumerate() {
             let c = pos2(r.right() - 107. + n as f32 * 40., y);
-            let res = hit(ui, center(c.x, c.y, 36., 30.), tip);
+            let res = hit(ui, center(c.x, c.y, 36., 30.), ("window-control", n));
             if res.hovered() {
                 ui.painter().rect_filled(
                     res.rect,
@@ -419,8 +465,23 @@ impl App {
                 ui.painter().hline(c.x - 5.5..=c.x + 5.5, c.y, st);
             }
             if n == 1 {
-                ui.painter()
-                    .rect_stroke(center(c.x, c.y, 11., 11.), 2., st, StrokeKind::Inside);
+                let front = if maximized {
+                    // Only draw the exposed edges of the back window.
+                    ui.painter().add(Shape::line(
+                        vec![
+                            c + vec2(-2.3, -3.),
+                            c + vec2(-2.3, -5.3),
+                            c + vec2(5.3, -5.3),
+                            c + vec2(5.3, 2.3),
+                            c + vec2(3., 2.3),
+                        ],
+                        st,
+                    ));
+                    center(c.x - 1.5, c.y + 1.5, 9., 9.)
+                } else {
+                    center(c.x, c.y, 11., 11.)
+                };
+                ui.painter().rect_stroke(front, 2., st, StrokeKind::Inside);
             }
             if n == 2 {
                 for i in [-1., 1.] {
@@ -598,19 +659,52 @@ impl App {
                 .send_viewport_cmd(ViewportCommand::BeginResize(dir))
         }
     }
-    pub(super) fn dialog_open(&self) -> bool {
+    // Only these four states belong to the shared library actions modal.
+    // An unrelated modal also blocks shortcuts but renders its own contents.
+    pub(super) fn library_action_open(&self) -> bool {
         self.menu.is_some()
             || self.new_list.is_some()
             || self.delete_list.is_some()
             || self.clear_history
+    }
+    pub(super) fn dialog_open(&self) -> bool {
+        self.library_action_open()
+            || self.account.visible()
+            || self.deck.options
+            || self.versions.open()
             || self.updates.reviewing()
             || self.relocation.is_some()
+    }
+    pub(super) fn close_library_action(&mut self) {
+        self.menu = None;
+        self.delete_list = None;
+        self.new_list = None;
+        self.add_to = None;
+        self.clear_history = false;
     }
 
     pub(super) fn remove(&mut self, i: usize) {
         self.catalog_cache.invalidate();
         self.qq.library_changed();
         let t = self.lib.tracks.remove(i);
+        self.deck.handoff.retain_mut(|id| {
+            if let QueueId::Local(j) = id {
+                if *j == i {
+                    return false;
+                }
+                if *j > i {
+                    *j -= 1;
+                }
+            }
+            true
+        });
+        if let Some((Some(previous), time, slot)) = self.deck.bookmark {
+            if previous == i {
+                self.deck.bookmark = Some((None, 0., 0));
+            } else if previous > i {
+                self.deck.bookmark = Some((Some(previous - 1), time, slot));
+            }
+        }
         for p in &mut self.lib.playlists {
             p.paths.retain(|path| *path != t.path)
         }
@@ -708,7 +802,7 @@ impl App {
             self.review_moved(ui);
             return;
         }
-        if !self.dialog_open() {
+        if !self.library_action_open() {
             return;
         }
         let mut close = false;
@@ -727,7 +821,7 @@ impl App {
                     ui.label(&t.artist);
                     ui.separator();
                     if ui.button("下一首播放").clicked() {
-                        if self.current != Some(i) {
+                        if self.current != Some(i) && !self.offer_after_qq(QueueId::Local(i)) {
                             let current = self.active_id();
                             order::play_next(
                                 &mut self.queue,
@@ -843,7 +937,7 @@ impl App {
                     }
                 } else if self.clear_history {
                     ui.heading("清除本机播放记录？");
-                    ui.label("清除后无法恢复本机年报数据。");
+                    ui.label("清除后无法恢复播放记录。");
                     if ui.button("确认清除").clicked() {
                         self.lib.history.clear();
                         self.lib.remote_titles.clear();
@@ -858,11 +952,7 @@ impl App {
                 }
             });
         if close || response.should_close() {
-            self.menu = None;
-            self.delete_list = None;
-            self.new_list = None;
-            self.add_to = None;
-            self.clear_history = false;
+            self.close_library_action();
         }
     }
 }

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 #[path = "qq_bindings.rs"]
 mod qq_bindings;
-pub use qq_bindings::{QqBinding, QqBindingStatus};
+pub use qq_bindings::{QqBinding, QqBindingStatus, ServerBinding};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -42,9 +42,27 @@ pub struct QqList {
     pub source_id: Option<i64>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub partial: bool,
+    /// This flag belongs to the local library, never to a portable playlist
+    /// or a title supplied by an import.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) local_likes: bool,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) bindings: BTreeMap<usize, qq_bindings::RowBinding>,
 }
+impl QqList {
+    pub fn likes(name: String) -> Self {
+        Self {
+            name,
+            local_likes: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn is_likes(&self) -> bool {
+        self.local_likes && self.source_id.is_none() && !self.partial
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Playlist {

@@ -103,6 +103,49 @@ fn player_scale(size: Vec2) -> f32 {
     (size.y / 790.).min(size.x / 1140.).clamp(0.66, 1.42)
 }
 
+// Align the empty state with the active lyric so loading a selected file
+// doesn't move the album cover or its transport controls.
+fn qq_words_prompt(ui: &mut Ui, r: Rect, loading: bool) -> bool {
+    let size = (r.width() / 14.).min(r.height() / 11.5).clamp(20., 52.);
+    let x = r.left() + size * 0.36;
+    let y = r.top() + r.height() * 0.43;
+    let width = r.right() - x;
+    let source_size = (size * 0.44).clamp(14., 18.);
+    let source_y = y - size * 0.75 - 12.;
+    draw(ui, x + 9., source_y, 18., S::MusicNote, pale(166));
+    label(
+        ui,
+        x + 24.,
+        source_y,
+        "QQ 音乐",
+        source_size,
+        1,
+        pale(166),
+        width - 24.,
+    );
+    label(
+        ui,
+        x,
+        y,
+        if loading {
+            "正在读取歌词…"
+        } else {
+            "暂无同步歌词"
+        },
+        size * 0.9,
+        2,
+        pale(236),
+        width,
+    );
+    pill(
+        ui,
+        rect(x, y + size * 0.72 + 10., 112., 38.),
+        None,
+        "选择歌词",
+        false,
+    )
+}
+
 pub(super) fn toast_y(r: Rect, mode: usize) -> f32 {
     if mode == 0 {
         r.top() + 34.
@@ -323,6 +366,9 @@ impl App {
             ui.make_persistent_id("immersive-drag"),
             Sense::click_and_drag(),
         );
+        if !self.dialog_open() && !self.reveal.lifting() {
+            window_drag::caption(drag.rect);
+        }
         if drag.double_clicked() {
             if self.full {
                 self.fullscreen(ui.ctx());
@@ -406,8 +452,12 @@ impl App {
         self.scene_picker(ui, &resp, palette, analysis);
     }
 
+    fn has_lyric_panel(&self) -> bool {
+        !self.lines.is_empty() || self.deck.active()
+    }
+
     fn album_geometry(&self, ui: &Ui, r: Rect, s: f32) -> AlbumGeometry {
-        let show_words = self.lyric_open && !self.lines.is_empty() && !self.queue_open;
+        let show_words = self.lyric_open && self.has_lyric_panel() && !self.queue_open;
         let split = show_words || self.queue_open;
         let x = r.left() + r.width() * 0.266;
         let side = (r.width() * 0.345)
@@ -567,15 +617,37 @@ impl App {
             WHITE,
             title_w,
         );
+        let badge = if self.deck.active() {
+            let b = center(left + 31. * unit, y + 68. * unit, 62. * unit, 23. * unit);
+            let response = hit(ui, b, "immersive-quality").on_hover_text("切换播放音质");
+            ui.painter()
+                .rect_filled(b, 6. * unit, pale(if response.hovered() { 56 } else { 33 }));
+            txt(
+                ui,
+                b.center(),
+                Align2::CENTER_CENTER,
+                self.deck.badge(),
+                13. * unit,
+                2,
+                pale(224),
+                b.width() - 3.,
+            );
+            if response.clicked() {
+                self.deck.options = true;
+            }
+            71. * unit
+        } else {
+            0.
+        };
         label(
             ui,
-            left,
+            left + badge,
             y + 68. * unit,
             &track.artist,
             20.5 * unit,
             1,
             pale(170),
-            title_w,
+            (title_w - badge).max(0.),
         );
         self.album_actions(ui, end - 17. * unit, y + 54. * unit, unit, track.favorite);
         let scrub = self.album_progress(ui, center(cx, y + 108. * unit, width, 24. * unit), unit);
@@ -586,18 +658,26 @@ impl App {
         if split && self.queue_open {
             self.queue_view(ui, right);
         } else if show_words {
+            if self.lines.is_empty() && self.deck.active() {
+                if qq_words_prompt(ui, right, self.deck.words_loading()) {
+                    self.choose_qq_words();
+                }
+                return;
+            }
             // While dragging, let the user see which lyric they will land on.
             // The decoder keeps playing uninterrupted until the drag ends.
             let position = scrub.unwrap_or_else(|| self.position());
+            let timing = karaoke::LyricTiming::new(track.lyric_delay_ms, self.device_offset());
+            self.karaoke.set_timing(timing);
             if let Some(seconds) = self.karaoke.show(
                 ui,
                 right,
                 &self.lines,
-                crate::lyric_clock::display(position, track.lyric_delay_ms),
+                timing.display(position),
                 self.engine.is_playing() && scrub.is_none(),
                 self.reduced,
             ) {
-                self.seek(crate::lyric_clock::audio(seconds, track.lyric_delay_ms));
+                self.seek(timing.audio(seconds));
                 ui.ctx().request_repaint();
             }
         }
@@ -623,7 +703,14 @@ impl App {
             ui.painter()
                 .circle_filled(pos2(x + i as f32 * 6.2 * s, y), 1.8 * s, WHITE);
         }
-        if more.on_hover_text("更多操作").clicked() {
+        if more
+            .on_hover_text(if self.deck.active() {
+                "播放音质与歌词"
+            } else {
+                "更多操作"
+            })
+            .clicked()
+        {
             self.more();
         }
     }
@@ -726,7 +813,7 @@ impl App {
 
     fn album_tools(&mut self, ui: &mut Ui, c: Pos2, s: f32, gap: f32) {
         let lyrics =
-            self.mode == 0 && self.lyric_open && !self.queue_open && !self.lines.is_empty();
+            self.mode == 0 && self.lyric_open && !self.queue_open && self.has_lyric_panel();
         let lyric_c = c - vec2(gap, 0.);
         let active = tool_hit(ui, lyric_c, s, lyrics, "歌词");
         let bubble = center(lyric_c.x, lyric_c.y - 1.3 * s, 23. * s, 18.5 * s);
@@ -752,7 +839,7 @@ impl App {
             pale(235),
         );
         if active {
-            if self.lines.is_empty() {
+            if !self.has_lyric_panel() {
                 if let Some(i) = self.current {
                     self.find_lyrics(i)
                 } else {
@@ -908,6 +995,63 @@ fn triangle(ui: &Ui, c: Pos2, size: Vec2) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qq_empty_lyrics_fit_the_column_and_only_the_button_chooses_words() {
+        let ctx = Context::default();
+        crate::design::setup(&ctx);
+        for (w, h) in [(884., 600.), (1920., 1080.)] {
+            let screen = rect(0., 0., w, h);
+            let column = rect(w * 0.505, 60., w * 0.417, h - 110.);
+            let render = |events| {
+                let mut chosen = false;
+                let output = ctx.run(
+                    RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                            chosen |= qq_words_prompt(ui, column, false);
+                        });
+                    },
+                );
+                (chosen, output.shapes)
+            };
+            let (chosen, shapes) = render(vec![]);
+            assert!(!chosen);
+            let label_center = |name| {
+                shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        Shape::Text(text) if text.galley.text() == name => {
+                            assert!(!text.galley.elided);
+                            let ink = text.visual_bounding_rect();
+                            assert!(column.contains_rect(ink));
+                            Some(ink.center())
+                        }
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            let source = label_center("QQ 音乐");
+            let message = label_center("暂无同步歌词");
+            let button = label_center("选择歌词");
+            assert!(source.y < message.y && message.y < button.y);
+            let click = |pos| {
+                let press = |pressed| Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                render(vec![Event::PointerMoved(pos), press(true), press(false)]).0
+            };
+            assert!(!click(message));
+            assert!(click(button));
+        }
+    }
 
     #[test]
     fn reveal_reverses_and_lifts_only_the_clicked_sleeve() {

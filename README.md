@@ -1,6 +1,6 @@
 # Luma Music
 
-Luma Music 是面向 QQ 音乐听众的第三方 Windows 播放器。可以从 QQ 音乐的曲目和歌单找到自己收藏的录音，单独校准歌词，并在同一队列里播放本地文件和个人服务器曲目。**当前支持 QQ 音乐目录与个人查询，尚未接入 QQ / 微信独立登录或 QQ 音乐整曲音源。**
+Luma Music 是一个面向 QQ 音乐听众的第三方 Windows 播放器。推荐、歌单、搜索、音质、队列和歌词都在同一个原生窗口里。也可以播放本地文件和自己的 OpenSubsonic 曲库。
 
 界面用 Rust、[miuix-rs](https://github.com/L1angYun/miuix-rs) 和 egui 实现，默认进入曲库。播放后，点曲库唱片或底栏封面进入沉浸播放。在右上角打开[十种场景的实时预览](https://github.com/L1angYun/LumaMusic/blob/main/docs/visuals.md)，选「流光」看同步歌词，或选「琉璃」「涟漪」体验随音乐变化的光影。
 
@@ -13,9 +13,10 @@ Luma Music 是面向 QQ 音乐听众的第三方 Windows 播放器。可以从 Q
 将便携包解压到有写入权限的文件夹，启动 `LumaMusic.exe`。升级时退出旧版，保留原目录下的 `LumaData`。界面优先读取已安装的 MiSans，缺少时回退到微软雅黑。
 
 - 点击「添加音乐」或拖入音频、目录和本地 M3U / M3U8 播放列表。支持常见 FLAC、MP3、WAV、Ogg Vorbis 和兼容的 AAC/M4A。普通 AC-3 和 E-AC-3 音轨需要在 PATH 中安装 FFmpeg 与 FFprobe，临时转换为 48 kHz 双声道 WAV，上限 256 MiB。
-- 从侧栏进入「QQ 音乐」，搜歌或粘贴分享链接。「导入歌单」支持 JSON、CSV、TSV 和 TXT。曲目保留原顺序和重复行，点「播放匹配」连续播放能确定版本的歌曲。
-- 在「我的歌单」点击匹配状态，手动选择本地版本、停用这一行的自动匹配或恢复原选择。重导同名歌单或再次保存同一来源的个人歌单时，可以先核对增删、调序及能保留的版本选择，再决定是否更新。尚未加载完整的个人歌单只能另存。
-- 在「我的歌单」点「导出歌单」，将 JSON 带到另一台设备，再通过「导入歌单」读取。保留重复行和歌曲版本，不包含音频、账号授权或文件绑定。原来手动选择的行会先停用自动匹配，点击「已停用」可重新选择录音。
+- 进入「QQ 音乐 → 推荐」，点歌单和歌曲。要用自己的账号，点「登录 QQ 音乐」，首选「QQ 音乐 App 扫码」，也可用手机 QQ 或微信扫码确认。点「音质」设定首选档位。登录与在线音源为实验功能，请先了解下方的验证范围。
+- 「导入歌单」支持 JSON、CSV、TSV 和 TXT。曲目保留原顺序和重复行，点「播放匹配」连续播放能确定版本的歌曲。
+- 在「本机歌单」点击匹配状态，手动选择本地版本、停用这一行的自动匹配或恢复原选择。重导同名歌单或再次保存同一来源的个人歌单时，可以先核对增删、调序及能保留的版本选择，再决定是否更新。尚未加载完整的个人歌单只能另存。
+- 在「本机歌单」点「导出歌单」，将 JSON 带到另一台设备，再通过「导入歌单」读取。保留重复行和歌曲版本，不包含音频、账号授权或文件绑定。原来手动选择的行会先停用自动匹配，点击「已停用」可重新选择录音。
 - 音乐移动后，打开「设置 → 找回文件」，选择新文件夹并检查候选。只更新勾选项目的库内路径，保留收藏、歌词校时、队列和记录。
 - 点歌曲行的更多菜单，选择「在线查找歌词…」「编辑歌词与校时…」或「关联歌词文件…」。播放器也会读取内嵌歌词和同名 LRC、TTML、明文 QRC。可单独拖入一份歌词，或在设置中批量匹配。
 - 点底栏封面进入沉浸页。支持逐字高亮、翻译、音译、点击跳转和手动滚动。在「设置 → 外观与动态」切换液态玻璃、选择沉浸帧率、调节音频响应强度（0%–150%），也可以开启「减少动态效果」，停下背景与唱片并简化歌词动画。
@@ -23,18 +24,23 @@ Luma Music 是面向 QQ 音乐听众的第三方 Windows 播放器。可以从 Q
 
 ## QQ 音乐
 
-这是独立第三方项目。无需手机常连、模拟器或官方桌面客户端。不同操作需要的授权和音源不同。
+Luma 采用 [YAQMC 的开源接口库](https://github.com/YAQMC/qm-api-rs/tree/0245f09606b559005835724e3af0a83b0afe5cb1)。播放器、界面、音频输出和逐字歌词渲染由 Luma 实现。无需手机常连、模拟器、网页播放器或官方桌面客户端。
 
-| 使用方式 | 可用范围 |
+| 想做什么 | 操作 |
 | --- | --- |
-| 无账号 | QQ 音乐公开搜索建议、分享链接识别、导入歌单、与本地曲库匹配、按歌曲标识查找歌词 |
-| [个人 Skills 授权](https://y.qq.com/n/ryqq_v2/qqmusic_skills) | 主动查询歌曲、专辑、歌单、个人推荐、音乐榜单和分设备报告。默认仅本次使用，在 Windows 上可选择记住输入且已验证的个人授权 |
-| QQ 音乐官网 | 「打开官网」和歌曲详情使用系统浏览器，由官网处理登录、播放和版权状态。浏览器的登录状态不会导入本应用 |
-| 独立 QQ / 微信登录与 QQ 会员音源 | 本版尚未接入。个人查询授权不提供整曲音频。参见[腾讯音乐 OpenID 接入示例](https://github.com/tencentmusic/QQMusic_Innovation_QPlay_OpenID_Demo_Golang) |
+| 找新歌 | 打开「推荐」看访客歌单、新歌首发，或从「排行榜」进入具体榜单 |
+| 找录音 | 搜索歌曲、歌手、专辑，或粘贴 QQ 音乐详情链接。点歌名选择 QQ 版本，点「本地播放」选择自己的文件 |
+| 听个人推荐 | 登录后在「推荐」或账号菜单打开「每日推荐」「我的歌单」 |
+| 调音质 | 点 QQ 音乐页、底栏或沉浸页的音质控件。可选自动、流畅、标准、高品质和无损。播放时显示实际格式 |
+| 排下一首 | 在推荐新歌、搜索或歌单里右键点击歌曲，或点行末「更多操作」。有 QQ 队列时，可选「下一首播放」或「加入播放队列」 |
+| 保存歌单 | 点「保存到歌单」。点心形或用歌曲菜单的「收藏到本机喜欢」，仅更新本机的喜欢列表 |
+| 查个人数据 | 「个人助手」单独使用 [QQ 音乐 Skills 授权](https://y.qq.com/n/ryqq_v2/qqmusic_skills)，与扫码登录分开 |
 
-见[QQ 音乐使用说明](https://github.com/L1angYun/LumaMusic/blob/main/docs/qqmusic.md)。官方听歌报告可在「听歌报告」分别查询全部设备、PC/Mac、手机或手机和车载。日报将同一天手动查到的时长并排显示。好友排行和年度回顾是否计入 PC 仍未验证。应用不会将本地或个人服务器的播放记录上报给 QQ 音乐。
+**[验证范围](https://github.com/L1angYun/LumaMusic/blob/v0.5.0/docs/verification-05.md)**　试用者已确认扫码登录成功，打开了 30 首每日推荐，播放了高品质片段，并确认一首歌的双语歌词正确。另一首歌未显示同步歌词。在线逐字覆盖率、整曲播放和会员无损仍需更多实测。当前只接收平台对该账号和曲目提供的、可直接解码的普通音频，单首上限 128 MiB。桌面端没有模拟手机听歌上报，好友排行和年度总结是否计入未验证。
 
-「本机年报」按实际播放进度统计本地文件和个人服务器的收听时间，区分来源，跨午夜分日。快进不会增加时长，暂停后继续不重复计次。导出的 JSON 只含年度汇总、月度统计和曲目排行，不包含路径或逐次收听时间。请选择新文件名以防覆盖。
+可选的[只读曲库接口](https://github.com/L1angYun/LumaMusic/blob/main/docs/catalog.md)支持由受信任的本机程序补充推荐、搜索首屏和音质信息。连接后，「推荐」会多出「随心听」。登录、音频和账号授权留在 Luma。直接启动便携版使用内置目录。
+
+详细操作见[QQ 音乐使用说明](https://github.com/L1angYun/LumaMusic/blob/main/docs/qqmusic.md)和[账号与音质说明](https://github.com/L1angYun/LumaMusic/blob/main/docs/qq-access.md)。
 
 ## 在线曲库与歌词
 
@@ -42,15 +48,21 @@ Luma Music 是面向 QQ 音乐听众的第三方 Windows 播放器。可以从 Q
 
 兼容的音频可边接收边播放。暂存在内存中的单曲音频上限为 512 MiB，跳到未到达的位置会等待缓冲。个别文件需要完整索引才能起播。断开后移除服务器队列，服务器地址和授权不写入曲库。
 
-在线歌词由用户主动查询。[AMLL](https://github.com/amll-dev/amll-ttml-db/wiki/使用歌词) 使用歌曲标识，[LRCLIB](https://lrclib.net/docs) 使用曲名和歌手。预览、确认曲目后再关联。编辑和新关联的在线歌词另存到 `LumaData/lyrics`，保留原始文件。仅处理可读文本，跳过二进制 QRC 和受保护的歌曲文件。
+播放 QQ 曲目时先匹配本地歌词，若只有逐行或未匹配到本地歌词，再按同一首录音请求可读的同步歌词。点底栏音质或沉浸页「…」，可以查看逐字、逐行或纯文本状态。只有逐行或没有歌词时，可主动点「查找逐字 · AMLL」，只向 GitHub 上的 AMLL 歌词库查询当前歌曲标识。也可以直接拖入带逐字时间的歌词 JSON 或明文 `.qrc.txt`。在线队列和临时歌词留在内存中。详见[歌词来源与匹配规则](https://github.com/L1angYun/LumaMusic/blob/v0.5.0/docs/qqmusic.md#歌词)。
+
+为本地录音查词时，[AMLL](https://github.com/amll-dev/amll-ttml-db/wiki/使用歌词) 使用歌曲标识，[LRCLIB](https://lrclib.net/docs) 使用曲名和歌手。预览、确认曲目后再关联。编辑和新关联的在线歌词另存到 `LumaData/lyrics`，保留原始文件。仅处理可读文本，跳过二进制 QRC 和受保护的歌曲文件。
 
 ## 显示与兼容性
 
 Windows 默认使用 Direct3D 12 和垂直同步。0.3.0 起，前台桌面默认跟随屏幕刷新，失焦、最小化或启用减少动态效果时暂停稳定刷新。若想减少高刷屏幕的空闲功耗，可在「设置」关闭「稳定刷新」。若驱动不兼容，可尝试 `LumaMusic.exe --gl`。详见[前台闪烁复测](https://github.com/L1angYun/LumaMusic/blob/main/docs/display-check.md)。
 
+在「设置 → 播放设备」选择 Luma 的音频输出。也可使用 Windows 系统媒体控件和键盘的媒体键控制播放。
+
 ## 数据和快捷键
 
 曲库、歌词关联、收藏、歌单、设置和本机历史位于程序旁的 `LumaData/library.json`。升级前先退出播放器，备份整个 `LumaData`。旧版可以读取新版曲库的常用字段，但重新保存可能丢掉新版独有的信息。回退时请使用旧程序和升级前的备份。
+
+扫码登录默认只在本次运行有效。登录后选择「在此电脑保持登录」，才会在 `LumaData/qq-login.v1.dpapi` 保存受当前 Windows 用户保护的登录信息。下次启动自动验证，退出账号会尝试移除保存的登录。使用「关闭保持登录」可保留本次会话。
 
 只有在个人查询验证成功后主动点击「记住授权」，才会在 `LumaData/qq-skills.v1.dpapi` 写入由当前 Windows 用户保护的副本。下次需点击「使用已保存授权」。请勿分享数据目录。在已保存的连接中点击「断开连接」，或在连接前点击「忘记已保存授权」，可移除本机副本。撤销服务端授权需在服务商处进行。
 
@@ -61,6 +73,7 @@ Windows 默认使用 Direct3D 12 和垂直同步。0.3.0 起，前台桌面默�
 | 音量和静音 | 上下键、M |
 | 添加音频或聚焦搜索 | Ctrl+O、Ctrl+K |
 | 打开或收起队列 | Ctrl+J |
+| 显示或收起桌面歌词 | Ctrl+L |
 | 曲库列表翻页、到首尾、打开当前行菜单 | PageUp / PageDown、Home / End、Shift+F10 |
 | 场景面板切换画面、切换到强度调节 | 1–9、0 或方向键加回车，Tab |
 | 隐藏或恢复可视化场景的控件 | H，单击画面也可恢复 |
@@ -85,6 +98,8 @@ cargo test --release --locked
 构建结果位于 `target/release/luma-music.exe`。默认测试使用合成数据和本机模拟服务。联网元数据与音频设备测试需要显式选择。
 
 ```powershell
+cargo test --release native_public -- --ignored --test-threads=1
+cargo test --release native_transport_muted -- --ignored
 cargo test --release public_search -- --ignored
 cargo test --release muted_server_playback -- --ignored
 cargo test --release muted_progressive_server_playback -- --ignored
@@ -95,8 +110,8 @@ cargo test --release muted_library_playback -- --ignored --nocapture
 
 图形渲染、逐字歌词及桌面交互为本项目的 Rust、WGSL 和 GLSL 实现。界面设计参考 VoxelightLauncher 和 iPad 横屏音乐播放体验。未打包字体、专辑图或音乐。
 
-源码包 `LumaMusic-0.4.0-source.zip` 包含固定版本的 miuix-rs。GitHub 自动生成的源码压缩包不含子模块。请参阅[验证记录](https://github.com/L1angYun/LumaMusic/blob/main/docs/verification-04.md)和[构建说明](https://github.com/L1angYun/LumaMusic/blob/main/docs/build.md)。
+源码包 `LumaMusic-0.5.0-source.zip` 包含固定版本的 miuix-rs。GitHub 自动生成的源码压缩包不含子模块。请参阅[验证记录](https://github.com/L1angYun/LumaMusic/blob/main/docs/verification-05.md)和[构建说明](https://github.com/L1angYun/LumaMusic/blob/main/docs/build.md)。
 
 ## 许可
 
-[GNU GPL v3.0 only](LICENSE)。QQ 音乐目录解析改编自 [YAQMC/qm-api-rs](https://github.com/YAQMC/qm-api-rs)，见[修改与许可声明](https://github.com/L1angYun/LumaMusic/blob/main/docs/qm-api-notices.md)。miuix-rs 的来源及第三方许可见 [NOTICE](https://github.com/L1angYun/miuix-rs/blob/112dc0baef0a27385c7c8a2fd3ae7ecdf67734ee/NOTICE) 和 [Apache License 2.0](https://github.com/L1angYun/miuix-rs/blob/112dc0baef0a27385c7c8a2fd3ae7ecdf67734ee/licenses/Apache-2.0.txt)。
+[GNU GPL v3.0 only](LICENSE)。QQ 音乐目录解析改编自 [YAQMC/qm-api-rs](https://github.com/YAQMC/qm-api-rs)，见[修改与许可声明](https://github.com/L1angYun/LumaMusic/blob/main/docs/qm-api-notices.md)。miuix-rs 的来源及第三方许可见 [NOTICE](https://github.com/L1angYun/miuix-rs/blob/6050739f103861d76e4b964076bae85981ad407d/NOTICE) 和 [Apache License 2.0](https://github.com/L1angYun/miuix-rs/blob/6050739f103861d76e4b964076bae85981ad407d/licenses/Apache-2.0.txt)。

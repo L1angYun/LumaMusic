@@ -45,7 +45,7 @@ fn section<const N: usize>(
     })
 }
 
-fn caption(ui: &Ui, row: Rect, title: &str, description: &str, control_width: f32) {
+pub(super) fn caption(ui: &Ui, row: Rect, title: &str, description: &str, control_width: f32) {
     let width = row.width() - control_width - 16.;
     let y = row.center().y;
     label(ui, row.left(), y - 11., title, 16., 1, FG, width);
@@ -187,6 +187,11 @@ impl App {
             .auto_shrink([false; 2])
             .max_height(body.height())
             .show(&mut panel, |ui| {
+                let [device, offset] =
+                    section::<2>(ui, "音频输出", height.max(66.), self.glass, self.reduced);
+                self.output_rows(ui, device, offset);
+
+                ui.add_space(16.);
                 let [glass, response, rate, motion, refresh] =
                     section::<5>(ui, "外观与动态", height, self.glass, self.reduced);
                 self.dirty |= toggle(
@@ -234,7 +239,7 @@ impl App {
                     ui,
                     clear,
                     "清除播放历史",
-                    "清除最近播放和本机年报数据，保留曲库与歌单",
+                    "清除播放记录，保留曲库与歌单",
                     94.,
                 );
                 if pill(

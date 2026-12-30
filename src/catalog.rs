@@ -128,7 +128,7 @@ fn sort_picker(ui: &mut Ui, r: Rect, sort: &mut u8) {
     });
     let tint = if *sort == 0 { DIM } else { ACC };
     let y = r.center().y;
-    draw(ui, r.left() + 16., y, 17., S::Sort1, tint);
+    draw(ui, r.left() + 16., y, 17., S::Sort, tint);
     label(
         ui,
         r.left() + 31.,
@@ -453,7 +453,7 @@ impl App {
             )
         } else if import {
             (
-                S::Music1,
+                S::Music,
                 "曲库里还没有音乐",
                 "选择本地音乐文件或文件夹，开始听歌。",
             )

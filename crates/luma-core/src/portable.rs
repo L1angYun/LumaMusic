@@ -80,7 +80,8 @@ pub(super) fn is_document(root: &Value) -> bool {
         .is_some_and(|s| s.starts_with("luma-music/"))
 }
 
-/// Export song metadata and device-independent choices only.
+/// Export source metadata only. Manual files and server selections both
+/// become a pause, so another device cannot silently auto-pick a recording.
 pub fn export_playlist(list: &QqList) -> Result<Vec<u8>, String> {
     let doc = Document {
         format: FORMAT.to_owned(),
@@ -88,7 +89,7 @@ pub fn export_playlist(list: &QqList) -> Result<Vec<u8>, String> {
         name: list.name.clone(),
         partial: list.partial,
         paused_rows: (0..list.songs.len())
-            .filter(|&row| list.binding(row) != QqBinding::Auto)
+            .filter(|&row| !matches!(list.active_binding(row), None | Some(QqBinding::Auto)))
             .collect(),
         songs: list
             .songs
@@ -174,6 +175,26 @@ mod tests {
         assert_eq!(dest.binding(1), QqBinding::Disabled);
         assert_eq!(dest.binding(2), QqBinding::Disabled);
         assert_eq!(export_playlist(&dest).unwrap(), bytes);
+    }
+
+    #[test]
+    fn server_choice_exports_exactly_like_a_pause_without_any_server_metadata() {
+        let mut list = sample();
+        let paused = export_playlist(&list).unwrap();
+        let remote = crate::library::ServerBinding {
+            key: "d7".repeat(32),
+            title: "服务器上的另一录音".into(),
+            artist: "特别嘉宾".into(),
+            album: "未发行专辑".into(),
+            duration_ms: 191_567,
+        };
+        assert!(list.set_binding(2, QqBinding::Server(remote.clone())));
+        let bytes = export_playlist(&list).unwrap();
+        assert_eq!(bytes, paused);
+        assert_eq!(list.server_binding(2), Some(&remote));
+        let copy = parse_export_bytes(&bytes, None, None).unwrap().into_list();
+        assert_eq!(copy.binding(2), QqBinding::Disabled);
+        assert_eq!(copy.server_binding(2), None);
     }
 
     #[test]

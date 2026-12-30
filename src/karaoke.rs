@@ -9,6 +9,39 @@ use egui::{
 
 use crate::library::Line;
 
+/// One calibration snapshot for painting lyrics and seeking in the same frame.
+/// Keep the song and output bounds independent. Their sum can exceed the
+/// per-song limit, and a negative song correction can cancel a slow output.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LyricTiming(i32);
+
+impl LyricTiming {
+    pub(crate) fn new(song_ms: i32, device_seconds: f32) -> Self {
+        let device_ms = if device_seconds.is_finite() {
+            (device_seconds.clamp(-2., 2.) * 1000.).round() as i32
+        } else {
+            0
+        };
+        Self(song_ms.clamp(-30_000, 30_000) + device_ms)
+    }
+
+    // Work at the same millisecond resolution as the parsed cue timestamps.
+    // Round once, before the shift, so a seek lands on the cue boundary.
+    fn shift(seconds: f32, ms: i32) -> f32 {
+        (((f64::from(seconds) * 1000.).round() + f64::from(ms)) / 1000.) as f32
+    }
+
+    pub(crate) fn display(self, position: f32) -> f32 {
+        // A negative display clock keeps a zero-time lyric dark during latency.
+        Self::shift(position, -self.0)
+    }
+
+    pub(crate) fn audio(self, cue: f32) -> f32 {
+        // Only clamp after applying both offsets. The player caps at duration.
+        Self::shift(cue, self.0).max(0.)
+    }
+}
+
 #[derive(Default)]
 pub struct Karaoke {
     // The top of this line is 'offset' points below the reading position.
@@ -19,6 +52,7 @@ pub struct Karaoke {
     previous_time: f32,
     was_playing: bool,
     pressed_time: Option<f32>,
+    timing: LyricTiming,
     // The slice lives in App until a lyric file is replaced. Never carry a
     // pending click or an old scroll anchor across that boundary.
     source: Option<(usize, usize)>,
@@ -38,11 +72,21 @@ impl Karaoke {
         self.pressed_time = None;
     }
 
-    fn cue(&mut self, lines: &[Line], position: f32) -> Cue {
+    pub(crate) fn set_timing(&mut self, timing: LyricTiming) {
+        if timing != self.timing {
+            // Even a 50 ms output change can move a syllable under a held
+            // pointer. Discard the old click and follow the new clock at once.
+            self.follow_position();
+            self.timing = timing;
+        }
+    }
+
+    pub(crate) fn cue(&mut self, lines: &[Line], position: f32) -> Cue {
         let source = (lines.as_ptr() as usize, lines.len());
         if self.source != Some(source) {
             *self = Self {
                 source: Some(source),
+                timing: self.timing,
                 ..Default::default()
             };
         }
@@ -386,7 +430,7 @@ fn smooth(x: f32) -> f32 {
     x * x * (3.0 - 2.0 * x)
 }
 
-fn split_translation(text: &str) -> (&str, Option<&str>) {
+pub(crate) fn split_translation(text: &str) -> (&str, Option<&str>) {
     text.split_once(" / ")
         .or_else(|| text.split_once('\n'))
         .map_or((text, None), |(main, second)| (main, Some(second)))
@@ -445,17 +489,17 @@ impl Wait {
     }
 }
 
-struct Cue {
+pub(crate) struct Cue {
     // [first, end) is the active group. An empty group means the upcoming
     // line is in view but has not started singing yet.
-    first: usize,
-    end: usize,
-    until: f32,
+    pub(crate) first: usize,
+    pub(crate) end: usize,
+    pub(crate) until: f32,
     wait: Option<Wait>,
 }
 
 impl Cue {
-    fn selected(&self, index: usize, line: &Line, position: f32) -> bool {
+    pub(crate) fn selected(&self, index: usize, line: &Line, position: f32) -> bool {
         (self.first..self.end).contains(&index)
             || (index < self.first && explicit_phrase_end(line).is_some_and(|end| position < end))
     }
@@ -652,13 +696,13 @@ fn reading_offset(rect: Rect, focus: f32, first_height: f32, height: f32, progre
 // Work in Unicode scalar units, the same coordinate system as egui's glyphs.
 // This preserves inter-word spaces and words split across two visual rows.
 #[derive(Clone, Copy, Debug)]
-struct Sweep {
+pub(crate) struct Sweep {
     chars: f32,
     moving: bool,
 }
 
 impl Sweep {
-    fn display_chars(self, reduced: bool) -> f32 {
+    pub(crate) fn display_chars(self, reduced: bool) -> f32 {
         if reduced && self.moving {
             // Show a sustained syllable at its onset. Waiting for the next
             // whole character would leave a one-note phrase dim until it ends.
@@ -669,7 +713,7 @@ impl Sweep {
     }
 }
 
-fn sweep_at(line: &Line, position: f32, next: f32) -> Sweep {
+pub(crate) fn sweep_at(line: &Line, position: f32, next: f32) -> Sweep {
     let mut count = 0.0;
     let line_end = declared_line_end(line);
     // A new vocal may start before this one finishes. Keep the explicitly
@@ -869,6 +913,155 @@ mod tests {
         }
         ctx.set_fonts(fonts);
         ctx
+    }
+
+    #[test]
+    fn song_and_output_corrections_combine_before_clamping_or_selecting_a_line() {
+        let lines = [line(0., "A"), line(1., "B")];
+        let late = LyricTiming::new(125, 0.2);
+        assert_eq!(late.display(0.), -0.325);
+        assert_eq!(cue_at(&lines, late.display(0.324)).end, 0);
+        assert_eq!(cue_at(&lines, late.display(0.325)).end, 1);
+        assert_eq!(late.audio(0.), 0.325);
+        assert_eq!(late.audio(1.), 1.325);
+        let early = LyricTiming::new(-400, 0.35);
+        assert_eq!(early.audio(0.01), 0.);
+        assert_eq!(early.audio(0.1), 0.05);
+        assert_eq!(early.display(0.), 0.05);
+        assert_eq!(LyricTiming::new(2000, -2.), LyricTiming::default());
+        assert_eq!(LyricTiming::new(i32::MAX, 3.).audio(0.), 32.);
+        assert_eq!(LyricTiming::new(i32::MIN, -3.).display(0.), 32.);
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(LyricTiming::new(225, invalid).audio(1.), 1.225);
+        }
+        for ms in [-30_000, -175, 0, 25, 30_000] {
+            let timing = LyricTiming::new(ms, 0.);
+            for p in [0., 0.05, 45.586, 4100.123] {
+                assert_eq!(timing.display(p), crate::lyric_clock::display(p, ms));
+                assert_eq!(timing.audio(p), crate::lyric_clock::audio(p, ms));
+            }
+        }
+    }
+
+    #[test]
+    fn translated_lead_and_backing_syllables_use_one_corrected_playback_position() {
+        let lines = crate::ttml::parse(
+            r#"<tt><p begin="10" end="14">
+                <span begin="10" end="12">甲</span><span begin="12" end="14">乙</span>
+                <span role="x-translation">主声</span>
+                <span role="x-bg" begin="11" end="12"><span begin="11" end="12">丙</span></span>
+            </p><p begin="20">丁</p></tt>"#,
+        );
+        let timing = LyricTiming::new(-150, 0.4);
+        let mut state = Karaoke::default();
+        assert_eq!(state.cue(&lines, timing.display(11.249)).end, 1);
+        assert_eq!(state.cue(&lines, timing.display(11.25)).end, 2);
+        let pos = timing.display(11.75);
+        let cue = state.cue(&lines, pos);
+        assert_eq!(lines[0].translation, "主声");
+        for (i, expected) in [(0, 0.75), (1, 0.5)] {
+            assert!(cue.selected(i, &lines[i], pos));
+            let sweep = sweep_at(&lines[i], pos, cue.until);
+            assert_eq!(sweep.display_chars(false), expected);
+            assert_eq!(sweep.display_chars(true), 1.);
+        }
+        assert!(state.cue(&lines, timing.display(14.249)).wait.is_none());
+        assert_eq!(
+            state.cue(&lines, timing.display(14.25)).wait.unwrap().start,
+            14.
+        );
+        assert_eq!(state.cue(&lines, timing.display(20.25)).first, 2);
+        assert_eq!(state.cue(&lines, timing.display(10.25)).first, 0);
+        assert_eq!(timing.audio(lines[1].time), 11.25);
+    }
+
+    #[test]
+    fn repeated_and_shuffled_100_lyric_clicks_return_the_correct_audio_millisecond() {
+        use egui::{CentralPanel, Event, Frame, PointerButton, RawInput};
+        let ctx = test_context();
+        let area = Rect::from_min_size(Pos2::ZERO, vec2(400., 500.));
+        let pos = pos2(50., 215.);
+        let button = |pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Default::default(),
+        };
+        let mut state = Karaoke::default();
+        let start_ms = |i: usize| 40_125 + i as i32 * 1125;
+        let lines: Vec<_> = (0..41)
+            .map(|i| {
+                let start = start_ms(i) as f32 / 1000.;
+                let mut row = line(start, "甲乙");
+                if i % 2 == 0 {
+                    row.words = vec![(start, "甲".into()), (start + 0.5, "乙".into())];
+                }
+                row
+            })
+            .collect();
+        let calibrations = [
+            (-30_000, -2000),
+            (125, -450),
+            (0, 0),
+            (-250, 250),
+            (30_000, 2000),
+            (17, 50),
+        ];
+        for n in 0..100 {
+            let i = ((n - usize::from(n % 8 == 1)) * 17) % lines.len();
+            let (song_ms, device_ms) = calibrations[n % calibrations.len()];
+            let timing = LyricTiming::new(song_ms, device_ms as f32 / 1000.);
+            let audio_ms = start_ms(i) + song_ms + device_ms;
+            let preview = timing.display((audio_ms + 250) as f32 / 1000.);
+            state.set_timing(timing);
+            state.follow_position();
+            for click in [false, true] {
+                let events = if click {
+                    vec![Event::PointerMoved(pos), button(true), button(false)]
+                } else {
+                    vec![Event::PointerMoved(pos)]
+                };
+                let input = RawInput {
+                    screen_rect: Some(area),
+                    time: Some(n as f64 + if click { 0.1 } else { 0. }),
+                    events,
+                    ..Default::default()
+                };
+                let mut seek = None;
+                let _ = ctx.run(input, |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        seek = state.show(ui, area, &lines, preview, n % 3 != 0, n % 2 == 0);
+                    });
+                });
+                if click {
+                    let audio = timing.audio(seek.expect("pressed lyric"));
+                    assert_eq!(audio, audio_ms as f32 / 1000., "click {n}");
+                    assert_eq!(state.cue(&lines, timing.display(audio)).first, i);
+                    assert_eq!(timing.display(audio), lines[i].time);
+                } else {
+                    assert_eq!(seek, None);
+                    assert_eq!(state.anchor, Some(i), "preview {n}");
+                    assert_eq!(state.velocity, 0.);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn small_output_changes_cancel_a_pending_click_without_resetting_an_unchanged_clock() {
+        let mut state = Karaoke::default();
+        let timing = LyricTiming::new(50, 0.1);
+        state.set_timing(timing);
+        let lines = [line(0., "A"), line(1., "B")];
+        state.cue(&lines, timing.display(1.2));
+        state.pressed_time = Some(1.);
+        state.browsing_until = 20.;
+        state.set_timing(timing);
+        assert_eq!(state.pressed_time, Some(1.));
+        assert_eq!(state.browsing_until, 20.);
+        state.set_timing(LyricTiming::new(50, 0.15));
+        assert_eq!(state.pressed_time, None);
+        assert_eq!(state.browsing_until, 0.);
     }
 
     #[test]
