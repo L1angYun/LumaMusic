@@ -1,5 +1,124 @@
 use super::*;
 
+const TITLE_Y: f32 = 37.;
+const NAV_ICON: f32 = 22.;
+const NAV_TEXT: f32 = 44.;
+
+fn desktop_regions(r: Rect) -> (Rect, Rect) {
+    let side = (r.width() * 0.174).clamp(174., 228.);
+    let h = r.height() - 96.;
+    let pad = (r.width() * 0.029).clamp(24., 52.);
+    let body = rect(side + pad, 78., r.width() - side - pad * 2., h - 90.);
+    (rect(0., 0., side, h), body)
+}
+
+struct SidebarLayout {
+    services: Rect,
+    library: Rect,
+    playlists: Rect,
+    settings: Rect,
+    stride: f32,
+}
+
+impl SidebarLayout {
+    fn new(r: Rect) -> Self {
+        // Tighten section gaps before taking space from the scrollable lists.
+        let room = ((r.height() - 504.) / 160.).clamp(0., 1.);
+        let stride = (38. + 4. * room).round();
+        let gap = (34. + 8. * room).round();
+        let row = |y| rect(r.left() + 12., y, r.width() - 24., stride - 2.);
+        let services = row(r.top() + (96. + 8. * room).round());
+        let library = row(services.top() + 2. * stride + gap);
+        let settings = row(r.bottom() - stride - 12.);
+        let playlists = Rect::from_min_max(
+            library.min + vec2(0., 3. * stride + gap),
+            settings.right_top() - vec2(0., 10.),
+        );
+        Self {
+            services,
+            library,
+            playlists,
+            settings,
+            stride,
+        }
+    }
+}
+
+fn library_actions(body: Rect, right: f32) -> (Rect, Rect) {
+    let add = rect(right - 298., TITLE_Y - 18., 108., 36.);
+    let width = (body.width() * 0.48)
+        .clamp(306., 416.)
+        .min(add.left() - body.left() - 48.);
+    (rect(body.left(), TITLE_Y - 18., width, 36.), add)
+}
+
+fn home_regions(body: Rect) -> (Rect, Rect) {
+    // Leave three complete song rows at the minimum window size. Tall, narrow
+    // windows should grow the list instead of pushing the sleeve into the text.
+    let height = (body.height() * 0.30 + 32.).clamp(156., 274.);
+    let banner = rect(
+        body.left(),
+        body.top(),
+        body.width(),
+        height.min(body.width() * 0.31).round(),
+    );
+    let mut list = body;
+    list.min.y = banner.bottom() + (banner.height() * 0.10).clamp(16., 24.);
+    (banner, list)
+}
+
+struct HeroLayout {
+    play: Rect,
+    enter: Rect,
+    cover: Rect,
+    text_width: f32,
+}
+
+impl HeroLayout {
+    fn new(r: Rect) -> Self {
+        let pad = (r.height() * 0.16).clamp(26., 44.);
+        let x = r.left() + pad;
+        let by = r.top() + r.height() * 0.79;
+        let side = (r.height() * 0.8).min(r.width() * 0.28);
+        let cover = center(r.right() - pad - 0.91 * side, r.center().y, side, side);
+        Self {
+            play: center(x + 51., by, 102., 36.),
+            enter: center(x + 176., by, 124., 36.),
+            cover,
+            text_width: (cover.left() - x - 0.22 * side).min(r.width() * 0.62),
+        }
+    }
+}
+
+fn hero_label(
+    ui: &mut Ui,
+    at: Pos2,
+    text: &str,
+    size: f32,
+    weight: u8,
+    color: Color32,
+    max: f32,
+) -> f32 {
+    let line = LabelLayout::single_line(ui, text, size, weight, color, max);
+    let width = line.width();
+    if line.elided() {
+        let id = ui.make_persistent_id(("hero-text", at.x as i32, at.y as i32));
+        let bounds = rect(at.x, at.y - size * 0.6, width, size * 1.2);
+        ui.interact(bounds, id, Sense::hover()).on_hover_text(text);
+    }
+    line.paint(ui, at, Align2::LEFT_CENTER, color);
+    width
+}
+
+fn focus_outline(ui: &Ui, r: Rect, radius: f32) {
+    ui.painter().rect_stroke(
+        r,
+        radius,
+        Stroke::new(1.35_f32, ACC.gamma_multiply(0.9)),
+        StrokeKind::Inside,
+    );
+}
+
 // Give the dialog's own title a second drag handle. Leave the close
 // affordance, buttons and code image entirely outside this hit region.
 pub(super) fn dialog_drag(ui: &mut Ui, mut header: Rect) {
@@ -20,11 +139,9 @@ pub(super) fn dialog_drag(ui: &mut Ui, mut header: Rect) {
 
 impl App {
     pub(super) fn desktop(&mut self, ui: &mut Ui, r: Rect) {
-        let side = (r.width() * 0.174).clamp(174., 228.);
-        let h = r.height() - 96.;
-        self.sidebar(ui, rect(0., 0., side, h));
-        let pad = (r.width() * 0.029).clamp(24., 52.);
-        let body = rect(side + pad, 78., r.width() - side - pad * 2., h - 90.);
+        let (sidebar, body) = desktop_regions(r);
+        let h = sidebar.bottom();
+        self.sidebar(ui, sidebar);
         self.topbar(ui, body, r);
         let x = body.left();
         let y = body.top();
@@ -128,9 +245,9 @@ impl App {
                     && self.query.trim().is_empty()
                     && !self.lib.tracks.is_empty()
                 {
-                    let bh = (r.height() * 0.28).clamp(154., 288.);
-                    self.hero(ui, rect(x, y, w, bh));
-                    list.min.y += bh + 23.;
+                    let (banner, tracks) = home_regions(body);
+                    self.hero(ui, banner);
+                    list = tracks;
                 }
                 self.catalog(ui, list);
             }
@@ -177,56 +294,83 @@ impl App {
             }
         }
     }
+    fn nav_background(&self, ui: &Ui, response: &Response, active: bool) {
+        let r = response.rect;
+        let radius = 11.;
+        if active {
+            let fill = ACC.gamma_multiply(0.14);
+            if self.glass {
+                crate::glass::surface(ui, r, radius, fill, if self.reduced { 0. } else { 0.28 });
+            } else {
+                ui.painter().rect_filled(r, radius, fill);
+            }
+            // Shape and weight still identify the page with colour turned down.
+            ui.painter()
+                .rect_filled(center(r.left() + 5., r.center().y, 3., 16.), 1.5, ACC);
+        }
+        let hover = if self.reduced {
+            f32::from(response.hovered())
+        } else {
+            ui.ctx()
+                .animate_bool_with_time(response.id.with("hover"), response.hovered(), 0.12)
+        };
+        let alpha = if response.is_pointer_button_down_on() {
+            25
+        } else {
+            (hover * 15.).round() as u8
+        };
+        if alpha > 0 {
+            ui.painter().rect_filled(r, radius, pale(alpha));
+        }
+        if response.has_focus() {
+            focus_outline(ui, r, radius);
+        }
+    }
+
     fn nav(&mut self, ui: &mut Ui, r: Rect, page: Page, s: &str, i: S) {
         let active = page == self.page;
         let response = hit(ui, r, ("nav", page));
-        let y = r.center().y;
-        if active && self.glass {
-            crate::glass::surface(
-                ui,
-                r,
-                12.,
-                Color32::from_rgba_unmultiplied(65, 92, 134, 121),
-                if self.reduced { 0. } else { 0.40 },
-            );
-        } else if active || response.hovered() || response.has_focus() {
-            ui.painter().rect_filled(
-                r,
-                11.,
-                if active {
-                    Color32::from_rgb(47, 61, 83)
-                } else {
-                    pale(12)
-                },
-            );
+        response.widget_info(|| {
+            WidgetInfo::selected(WidgetType::Button, response.enabled(), active, s)
+        });
+        let playlist = matches!(page, Page::List(_));
+        if playlist && response.gained_focus() {
+            ui.scroll_to_rect(r, None);
         }
+        self.nav_background(ui, &response, active);
+        let hot = response.hovered() || response.has_focus();
         let col = if active {
             ACC
+        } else if hot {
+            FG
+        } else if playlist {
+            DIM
         } else {
-            Color32::from_rgb(213, 219, 231)
+            FG.gamma_multiply(0.86)
         };
-        draw(
+        let icon_color = if page == Page::Qq {
+            Color32::from_rgb(76, 217, 153)
+        } else if active || hot {
+            col
+        } else {
+            DIM
+        };
+        let y = r.center().y;
+        draw(ui, r.left() + NAV_ICON, y, 19., i, icon_color);
+        let line = LabelLayout::single_line(
             ui,
-            r.left() + 23.,
-            y,
-            20.,
-            i,
-            if page == Page::Qq {
-                Color32::from_rgb(76, 217, 153)
-            } else {
-                col
-            },
-        );
-        label(
-            ui,
-            r.left() + 45.,
-            y - 0.5,
             s,
-            15.,
-            if active { 1 } else { 0 },
+            if playlist { 14. } else { 15. },
+            u8::from(active),
             col,
-            r.width() - 52.,
+            r.width() - NAV_TEXT - 10.,
         );
+        let response = if line.elided() {
+            response.on_hover_text(s)
+        } else {
+            response
+        };
+        line.paint(ui, pos2(r.left() + NAV_TEXT, y), Align2::LEFT_CENTER, col);
         if response.clicked() {
             if page == Page::Qq && active {
                 self.qq.select_section(4);
@@ -237,37 +381,44 @@ impl App {
             self.queue_open = false;
         }
     }
+
     fn sidebar(&mut self, ui: &mut Ui, r: Rect) {
-        let w = r.width();
-        let h = r.height();
-        let y = 36.;
+        let layout = SidebarLayout::new(r);
         gradient(
             ui,
             r,
-            Color32::from_rgb(31, 36, 47),
-            Color32::from_rgb(25, 28, 34),
+            PANEL.blend(ACC.gamma_multiply(0.025)),
+            BASE.blend(pale(5)),
             true,
         );
-        ui.painter()
-            .vline(w, r.y_range(), Stroke::new(1_f32, pale(10)));
-        brand(ui, pos2(37., y));
+        let left = layout.services.left();
+        brand(ui, pos2(left + NAV_ICON, TITLE_Y));
         label(
             ui,
-            61.,
-            y,
+            left + NAV_TEXT,
+            TITLE_Y,
             "Luma Music",
-            if w < 192. { 16. } else { 18. },
+            if r.width() < 192. { 16. } else { 18. },
             2,
             FG,
-            w - 68.,
+            r.width() - 66.,
         );
-        let sh = if h < 565. { 38. } else { 43. };
-        let row = |y| rect(13., y, w - 26., sh - 2.);
-        label(ui, 27., 87., "音乐服务", 12., 1, QUIET, w - 55.);
-        self.nav(ui, row(105.), Page::Qq, "QQ 音乐", S::MusicNote);
-        self.nav(ui, row(105. + sh), Page::Server, "个人服务器", S::Cloud);
-        let y = 148. + sh * 2.;
-        label(ui, 27., y - 20., "我的音乐", 12., 1, QUIET, w - 55.);
+        for (first, name) in [
+            (layout.services, "音乐服务"),
+            (layout.library, "我的音乐"),
+            (layout.playlists, "我的歌单"),
+        ] {
+            label(ui, left + 12., first.top() - 18., name, 12., 1, QUIET, 90.);
+        }
+        let row = |first: Rect, n: usize| first.translate(vec2(0., layout.stride * n as f32));
+        self.nav(ui, layout.services, Page::Qq, "QQ 音乐", S::MusicNote);
+        self.nav(
+            ui,
+            row(layout.services, 1),
+            Page::Server,
+            "个人服务器",
+            S::Cloud,
+        );
         for (n, (p, t, i)) in [
             (Page::Home, "曲库", S::Music),
             (Page::Fav, "我喜欢", S::Favorites),
@@ -276,22 +427,52 @@ impl App {
         .into_iter()
         .enumerate()
         {
-            self.nav(ui, row(y + sh * n as f32), p, t, i);
+            self.nav(ui, row(layout.library, n), p, t, i);
         }
-        let a = y + 3. * sh + 31.;
-        label(ui, 27., a, "我的歌单", 12., 1, QUIET, 90.);
-        if icon(ui, w - 33., a, 16., S::Add, DIM, "新建歌单") {
+
+        let list = layout.playlists;
+        let empty = self.lib.playlists.is_empty();
+        let create = if empty {
+            let r = Rect::from_min_size(list.min, layout.services.size());
+            let add = hit(ui, r, "sidebar-create");
+            add.widget_info(|| WidgetInfo::labeled(WidgetType::Button, add.enabled(), "新建歌单"));
+            self.nav_background(ui, &add, false);
+            let tint = if add.hovered() || add.has_focus() {
+                FG
+            } else {
+                DIM
+            };
+            draw(ui, left + NAV_ICON, r.center().y, 18., S::Add, tint);
+            label(
+                ui,
+                left + NAV_TEXT,
+                r.center().y,
+                "新建歌单",
+                14.,
+                0,
+                tint,
+                r.width() - NAV_TEXT - 10.,
+            );
+            add.clicked()
+        } else {
+            icon(
+                ui,
+                list.right() - 18.,
+                list.top() - 18.,
+                17.,
+                S::Add,
+                DIM,
+                "新建歌单",
+            )
+        };
+        if create {
             self.new_list = Some(String::new());
             self.add_to = None;
         }
-        let list = rect(13., a + 20., w - 26., h - a - sh - 47.);
-        if self.lib.playlists.is_empty() {
-            if list.height() > 24. {
-                label(ui, 28., a + 39., "还没有歌单", 13., 0, QUIET, w - 40.);
-            }
-        } else {
+        if !empty && list.is_positive() {
             ui.scope_builder(UiBuilder::new().max_rect(list), |ui| {
-                ui.set_clip_rect(list);
+                ui.set_clip_rect(list.intersect(ui.clip_rect()));
+                ui.spacing_mut().item_spacing.y = 2.;
                 ScrollArea::vertical()
                     .id_salt("sidebar-playlists")
                     .show_rows(ui, 34., self.lib.playlists.len(), |ui, range| {
@@ -309,7 +490,7 @@ impl App {
                     });
             });
         }
-        self.nav(ui, row(h - sh - 14.), Page::Settings, "设置", S::Settings);
+        self.nav(ui, layout.settings, Page::Settings, "设置", S::Settings);
     }
 
     fn title_drag(&self, ui: &mut Ui, bar: Rect, id: Id) {
@@ -347,9 +528,91 @@ impl App {
         );
         if !self.deep {
             let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
-            self.window_buttons(ui, r, r.top() + 37., maximized);
+            self.window_buttons(ui, r, r.top() + TITLE_Y, maximized);
         }
         ui.set_clip_rect(old_clip);
+    }
+
+    fn library_search(&mut self, ui: &mut Ui, field: Rect) {
+        let id = Id::new("search");
+        let y = field.center().y;
+        let hot = ui.rect_contains_pointer(field);
+        let fill = pale(if hot { 19 } else { 13 });
+        if self.glass {
+            crate::glass::surface(ui, field, 18., fill, if self.reduced { 0. } else { 0.28 });
+        } else {
+            ui.painter().rect_filled(field, 18., fill);
+        }
+        // The icon, padding and shortcut focus the same field, without
+        // introducing a second Tab stop or covering the clear button.
+        let surface = ui
+            .interact(field, id.with("surface"), Sense::CLICK)
+            .on_hover_cursor(CursorIcon::Text);
+        let rejected = qqview::reject_key_paste(ui, id);
+        let trailing = if self.query.is_empty() { 62. } else { 40. };
+        let edit = Rect::from_min_max(
+            field.left_top() + vec2(38., 0.),
+            field.right_bottom() - vec2(trailing, 0.),
+        );
+        let resp = ui.place(
+            edit,
+            TextEdit::singleline(&mut self.query)
+                .id(id)
+                .font(font(14., 0))
+                .text_color(FG)
+                .hint_text(RichText::new("搜索曲库，按回车搜 QQ 音乐").color(DIM))
+                .frame(false)
+                .vertical_align(Align::Center)
+                .margin(Margin::ZERO)
+                .min_size(edit.size())
+                .desired_width(edit.width()),
+        );
+        if surface.clicked() {
+            resp.request_focus();
+        }
+        if rejected || (resp.changed() && qqview::contains_key(&self.query)) {
+            zeroize::Zeroize::zeroize(&mut self.query);
+            TextEdit::store_state(ui.ctx(), resp.id, Default::default());
+            self.say(qqview::KEY_WARNING);
+        } else if !self.query.is_empty() {
+            if icon(
+                ui,
+                field.right() - 20.,
+                y,
+                18.,
+                S::SearchBoxClear,
+                DIM,
+                "清空搜索",
+            ) {
+                self.query.clear();
+                resp.request_focus();
+            } else if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                self.page = Page::Qq;
+                self.qq.submit(ui.ctx(), self.query.clone());
+            }
+        } else if !resp.has_focus() {
+            let key = center(field.right() - 32., y, 44., 22.);
+            ui.painter().rect_filled(key, 6., pale(14));
+            txt(
+                ui,
+                key.center(),
+                Align2::CENTER_CENTER,
+                "Ctrl K",
+                11.,
+                1,
+                DIM,
+                40.,
+            );
+        }
+        let tint = if resp.has_focus() {
+            focus_outline(ui, field, 18.);
+            ACC
+        } else if hot {
+            FG
+        } else {
+            DIM
+        };
+        draw(ui, field.left() + 20., y, 18., S::Search, tint);
     }
 
     fn topbar(&mut self, ui: &mut Ui, b: Rect, r: Rect) {
@@ -358,87 +621,60 @@ impl App {
             self.title_drag(ui, rect(1., 1., r.width() - 128., 66.), Id::new("move"));
         }
         let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
-        let y = 37.;
+        let y = TITLE_Y;
         let x = b.left();
         if matches!(
             self.page,
             Page::Home | Page::Fav | Page::Recent | Page::List(_)
         ) {
-            let wide = (b.width() - 360.).clamp(236., 400.);
-            let field = rect(x, y - 18., wide, 36.);
+            let (field, add) = library_actions(b, r.right());
             if !modal {
                 window_drag::exclude(field.expand(3.));
-                window_drag::exclude(rect(r.right() - 302., y - 22., 164., 44.));
+                window_drag::exclude(rect(add.left() - 4., y - 22., 164., 44.));
             }
-            if self.glass {
-                crate::glass::surface(
-                    ui,
-                    field,
-                    18.,
-                    pale(10),
-                    if self.reduced { 0. } else { 0.32 },
-                );
-            } else {
-                ui.painter().rect_filled(field, 18., pale(17));
-            }
-            draw(ui, x + 20., y, 18., S::Search, DIM);
-            let rejected = qqview::reject_key_paste(ui, Id::new("search"));
-            let resp = ui.put(
-                rect(x + 38., y - 14., wide - 85., 28.),
-                TextEdit::singleline(&mut self.query)
-                    .id(Id::new("search"))
-                    .font(font(14., 0))
-                    .hint_text(RichText::new("搜索曲库，回车查 QQ 音乐").color(QUIET))
-                    .frame(false)
-                    .vertical_align(Align::Center)
-                    .margin(Margin::symmetric(0, 4)),
-            );
-            if rejected || (resp.changed() && qqview::contains_key(&self.query)) {
-                zeroize::Zeroize::zeroize(&mut self.query);
-                TextEdit::store_state(ui.ctx(), resp.id, Default::default());
-                self.say(qqview::KEY_WARNING);
-            } else if !self.query.is_empty() {
-                if icon(ui, field.right() - 20., y, 15., S::Close, DIM, "清空搜索") {
-                    self.query.clear();
-                }
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                    self.page = Page::Qq;
-                    self.qq.submit(ui.ctx(), self.query.clone());
-                }
-            } else {
-                txt(
-                    ui,
-                    pos2(field.right() - 15., y),
-                    Align2::RIGHT_CENTER,
-                    "Ctrl K",
-                    11.,
-                    0,
-                    QUIET,
-                    44.,
-                );
-            }
-            let a = r.right() - 298.;
-            if pill(
-                ui,
-                rect(a, y - 17., 108., 34.),
-                Some(S::Add),
-                "添加音乐",
-                false,
-            ) {
+            self.library_search(ui, field);
+            let files = pill_response(ui, add, Some(S::Add), "添加音乐", false);
+            files.widget_info(|| {
+                WidgetInfo::labeled(WidgetType::Button, files.enabled(), "添加音乐文件")
+            });
+            if files.on_hover_text("添加音乐文件  Ctrl+O").clicked() {
                 self.pick(false)
             }
-            if icon(ui, a + 130., y, 20., S::AddFolder, DIM, "添加文件夹") {
+            if icon(
+                ui,
+                add.left() + 130.,
+                y,
+                20.,
+                S::AddFolder,
+                DIM,
+                "添加文件夹",
+            ) {
                 self.pick(true)
             }
         } else {
+            let back = rect(x - 6., y - 18., 82., 36.);
             if !modal {
-                window_drag::exclude(center(x + 12., y, 38., 38.));
+                window_drag::exclude(back.expand(3.));
             }
-            if icon(ui, x + 12., y, 19., S::ChevronBackward, DIM, "返回曲库") {
+            let button = hit(ui, back, "back-to-library");
+            button.widget_info(|| {
+                WidgetInfo::labeled(WidgetType::Button, button.enabled(), "返回曲库")
+            });
+            let tint = if button.hovered() || button.has_focus() {
+                ui.painter().rect_filled(back, 18., pale(16));
+                FG
+            } else {
+                DIM
+            };
+            if button.has_focus() {
+                focus_outline(ui, back, 18.);
+            }
+            draw(ui, x + 12., y, 18., S::ChevronBackward, tint);
+            label(ui, x + 28., y, "曲库", 14., 1, tint, 40.);
+            if button.on_hover_text("返回曲库").clicked() {
                 self.page = Page::Home;
                 self.query.clear();
             }
-            label(ui, x + 33., y, "曲库", 14., 1, DIM, 100.);
         }
         if !modal {
             self.window_buttons(ui, r, y, maximized);
@@ -449,6 +685,7 @@ impl App {
         for (n, tip) in ["最小化", size_tip, "关闭"].into_iter().enumerate() {
             let c = pos2(r.right() - 107. + n as f32 * 40., y);
             let res = hit(ui, center(c.x, c.y, 36., 30.), ("window-control", n));
+            res.widget_info(|| WidgetInfo::labeled(WidgetType::Button, res.enabled(), tip));
             if res.hovered() {
                 ui.painter().rect_filled(
                     res.rect,
@@ -460,7 +697,17 @@ impl App {
                     },
                 );
             }
-            let st = Stroke::new(1.35_f32, FG);
+            if res.has_focus() {
+                focus_outline(ui, res.rect, 7.);
+            }
+            let st = Stroke::new(
+                1.35_f32,
+                if res.hovered() || res.has_focus() {
+                    FG
+                } else {
+                    DIM
+                },
+            );
             if n == 0 {
                 ui.painter().hline(c.x - 5.5..=c.x + 5.5, c.y, st);
             }
@@ -508,12 +755,17 @@ impl App {
         }
         let t = self.track();
         let h = r.height();
-        let x = r.left() + h * 0.16;
+        let HeroLayout {
+            play,
+            enter,
+            cover,
+            text_width,
+        } = HeroLayout::new(r);
+        let x = play.left();
         let y = r.top();
-        let by = y + h * 0.80;
-        let enter = center(x + 176., by, 124., 37.);
+        let by = play.center().y;
         let mut lenses = crate::scenes::Lenses::new(ui, r, self.glass, self.reduced);
-        lenses.add(enter, 19., 0.06);
+        lenses.add(enter, 18., 0.06);
         let palette = self.fx.palette(ui.ctx(), self.palette, self.reduced);
         let audio = self.visual_audio(ui);
         self.fx.render(
@@ -531,12 +783,16 @@ impl App {
 
         // Both pieces move as a sleeve with an exposed record. The click
         // target stays still so hovering cannot make its own hit area drift.
-        let side = (h * 0.80).min(r.width() * 0.28);
-        let cx = r.right() - h * 0.14 - 0.91 * side;
-        let cy = r.center().y;
-        let cover = center(cx, cy, side, side);
+        let side = cover.width();
         let target = Rect::from_min_max(cover.min, cover.max + vec2(0.41 * side, 0.));
         let response = hit(ui, target, "hero-cover");
+        response.widget_info(|| {
+            WidgetInfo::labeled(
+                WidgetType::Button,
+                response.enabled(),
+                format!("打开沉浸播放，{}", t.title),
+            )
+        });
         let hover = if self.reduced {
             0.
         } else {
@@ -548,7 +804,7 @@ impl App {
         };
         crate::vinyl::draw_disc(
             ui,
-            pos2(cx + side * 0.41, cy),
+            cover.center() + vec2(side * 0.41, 0.),
             side * 0.493,
             self.time * 0.72,
             palette,
@@ -572,6 +828,9 @@ impl App {
                 Stroke::new(1_f32, pale(44)),
                 StrokeKind::Inside,
             );
+            if response.has_focus() {
+                focus_outline(ui, art.expand(3.), radius + 3.);
+            }
         }
         if response.on_hover_text("打开沉浸播放").clicked() {
             self.open_player(true);
@@ -582,35 +841,62 @@ impl App {
         } else {
             "继续收听"
         };
-        draw(ui, x + 8., y + h * 0.17, 16., S::SoundWave, pale(208));
-        label(ui, x + 24., y + h * 0.17, sub, 13., 1, pale(215), 172.);
-        let text_width = (cover.left() - x - 0.20 * side).min(r.width() * 0.60);
-        label(
+        let status = if playing { ACC } else { pale(202) };
+        draw(ui, x + 8., y + h * 0.15, 16., S::SoundWave, status);
+        label(ui, x + 23., y + h * 0.15, sub, 13., 1, status, 172.);
+        hero_label(
             ui,
-            x,
-            y + h * 0.38,
-            t.title,
-            (h * 0.174).clamp(28., 44.),
+            pos2(x, y + h * 0.36),
+            &t.title,
+            (h * 0.18).clamp(28., 42.),
             2,
             WHITE,
             text_width,
         );
-        let artist = if t.album.trim().is_empty() {
-            t.artist
-        } else {
-            format!("{}   ·   {}", t.artist, t.album)
-        };
-        label(ui, x, y + h * 0.56, artist, 15., 1, pale(216), text_width);
-        if pill(
+        let meta_y = y + h * 0.56;
+        let album = t.album.trim();
+        let mut album_x = x;
+        if !t.artist.trim().is_empty() {
+            let limit = if album.is_empty() {
+                text_width
+            } else {
+                text_width * 0.60
+            };
+            let width = hero_label(ui, pos2(x, meta_y), &t.artist, 15., 1, pale(230), limit);
+            if !album.is_empty() {
+                ui.painter()
+                    .circle_filled(pos2(x + width + 11., meta_y), 1.4, pale(132));
+                album_x += width + 22.;
+            }
+        }
+        if !album.is_empty() {
+            hero_label(
+                ui,
+                pos2(album_x, meta_y),
+                album,
+                15.,
+                0,
+                pale(188),
+                x + text_width - album_x,
+            );
+        }
+        let toggle_label = if playing { "暂停" } else { "播放" };
+        let toggle = pill_response(
             ui,
-            center(x + 51., by, 102., 37.),
+            play,
             Some(if playing { S::PauseFill } else { S::PlayFill }),
-            if playing { "暂停" } else { "播放" },
+            toggle_label,
             true,
-        ) {
+        );
+        toggle.widget_info(|| {
+            WidgetInfo::labeled(WidgetType::Button, toggle.enabled(), toggle_label)
+        });
+        if toggle.clicked() {
             self.toggle();
         }
         let action = hit(ui, enter, "hero-immersive");
+        action
+            .widget_info(|| WidgetInfo::labeled(WidgetType::Button, action.enabled(), "沉浸播放"));
         let tint = match (
             self.glass && self.fx.supports_lenses(),
             action.hovered() || action.has_focus(),
@@ -620,7 +906,10 @@ impl App {
             (false, false) => 29,
             (false, true) => 45,
         };
-        ui.painter().rect_filled(enter, 19., pale(tint));
+        ui.painter().rect_filled(enter, 18., pale(tint));
+        if action.has_focus() {
+            focus_outline(ui, enter, 18.);
+        }
         draw(ui, enter.left() + 29., by, 17., S::ZoomInFullScreen, FG);
         label(ui, enter.left() + 44., by, "沉浸播放", 14., 1, FG, 78.);
         if action.clicked() {
@@ -953,6 +1242,56 @@ impl App {
             });
         if close || response.should_close() {
             self.close_library_action();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_sidebar_keeps_playlists_between_navigation_and_settings() {
+        for h in [600., 620., 700., 760., 790., 1080.] {
+            let (sidebar, _) = desktop_regions(rect(0., 0., 884., h));
+            let nav = SidebarLayout::new(sidebar);
+            assert!(nav.services.top() > 67.);
+            assert!(nav.services.height() >= 36.);
+            assert!(nav.library.top() - 18. > nav.services.bottom() + nav.stride + 14.);
+            let create = center(
+                nav.playlists.right() - 18.,
+                nav.playlists.top() - 18.,
+                29.,
+                29.,
+            );
+            let recent = nav.library.translate(vec2(0., 2. * nav.stride));
+            assert!(!recent.intersects(create) && !create.intersects(nav.playlists));
+            assert!(nav.playlists.height() >= 2. * 36.);
+            assert!(nav.playlists.bottom() < nav.settings.top());
+            assert!(sidebar.contains_rect(nav.settings));
+        }
+    }
+
+    #[test]
+    fn library_controls_leave_drag_space_and_clear_the_sleeve_at_all_aspects() {
+        for width in [884., 1024., 1230., 1920.] {
+            for height in [600., 790., 1080., 1400.] {
+                let (_, body) = desktop_regions(rect(0., 0., width, height));
+                let (field, add) = library_actions(body, width);
+                assert!(field.width() >= 306.);
+                assert!(field.right() + 48. <= add.left());
+                assert!(add.left() + 130. + 16. < width - 128.);
+                let (banner, tracks) = home_regions(body);
+                assert!(tracks.height() >= 240.);
+                let layout = HeroLayout::new(banner);
+                let cover = layout.cover;
+                let lifted_left = cover.left() - cover.width() * 0.055;
+                assert!(banner.contains_rect(layout.play) && banner.contains_rect(layout.enter));
+                assert!(layout.play.right() + 10. <= layout.enter.left());
+                assert!(layout.enter.right() + 16. < lifted_left);
+                assert!(layout.play.left() + layout.text_width + 16. < lifted_left);
+                assert!(cover.right() + cover.width() * 0.41 < banner.right());
+            }
         }
     }
 }

@@ -12,7 +12,7 @@ pub(super) fn exclude(_: Rect) {}
 #[cfg(not(windows))]
 pub(super) fn begin_layout(_: f32, _: bool) {}
 #[cfg(windows)]
-pub(super) use native::{attach, begin_layout, caption, exclude, moving};
+pub(super) use native::{attach, begin_layout, caption, exclude, moving, paint_report};
 
 #[cfg(windows)]
 mod native {
@@ -26,22 +26,33 @@ mod native {
     };
     use windows_sys::Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+        Graphics::Dwm::{
+            DWMWA_BORDER_COLOR, DWMWA_COLOR_DEFAULT, DWMWA_COLOR_NONE,
+            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+        },
         Graphics::Gdi::{
             GetUpdateRect, InvalidateRect, RDW_INTERNALPAINT, RedrawWindow, ScreenToClient,
         },
         UI::{
+            Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::{
-                HTCAPTION, HTCLIENT, KillTimer, SetTimer, WM_CANCELMODE, WM_DPICHANGED,
+                HTCAPTION, HTCLIENT, KillTimer, SPI_GETHIGHCONTRAST, SetTimer,
+                SystemParametersInfoW, WM_CANCELMODE, WM_DPICHANGED, WM_DWMCOMPOSITIONCHANGED,
                 WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_MOVING, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT,
-                WM_SIZE, WM_SIZING, WM_TIMER,
+                WM_SETTINGCHANGE, WM_SIZE, WM_SIZING, WM_THEMECHANGED, WM_TIMER,
             },
         },
     };
 
     const SUBCLASS: usize = 0x4c554d41;
     const PAINT_TIMER: usize = 0x4c554d50;
-    const FRAME: Duration = Duration::from_millis(33);
+    // Resume animation on a brief pause even while the caption is held.
+    const SETTLE: Duration = Duration::from_millis(24);
+    // A cheap frame can follow movement at about 60 Hz. Back off if the
+    // presentation blocks the thread that also processes window movement.
+    const MIN_INTERVAL: Duration = Duration::from_millis(16);
+    const MAX_INTERVAL: Duration = Duration::from_millis(48);
 
     #[derive(Clone, Copy)]
     struct Layout {
@@ -70,8 +81,14 @@ mod native {
         layout: Layout,
         interactive: bool,
         moving: bool,
-        last_paint: Option<Instant>,
+        last_motion: Option<Instant>,
+        last_frame: Option<Instant>,
+        paint_cost: Duration,
+        rendered: u32,
         paint_queued: bool,
+        moves: u32,
+        deferred: u32,
+        damaged: u32,
     }
     impl State {
         const EMPTY: Self = Self {
@@ -79,26 +96,42 @@ mod native {
             layout: Layout::EMPTY,
             interactive: false,
             moving: false,
-            last_paint: None,
+            last_motion: None,
+            last_frame: None,
+            paint_cost: Duration::ZERO,
+            rendered: 0,
             paint_queued: false,
+            moves: 0,
+            deferred: 0,
+            damaged: 0,
         };
         fn event(&mut self, msg: u32) {
             match msg {
                 WM_ENTERSIZEMOVE => {
                     self.interactive = true;
+                    self.paint_cost = Duration::ZERO;
                     self.moving = false;
-                    self.last_paint = None;
+                    self.last_motion = None;
+                    self.last_frame = None;
                 }
-                WM_MOVING if self.interactive => self.moving = true,
+                WM_MOVING if self.interactive => {
+                    self.moving = true;
+                    let now = Instant::now();
+                    self.last_motion = Some(now);
+                    self.last_frame.get_or_insert(now);
+                    self.moves = self.moves.saturating_add(1);
+                }
                 WM_SIZING | WM_SIZE | WM_DPICHANGED => {
                     self.moving = false;
-                    self.last_paint = None;
+                    self.last_motion = None;
+                    self.last_frame = None;
                     self.layout = Layout::EMPTY;
                 }
                 WM_CANCELMODE | WM_EXITSIZEMOVE => {
                     self.moving = false;
                     self.interactive = false;
-                    self.last_paint = None;
+                    self.last_motion = None;
+                    self.last_frame = None;
                 }
                 _ => {}
             }
@@ -112,37 +145,49 @@ mod native {
                 self.paint_queued = false;
             }
         }
+        fn quiet_delay(&self, now: Instant) -> Duration {
+            self.last_motion.map_or(Duration::ZERO, |last| {
+                SETTLE.saturating_sub(now.saturating_duration_since(last))
+            })
+        }
+        fn frame_interval(&self) -> Duration {
+            self.paint_cost
+                .saturating_mul(3)
+                .clamp(MIN_INTERVAL, MAX_INTERVAL)
+        }
+        fn record_paint(&mut self, elapsed: Duration) {
+            // React to an expensive frame immediately. Ease back down to
+            // normal cadence rather than alternating every other frame.
+            self.paint_cost = elapsed.min(MAX_INTERVAL).max(self.paint_cost * 3 / 4);
+            self.rendered = self.rendered.saturating_add(1);
+        }
+        fn frame_delay(&self, now: Instant) -> Duration {
+            let remaining = self.last_frame.map_or(Duration::ZERO, |frame| {
+                self.frame_interval()
+                    .saturating_sub(now.saturating_duration_since(frame))
+            });
+            self.quiet_delay(now).min(remaining)
+        }
         fn defer_paint(&mut self, now: Instant) -> bool {
-            // During a native drag the outer event loop can be blocked.
-            // Preserve the last suppressed frame even if the pointer stops.
-            if !self.paint_queued
-                && let Some(last) = self.last_paint
-            {
-                let wait = FRAME.saturating_sub(now.saturating_duration_since(last));
+            let wait = self.frame_delay(now);
+            if wait.is_zero() {
+                return false;
+            }
+            if !self.paint_queued {
+                // One trailing timer. New position messages never reset it.
                 let ms = wait.as_micros().div_ceil(1000).max(1) as u32;
-                // SAFETY: called on the GUI thread during WM_PAINT.
+                // SAFETY: called on the GUI thread with the attached window.
                 self.paint_queued = unsafe { SetTimer(self.hwnd, PAINT_TIMER, ms, None) != 0 };
             }
             self.paint_queued
         }
-        fn coalesce_paint(&mut self, now: Instant, invalid: bool) -> bool {
-            if !self.moving {
-                return false;
-            }
-            if !invalid
-                && self
-                    .last_paint
-                    .is_some_and(|last| now.saturating_duration_since(last) < FRAME)
-            {
-                return true;
-            }
-            self.last_paint = Some(now);
-            false
-        }
     }
     // One primary window per UI thread. No pointer to App is kept and
     // the separate desktop lyrics window never installs this procedure.
-    thread_local! { static OWNER: Cell<State> = const { Cell::new(State::EMPTY) }; }
+    thread_local! {
+        static OWNER: Cell<State> = const { Cell::new(State::EMPTY) };
+        static FRAME_STYLE: Cell<Option<([i32; 2], bool)>> = const { Cell::new(None) };
+    }
 
     pub(crate) fn attach(window: &impl HasWindowHandle) {
         let Ok(handle) = window.window_handle() else {
@@ -153,10 +198,48 @@ mod native {
         };
         install(win.hwnd.get() as HWND);
     }
+    fn apply_frame(hwnd: HWND) {
+        // Keep the swap chain opaque and preserve winit's resize, snap and
+        // DPI handling. On older systems unsupported attributes simply fail.
+        let mut contrast = HIGHCONTRASTW {
+            cbSize: size_of::<HIGHCONTRASTW>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: called on the owner thread with a live HWND. SPI writes only
+        // to contrast. DWM reads one four-byte value synchronously per call.
+        unsafe {
+            let normal = SystemParametersInfoW(
+                SPI_GETHIGHCONTRAST,
+                contrast.cbSize,
+                (&raw mut contrast).cast(),
+                0,
+            ) != 0
+                && contrast.dwFlags & HCF_HIGHCONTRASTON == 0;
+            let border = if normal {
+                DWMWA_COLOR_NONE
+            } else {
+                DWMWA_COLOR_DEFAULT
+            };
+            let status = [
+                (DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND as u32),
+                (DWMWA_BORDER_COLOR, border),
+            ]
+            .map(|(attr, value)| {
+                DwmSetWindowAttribute(
+                    hwnd,
+                    attr as u32,
+                    (&raw const value).cast(),
+                    size_of::<u32>() as u32,
+                )
+            });
+            FRAME_STYLE.set(Some((status, normal)));
+        }
+    }
     fn install(hwnd: HWND) -> bool {
         if !OWNER.get().hwnd.is_null() {
             return false;
         }
+        apply_frame(hwnd);
         // SAFETY: called on the thread that created our live main window.
         if unsafe { SetWindowSubclass(hwnd, Some(procedure), SUBCLASS, 0) } == 0 {
             return false;
@@ -169,7 +252,25 @@ mod native {
     }
 
     pub(crate) fn moving() -> bool {
-        OWNER.get().moving
+        let state = OWNER.get();
+        state.moving && !state.quiet_delay(Instant::now()).is_zero()
+    }
+    pub(crate) fn paint_report() -> String {
+        let state = OWNER.get();
+        let style = FRAME_STYLE.get().map_or_else(
+            || "frame=unset".to_owned(),
+            |([corner, border], hidden)| {
+                format!("corner_hr={corner} border_hr={border} hide_border={hidden}")
+            },
+        );
+        format!(
+            "{style} move_messages={} deferred_paints={} damaged_paints={} forwarded_paints={} interval_us={}",
+            state.moves,
+            state.deferred,
+            state.damaged,
+            state.rendered,
+            state.frame_interval().as_micros()
+        )
     }
     pub(crate) fn begin_layout(scale: f32, active: bool) {
         let mut state = OWNER.get();
@@ -227,6 +328,13 @@ mod native {
                 return DefSubclassProc(hwnd, msg, w, l);
             }
             match msg {
+                WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED | WM_SETTINGCHANGE => {
+                    let result = DefSubclassProc(hwnd, msg, w, l);
+                    if OWNER.get().hwnd == hwnd {
+                        apply_frame(hwnd);
+                    }
+                    return result;
+                }
                 WM_NCHITTEST => {
                     let hit = DefSubclassProc(hwnd, msg, w, l);
                     if hit != HTCLIENT as LRESULT {
@@ -245,8 +353,9 @@ mod native {
                 WM_TIMER if w == PAINT_TIMER => {
                     if state.paint_queued {
                         state.clear_timer();
+                        let pending = state.moving && state.defer_paint(Instant::now());
                         OWNER.set(state);
-                        if state.moving {
+                        if state.moving && !pending {
                             RedrawWindow(hwnd, ptr::null(), ptr::null_mut(), RDW_INTERNALPAINT);
                         }
                     }
@@ -259,17 +368,28 @@ mod native {
                     RemoveWindowSubclass(hwnd, Some(procedure), id);
                 }
                 WM_PAINT if state.moving => {
-                    // winit sends RDW_INTERNALPAINT on Moved even if there is
-                    // no damage. Reuse the last frame for redundant updates.
-                    // An actual damaged region must always paint immediately.
-                    let invalid = GetUpdateRect(hwnd, ptr::null_mut(), 0) != 0;
-                    let now = Instant::now();
-                    if state.coalesce_paint(now, invalid) && state.defer_paint(now) {
+                    // Only a damage-free repaint requested by the app can wait.
+                    // Never validate or suppress a real dirty region.
+                    if GetUpdateRect(hwnd, ptr::null_mut(), 0) != 0 {
+                        state.damaged = state.damaged.saturating_add(1);
+                    } else if state.defer_paint(Instant::now()) {
+                        state.deferred = state.deferred.saturating_add(1);
                         OWNER.set(state);
                         return 0;
                     }
+                    let started = Instant::now();
+                    state.last_frame = Some(started);
                     state.clear_timer();
                     OWNER.set(state);
+                    let result = DefSubclassProc(hwnd, msg, w, l);
+                    // Painting can dispatch more messages. Never overwrite a
+                    // new layout, a nested paint or an exit from the move loop.
+                    let mut latest = OWNER.get();
+                    if latest.hwnd == hwnd && latest.last_frame == Some(started) {
+                        latest.record_paint(started.elapsed());
+                        OWNER.set(latest);
+                    }
+                    return result;
                 }
                 WM_ENTERSIZEMOVE | WM_MOVING | WM_SIZING | WM_SIZE | WM_DPICHANGED
                 | WM_EXITSIZEMOVE | WM_CANCELMODE => {
@@ -303,22 +423,71 @@ mod native {
             },
         };
         #[test]
-        fn redundant_paints_wait_for_a_slot_but_real_damage_never_waits() {
+        fn long_gestures_keep_playback_feedback_and_short_gestures_resume_early() {
+            let mut state = State::EMPTY;
+            state.event(WM_ENTERSIZEMOVE);
+            state.event(WM_MOVING);
+            let start = state.last_motion.unwrap();
+            let mut paints = 0;
+            for ms in 0..1000 {
+                let now = start + Duration::from_millis(ms);
+                state.last_motion = Some(now);
+                if state.frame_delay(now).is_zero() {
+                    paints += 1;
+                    state.last_frame = Some(now);
+                }
+            }
+            assert_eq!(paints, 62);
+            assert!(
+                state
+                    .frame_delay(start + Duration::from_millis(1000) + SETTLE)
+                    .is_zero()
+            );
+        }
+
+        #[test]
+        fn expensive_paints_change_the_budget_but_never_delay_a_real_pause() {
+            let mut state = State::EMPTY;
+            state.event(WM_ENTERSIZEMOVE);
+            state.event(WM_MOVING);
+            assert_eq!(state.frame_interval(), MIN_INTERVAL);
+            state.record_paint(Duration::from_millis(10));
+            assert_eq!(state.frame_interval(), Duration::from_millis(30));
+            state.record_paint(Duration::from_millis(100));
+            assert_eq!(state.frame_interval(), MAX_INTERVAL);
+            let now = state.last_motion.unwrap();
+            assert_eq!(state.frame_delay(now), SETTLE);
+            assert_eq!(state.frame_delay(now + SETTLE), Duration::ZERO);
+            for _ in 0..12 {
+                state.record_paint(Duration::from_millis(1));
+            }
+            assert_eq!(state.frame_interval(), MIN_INTERVAL);
+            state.record_paint(Duration::from_millis(25));
+            state.event(WM_EXITSIZEMOVE);
+            state.event(WM_ENTERSIZEMOVE);
+            assert_eq!(state.frame_interval(), MIN_INTERVAL);
+        }
+
+        #[test]
+        fn paint_waits_only_during_uninterrupted_translation() {
             let mut state = State::EMPTY;
             let now = Instant::now();
             state.event(WM_MOVING);
             assert!(!state.moving);
             state.event(WM_ENTERSIZEMOVE);
-            state.event(WM_MOVING);
-            let mut paints = 0;
             for ms in 0..1000 {
-                if !state.coalesce_paint(now + Duration::from_millis(ms), false) {
-                    paints += 1;
-                }
+                state.event(WM_MOVING);
+                let at = now + Duration::from_millis(ms);
+                state.last_motion = Some(at);
+                assert_eq!(state.quiet_delay(at), SETTLE);
+                assert!(state.quiet_delay(at + Duration::from_millis(16)) > Duration::ZERO);
             }
-            assert_eq!(paints, 31);
-            assert!(state.coalesce_paint(now + Duration::from_millis(1000), false));
-            assert!(!state.coalesce_paint(now + Duration::from_millis(1001), true));
+            assert_eq!(state.moves, 1000);
+            assert!(
+                state
+                    .quiet_delay(now + Duration::from_millis(999) + SETTLE)
+                    .is_zero()
+            );
             for msg in [
                 WM_SIZING,
                 WM_SIZE,
@@ -330,7 +499,7 @@ mod native {
                 state.event(WM_MOVING);
                 state.event(msg);
                 assert!(!state.moving);
-                assert!(!state.coalesce_paint(now, false));
+                assert!(state.quiet_delay(now).is_zero());
             }
         }
 
@@ -420,26 +589,38 @@ mod native {
                     SendMessageW(hwnd, WM_PAINT, 0, 0);
                 }
                 let delivered = PAINTS.get();
-                assert!((1..512).contains(&delivered));
+                assert!(delivered < 512);
+                assert!(OWNER.get().deferred > 0);
                 eprintln!("hidden window received 512 internal paints, forwarded {delivered}");
                 // Guarantee a suppressed last frame even under a slow CI VM.
                 let defer = || {
                     let mut state = OWNER.get();
-                    state.last_paint = Some(Instant::now() + FRAME);
+                    state.clear_timer();
+                    state.last_motion = Some(Instant::now());
+                    state.last_frame = state.last_motion;
                     OWNER.set(state);
                     SendMessageW(hwnd, WM_PAINT, 0, 0);
                     assert!(OWNER.get().paint_queued);
                 };
                 defer();
+                // An early/stale WM_TIMER may be queued before KillTimer.
+                // Dispatch until the quiet deadline, including any re-arm.
+                SendMessageW(hwnd, WM_TIMER, PAINT_TIMER, 0);
                 let start = Instant::now();
                 let mut msg = MSG::default();
-                while PeekMessageW(&mut msg, hwnd, WM_TIMER, WM_TIMER, PM_REMOVE) == 0 {
+                while OWNER.get().paint_queued {
                     assert!(start.elapsed() < Duration::from_secs(2));
-                    std::thread::sleep(Duration::from_millis(1));
+                    if PeekMessageW(&mut msg, hwnd, WM_TIMER, WM_TIMER, PM_REMOVE) == 0 {
+                        std::thread::sleep(Duration::from_millis(1));
+                    } else {
+                        assert_eq!(msg.wParam, PAINT_TIMER);
+                        DispatchMessageW(&msg);
+                    }
                 }
-                assert_eq!(msg.wParam, PAINT_TIMER);
-                DispatchMessageW(&msg);
-                assert!(!OWNER.get().paint_queued);
+                assert!(OWNER.get().frame_delay(Instant::now()).is_zero());
+                let before = PAINTS.get();
+                SendMessageW(hwnd, WM_PAINT, 0, 0);
+                assert_eq!(PAINTS.get(), before + 1);
                 defer();
                 SendMessageW(hwnd, WM_EXITSIZEMOVE, 0, 0);
                 assert!(!moving() && !OWNER.get().paint_queued);

@@ -225,13 +225,14 @@ impl App {
         };
         let mut player =
             Self::with_state(ctx, visuals::Visuals::from_state(cc), lib, &args, capture);
+        // Exercise the real frame and hit testing in window diagnostics too.
+        // The diagnostic process still never restores an account or output.
+        #[cfg(windows)]
+        window_drag::attach(cc);
         if player.capture.is_none() {
             player.engine.refresh_outputs();
             #[cfg(windows)]
-            {
-                window_drag::attach(cc);
-                player.account.restore_saved(ctx);
-            }
+            player.account.restore_saved(ctx);
         }
         player
     }
@@ -526,15 +527,15 @@ impl App {
     fn say(&mut self, s: impl Into<String>) {
         self.notice = Some((Instant::now(), s.into()));
     }
-    fn track(&self) -> Track {
-        if let Some(t) = &self.deck.track {
-            return t.clone();
-        }
-        self.remote
+    fn selected_track(&self) -> Option<&Track> {
+        self.deck
+            .track
             .as_ref()
-            .map(|r| r.0.clone())
-            .or_else(|| self.current.and_then(|i| self.lib.tracks.get(i).cloned()))
-            .unwrap_or_default()
+            .or_else(|| self.remote.as_ref().map(|r| &r.0))
+            .or_else(|| self.current.and_then(|i| self.lib.tracks.get(i)))
+    }
+    fn track(&self) -> Track {
+        self.selected_track().cloned().unwrap_or_default()
     }
     fn preferences(&self) -> serde_json::Value {
         let queue: Vec<_> = self
@@ -904,7 +905,7 @@ impl App {
     }
     fn cadence(&self, ctx: &Context) -> pacing::Cadence {
         if window_drag::moving() {
-            return pacing::Cadence::After(Duration::from_millis(34));
+            return pacing::Cadence::After(Duration::from_millis(16));
         }
         ctx.input(|i| {
             pacing::State {
@@ -1159,6 +1160,8 @@ impl App {
             self.scene_fps,
             self.pure,
         );
+        #[cfg(windows)]
+        let report = format!("{report}\n{}", window_drag::paint_report());
         let report = if crate::qq_catalog_port::enabled() {
             let (lists, songs, search) = self.qq.sample_counts();
             format!("{report}\ncatalog=stdio playlists={lists} songs={songs} search={search}")
@@ -1210,6 +1213,9 @@ impl eframe::App for App {
         CentralPanel::default()
             .frame(Frame::NONE.fill(BASE))
             .show(ctx, |ui| {
+                if self.reduced {
+                    ui.style_mut().animation_time = 0.;
+                }
                 let r = ui.max_rect();
                 let amount = self.reveal.advance(
                     self.deep,

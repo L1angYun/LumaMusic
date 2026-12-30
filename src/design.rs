@@ -32,11 +32,12 @@ fn player_fonts(dirs: &[PathBuf]) -> FontDefinitions {
     let fallback = defs.families[&FontFamily::Proportional].clone();
     let mut load = |files: &[&'static str]| {
         files.iter().find_map(|&file| {
-            let data = dirs
-                .iter()
-                .find_map(|dir| std::fs::read(dir.join(file)).ok())?;
-            defs.font_data
-                .insert(file.into(), Arc::new(FontData::from_owned(data)));
+            let data = dirs.iter().find_map(|dir| {
+                let bytes = std::fs::read(dir.join(file)).ok()?;
+                let face = typography::font_from_bytes(bytes, 0)?;
+                typography::font_has_glyph(&face, '歌').then_some(face)
+            })?;
+            defs.font_data.insert(file.into(), Arc::new(data));
             Some(file)
         })
     };
@@ -126,13 +127,28 @@ pub fn font(size: f32, w: u8) -> FontId {
 }
 
 /// Keep measurement, ellipsis placement and painting on the same shaped text.
-struct LabelLayout {
+pub(crate) struct LabelLayout {
     galley: Arc<Galley>,
     platform_offset: Option<Vec2>,
 }
 
 impl LabelLayout {
-    fn single_line(ui: &Ui, s: &str, size: f32, w: u8, color: Color32, max: f32) -> Self {
+    pub(crate) fn width(&self) -> f32 {
+        self.galley.size().x.min(self.galley.job.wrap.max_width)
+    }
+
+    pub(crate) fn elided(&self) -> bool {
+        self.galley.elided
+    }
+
+    pub(crate) fn single_line(
+        ui: &Ui,
+        s: &str,
+        size: f32,
+        w: u8,
+        color: Color32,
+        max: f32,
+    ) -> Self {
         let text = if s.contains(['\n', '\r']) {
             Cow::Owned(s.replace(['\n', '\r'], " "))
         } else {
@@ -179,26 +195,25 @@ impl LabelLayout {
         }
     }
 
-    fn paint(self, ui: &Ui, at: Pos2, align: Align2, color: Color32) {
+    pub(crate) fn paint(self, ui: &Ui, at: Pos2, align: Align2, color: Color32) {
         let origin = align.anchor_size(at, self.galley.size()).min;
         let max = self.galley.job.wrap.max_width;
         // egui keeps an ellipsis even when the slot is narrower than one
         // glyph. Only split the draw batch for runs near the horizontal limit.
         let clipped;
-        let painter =
-            if self.galley.elided || self.galley.size().x + 1. / ui.pixels_per_point() >= max {
-                let bounds = align.anchor_size(at, vec2(max, 0.));
-                let mut clip = ui.clip_rect();
-                clip.min.x = clip.min.x.max(bounds.left());
-                clip.max.x = clip.max.x.min(bounds.right());
-                if !clip.is_positive() {
-                    return;
-                }
-                clipped = ui.painter_at(clip);
-                &clipped
-            } else {
-                ui.painter()
-            };
+        let painter = if self.elided() || self.galley.size().x + 1. / ui.pixels_per_point() >= max {
+            let bounds = align.anchor_size(at, vec2(max, 0.));
+            let mut clip = ui.clip_rect();
+            clip.min.x = clip.min.x.max(bounds.left());
+            clip.max.x = clip.max.x.min(bounds.right());
+            if !clip.is_positive() {
+                return;
+            }
+            clipped = ui.painter_at(clip);
+            &clipped
+        } else {
+            ui.painter()
+        };
         self.paint_at(painter, origin, color);
     }
 
@@ -209,6 +224,56 @@ impl LabelLayout {
             painter.galley(origin, self.galley, color);
         }
     }
+}
+
+/// A short qualifier often distinguishes recordings that share the same
+/// title and cover. Keep it intact, with an ellipsis on the title itself.
+fn split_recording(title: &str) -> Option<(&str, &str)> {
+    let title = title.trim_end();
+    let open = match title.chars().next_back()? {
+        ')' => '(',
+        '）' => '（',
+        ']' => '[',
+        '】' => '【',
+        _ => return None,
+    };
+    let (head, tail) = title.split_at(title.rfind(open)?);
+    let head = head.trim_end();
+    (!head.is_empty() && (3..=28).contains(&tail.chars().take(29).count())).then_some((head, tail))
+}
+
+/// Returns the painted width and whether a full-title tooltip is useful.
+pub(crate) fn recording_title(
+    ui: &Ui,
+    at: Pos2,
+    text: &str,
+    size: f32,
+    weight: u8,
+    color: Color32,
+    width: f32,
+) -> (f32, bool) {
+    if width < 3. || text.is_empty() {
+        return (0., !text.is_empty());
+    }
+    let make = |s: &str, w| LabelLayout::single_line(ui, s, size, weight, color, w);
+    let full = make(text, width);
+    let elided = full.elided();
+    if elided && let Some((head, tail)) = split_recording(text) {
+        let gap = size * 0.24;
+        let suffix = make(tail, (width - gap - size * 3.).max(0.));
+        let budget = width - suffix.width() - gap;
+        if !suffix.elided() && budget >= size * 3. {
+            let prefix = make(head, budget);
+            let dx = prefix.width() + gap;
+            let used = dx + suffix.width();
+            prefix.paint(ui, at, Align2::LEFT_CENTER, color);
+            suffix.paint(ui, at + vec2(dx, 0.), Align2::LEFT_CENTER, color);
+            return (used, true);
+        }
+    }
+    let used = full.width();
+    full.paint(ui, at, Align2::LEFT_CENTER, color);
+    (used, elided)
 }
 
 pub fn two_line_title(ui: &Ui, r: Rect, s: &str, color: Color32) {
@@ -279,6 +344,10 @@ pub fn icon(ui: &mut Ui, x: f32, y: f32, sz: f32, ico: S, tint: Color32, tip: &s
     if hover {
         ui.painter().rect_filled(r, side / 2., pale(22));
     }
+    if resp.has_focus() {
+        ui.painter()
+            .rect_stroke(r, side / 2., Stroke::new(1.5_f32, ACC), StrokeKind::Inside);
+    }
     draw(
         ui,
         x,
@@ -309,13 +378,26 @@ pub fn pill_response(ui: &mut Ui, r: Rect, ico: Option<S>, s: &str, bright: bool
         (false, true) => pale(43),
         _ => pale(23),
     };
-    ui.painter().rect_filled(r, r.height() / 2., bg);
+    let surface = if resp.is_pointer_button_down_on() {
+        r.shrink(1.)
+    } else {
+        r
+    };
+    ui.painter().rect_filled(surface, surface.height() / 2., bg);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            r.expand(2.),
+            r.height() / 2. + 2.,
+            Stroke::new(1.5_f32, ACC),
+            StrokeKind::Outside,
+        );
+    }
     let mut c = r.center();
     let max = r.width() - if ico.is_some() { 33. } else { 8. };
     if max >= 3. && ui.is_visible() {
         let line = LabelLayout::single_line(ui, s, 14., 1, tint, max);
         if let Some(i) = ico {
-            let offset = line.galley.size().x.min(max) * 0.5;
+            let offset = line.width() * 0.5;
             draw(ui, c.x - offset - 4., c.y, 17., i, tint);
             c.x += 11.;
         }
@@ -376,6 +458,50 @@ pub fn brand(ui: &Ui, c: Pos2) {
             .rect_filled(center(x, c.y, 3.8, height), 2., col);
     }
 }
+/// One source of truth for both the dock and immersive rails. Pointer
+/// movement previews a target. A keyboard adjustment commits immediately.
+pub(crate) fn rail_input(ui: &Ui, resp: &Response, value: f32, volume: bool) -> Option<f32> {
+    let label = if volume { "音量" } else { "播放进度" };
+    resp.widget_info(|| WidgetInfo::slider(resp.enabled(), f64::from(value * 100.), label));
+    if !resp.enabled() {
+        return None;
+    }
+    if (resp.dragged() || resp.drag_stopped() || resp.clicked())
+        && let Some(p) = resp.interact_pointer_pos()
+    {
+        return Some(((p.x - resp.rect.left()) / resp.rect.width().max(1.)).clamp(0., 1.));
+    }
+    if !resp.has_focus() {
+        return None;
+    }
+    ui.memory_mut(|m| {
+        m.set_focus_lock_filter(
+            resp.id,
+            EventFilter {
+                horizontal_arrows: true,
+                vertical_arrows: true,
+                ..Default::default()
+            },
+        )
+    });
+    ui.input_mut(|i| {
+        let mut key = |k| i.consume_key(Modifiers::NONE, k);
+        let step = if volume { 0.05 } else { 0.01 };
+        let next = if key(Key::ArrowLeft) || key(Key::ArrowDown) {
+            value - step
+        } else if key(Key::ArrowRight) || key(Key::ArrowUp) {
+            value + step
+        } else if key(Key::Home) {
+            0.
+        } else if key(Key::End) {
+            1.
+        } else {
+            return None;
+        };
+        Some(next.clamp(0., 1.))
+    })
+}
+
 pub fn slider(
     ui: &mut Ui,
     r: Rect,
@@ -388,18 +514,15 @@ pub fn slider(
     let resp = ui
         .interact(r, ui.make_persistent_id(id), Sense::click_and_drag())
         .on_hover_cursor(CursorIcon::PointingHand);
-    let h = ui
-        .ctx()
-        .animate_bool(resp.id.with("on"), resp.hovered() || resp.dragged());
-    let active = resp.dragged() || resp.clicked() || resp.drag_stopped();
-    let t = if active {
-        resp.interact_pointer_pos()
-            .map(|p| (p.x - r.left()) / r.width())
-            .unwrap_or(value)
+    let hot = resp.hovered() || resp.dragged() || resp.has_focus();
+    let h = if ui.style().animation_time <= 0. {
+        f32::from(hot)
     } else {
-        value
-    }
-    .clamp(0., 1.);
+        ui.ctx()
+            .animate_bool_with_time(resp.id.with("on"), hot, 0.14)
+    };
+    let update = rail_input(ui, &resp, value, id == "vol");
+    let t = update.unwrap_or(value).clamp(0., 1.);
     let bar = center(r.center().x, r.center().y, r.width(), base + 3. * h);
     ui.painter().rect_filled(bar, 6., pale(51));
     let end = r.left() + r.width() * t;
@@ -414,12 +537,124 @@ pub fn slider(
         ui.painter()
             .circle_filled(pos2(end, bar.center().y), 5. * h, WHITE);
     }
-    (active && (!commit || !resp.dragged())).then_some(t)
+    update.filter(|_| !commit || !resp.dragged() || resp.drag_stopped())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_short_recording_qualifier_survives_truncation() {
+        assert_eq!(
+            split_recording("Bridge (Live) "),
+            Some(("Bridge", "(Live)"))
+        );
+        assert_eq!(
+            split_recording("桥（和声伴奏）"),
+            Some(("桥", "（和声伴奏）"))
+        );
+        assert_eq!(split_recording("桥【现场】"), Some(("桥", "【现场】")));
+        for bare in ["[Intro]", "A name", "No [ending", "Empty ()"] {
+            assert_eq!(split_recording(bare), None);
+        }
+        let ctx = Context::default();
+        setup(&ctx);
+        let mut results = vec![];
+        let output = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                for (i, (text, width)) in [
+                    ("A walk across the entire city (Live)", 160.),
+                    ("A walk across the entire city [Edit]", 160.),
+                    ("A walk across the entire city [Edit]", 38.),
+                    ("City (Live)", 190.),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let (painted, cut) = recording_title(
+                        ui,
+                        pos2(5., 24. + 32. * i as f32),
+                        text,
+                        15.,
+                        1,
+                        FG,
+                        width,
+                    );
+                    assert!(painted <= width + 0.01);
+                    results.push(cut);
+                }
+            });
+        });
+        let drawn = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) => Some((t.galley.text(), t.galley.elided)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(results, [true, true, true, false]);
+        assert_eq!(drawn.len(), 6);
+        assert_eq!(drawn[1], ("(Live)", false));
+        assert_eq!(drawn[3], ("[Edit]", false));
+        assert!(drawn[0].1 && drawn[2].1 && drawn[4].1);
+        assert_eq!(drawn[5], ("City (Live)", false));
+    }
+
+    #[test]
+    fn rail_keys_apply_to_only_the_focused_enabled_control() {
+        let ctx = Context::default();
+        let run = |volume: bool, enabled: bool, focus: bool, key: Option<Key>| {
+            let mut result = None;
+            let events = key
+                .into_iter()
+                .map(|key| Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                })
+                .collect();
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        if !enabled {
+                            ui.disable();
+                        }
+                        let r = ui.interact(
+                            rect(10., 10., 200., 26.),
+                            Id::new("test-rail"),
+                            Sense::click_and_drag(),
+                        );
+                        if focus {
+                            r.request_focus()
+                        } else {
+                            r.surrender_focus()
+                        }
+                        result = rail_input(ui, &r, 0.5, volume);
+                    });
+                },
+            );
+            result
+        };
+        assert_eq!(run(false, true, true, None), None);
+        for (volume, key, value) in [
+            (true, Key::ArrowRight, 0.55),
+            (false, Key::ArrowDown, 0.49),
+            (false, Key::End, 1.),
+            (true, Key::Home, 0.),
+        ] {
+            assert_eq!(run(volume, true, true, Some(key)), Some(value));
+        }
+        assert_eq!(run(true, true, false, Some(Key::ArrowUp)), None);
+        assert_eq!(run(false, false, true, Some(Key::End)), None);
+    }
 
     fn check_two_line_title(init: fn(&Context)) {
         let ctx = Context::default();

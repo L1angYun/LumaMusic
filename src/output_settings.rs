@@ -1,6 +1,7 @@
 //! The audio worker owns device discovery and switching. Store a choice only
 //! after it succeeds, and keep lyric calibration tied to the physical output.
 use super::*;
+use appearance::controls_width;
 use audio::OutputStatus;
 use serde_json::{Value, json};
 
@@ -170,10 +171,6 @@ enum Action {
     Refresh,
 }
 
-fn controls_width(row: Rect) -> f32 {
-    (row.width() * 0.63).clamp(340., 464.)
-}
-
 fn device_row(ui: &mut Ui, row: Rect, status: &OutputStatus) -> Option<Action> {
     let desired = if status.switching {
         &status.requested
@@ -191,14 +188,22 @@ fn device_row(ui: &mut Ui, row: Rect, status: &OutputStatus) -> Option<Action> {
     } else if status.refreshing {
         "正在查找设备…".to_owned()
     } else if retry {
-        actual.map_or_else(
-            || "设备不可用，请重试".into(),
-            |name| format!("仍在使用 · {name}"),
-        )
+        // A scan can fail even when the original route is still selected.
+        match actual {
+            Some(name) if status.requested != status.selected => {
+                format!("切换失败，仍在使用 {name}")
+            }
+            _ => status
+                .error
+                .clone()
+                .unwrap_or_else(|| "设备不可用，请重试".into()),
+        }
     } else if let Some(name) = actual {
         format!("当前 · {name}")
+    } else if status.devices.is_empty() {
+        "未找到设备，请连接后刷新".into()
     } else {
-        "未找到默认设备".into()
+        "无默认设备，请手动选择".into()
     };
     let width = controls_width(row);
     let x = row.right() - width;
@@ -231,6 +236,7 @@ fn device_row(ui: &mut Ui, row: Rect, status: &OutputStatus) -> Option<Action> {
         picker.disable();
     }
     picker.spacing_mut().interact_size.y = 34.;
+    picker.spacing_mut().button_padding.x = 12.;
     ComboBox::from_id_salt("output-device")
         .width(combo_width)
         .height(208.)
@@ -264,24 +270,33 @@ fn device_row(ui: &mut Ui, row: Rect, status: &OutputStatus) -> Option<Action> {
     let mut actions = ui.new_child(UiBuilder::new().id_salt("output-actions").max_rect(row));
     if status.refreshing || status.switching {
         actions.disable();
+        actions.set_opacity(0.5);
     }
-    if pill(
+    if pill_response(
         &mut actions,
-        center(x + combo_width + 47., y, 78., 32.),
+        center(x + combo_width + 47., y, 78., 34.),
         Some(S::Refresh),
         "刷新",
         false,
-    ) {
+    )
+    .on_hover_text("重新查找播放设备")
+    .clicked()
+    {
         action = Some(Action::Refresh);
     }
     if retry
-        && pill(
+        && pill_response(
             &mut actions,
-            center(row.right() - 30., y, 60., 32.),
+            center(row.right() - 30., y, 60., 34.),
             None,
             "重试",
             false,
         )
+        .on_hover_text(format!(
+            "重试 · {}",
+            mode_label(status, status.requested.as_deref())
+        ))
+        .clicked()
     {
         action = Some(Action::Select(status.requested.clone()));
     }
@@ -310,6 +325,7 @@ fn offset_row(ui: &mut Ui, row: Rect, key: &str, ms: i32, enabled: bool, reduced
     }
     if !enabled {
         controls.disable();
+        controls.set_opacity(0.5);
     }
     let mut value = ms as f32;
     let track_width = width - 184.;
@@ -317,7 +333,8 @@ fn offset_row(ui: &mut Ui, row: Rect, key: &str, ms: i32, enabled: bool, reduced
         center(x + 58. + track_width / 2., y, track_width, 26.),
         miuix::Slider::new(&mut value, -(LIMIT as f32)..=LIMIT as f32)
             .width(track_width)
-            .thickness(22.)
+            .colors(appearance::slider_colors(ui))
+            .thickness(20.)
             .steps((LIMIT * 2 / STEP - 1) as u16)
             .key_points(&[0.])
             .show_key_points(true),
@@ -331,31 +348,40 @@ fn offset_row(ui: &mut Ui, row: Rect, key: &str, ms: i32, enabled: bool, reduced
     });
     slider.on_hover_text("向左提前，向右延后。每次 50 毫秒，最多 2 秒。仅影响此设备上的歌词显示。");
     let mut edited = value.round() as i32;
-    if pill(
+    if pill_response(
         &mut controls,
         center(x + 25., y, 50., 32.),
         None,
         "提前",
         false,
-    ) {
+    )
+    .on_hover_text("歌词提前 50 毫秒")
+    .clicked()
+    {
         edited -= STEP;
     }
-    if pill(
+    if pill_response(
         &mut controls,
         center(row.right() - 93., y, 50., 32.),
         None,
         "延后",
         false,
-    ) {
+    )
+    .on_hover_text("歌词延后 50 毫秒")
+    .clicked()
+    {
         edited += STEP;
     }
-    if pill(
+    if pill_response(
         &mut controls,
         center(row.right() - 30., y, 60., 32.),
         None,
         "重置",
         false,
-    ) {
+    )
+    .on_hover_text("仅将此设备的歌词时间补偿恢复为 0")
+    .clicked()
+    {
         edited = 0;
     }
     let edited = quantize(i64::from(edited));

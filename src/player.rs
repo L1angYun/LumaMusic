@@ -1,4 +1,103 @@
 use super::*;
+
+pub(super) const CYCLE_NAMES: [&str; 4] = ["列表循环", "单曲循环", "随机播放", "顺序播放"];
+
+/// Keep transport centered on the window while leaving the quality selector
+/// and the favorite button outside the seek target, even at 884 logical points.
+struct DockLayout {
+    cover: Rect,
+    controls: Pos2,
+    timeline: Rect,
+    volume: Rect,
+    quality: Option<Rect>,
+}
+
+impl DockLayout {
+    fn new(face: Rect, selected: bool, qq: bool) -> Self {
+        let c = face.center();
+        let cover = center(face.left() + 42., c.y, 56., 56.);
+        let volume_width = (96. + (face.width() - 860.) * 0.12).clamp(96., 120.);
+        let volume = rect(
+            face.right() - 88. - volume_width,
+            c.y - 13.,
+            volume_width,
+            26.,
+        );
+        let quality = qq.then(|| rect(volume.left() - 94., c.y - 15., 78., 30.));
+        let limit = quality.unwrap_or(volume).left() - 15. - c.x;
+        let half = (face.width() * 0.19).min(254.).min(limit).max(1.);
+        Self {
+            cover,
+            controls: c - vec2(0., if selected { 13. } else { 0. }),
+            timeline: center(c.x, face.bottom() - 17., half * 2., 22.),
+            volume,
+            quality,
+        }
+    }
+
+    fn text_x(&self) -> f32 {
+        self.cover.right() + 13.
+    }
+
+    fn text_width(&self, favorite: bool) -> f32 {
+        let end = self.timeline.left() - 16. - if favorite { 38. } else { 0. };
+        (end - self.text_x()).clamp(1., 340.)
+    }
+
+    fn seek_bar(&self, duration: f32) -> Rect {
+        // Allocate both clocks from the duration, so the rail stays put at 9:59.
+        let reserve = if duration < 600. {
+            40.
+        } else if duration < 6000. {
+            48.
+        } else {
+            58.
+        };
+        self.timeline.shrink2(vec2(reserve, 0.))
+    }
+}
+
+/// Lay out each line once and place the heart after the painted title.
+fn track_labels(
+    ui: &Ui,
+    response: &Response,
+    area: Rect,
+    title: &str,
+    subtitle: &str,
+    title_color: Color32,
+    subtitle_color: Color32,
+) -> Pos2 {
+    let width = area.width();
+    let y = area.center().y;
+    let top = pos2(area.left(), if subtitle.is_empty() { y } else { y - 10.5 });
+    let (used, elided) = recording_title(ui, top, title, 15.5, 1, title_color, width);
+    let end = top + vec2(used, 0.);
+    let hover = response.hover_pos().filter(|p| area.contains(*p));
+    if elided && hover.is_some_and(|p| subtitle.is_empty() || p.y <= y) {
+        response.clone().on_hover_text(title);
+    }
+    if !subtitle.is_empty() {
+        let sub = LabelLayout::single_line(ui, subtitle, 13., 0, subtitle_color, width);
+        if sub.elided() && hover.is_some_and(|p| p.y > y) {
+            response.clone().on_hover_text(subtitle);
+        }
+        sub.paint(
+            ui,
+            pos2(area.left(), y + 11.5),
+            Align2::LEFT_CENTER,
+            subtitle_color,
+        );
+    }
+    end
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueueAction {
+    Play,
+    Toggle,
+    Remove,
+}
+
 impl App {
     pub(super) fn position(&self) -> f32 {
         if self.loaded {
@@ -9,7 +108,11 @@ impl App {
     }
     pub(super) fn duration(&self) -> f32 {
         let d = self.engine.duration();
-        if d > 0. { d } else { self.track().duration }
+        if d > 0. {
+            d
+        } else {
+            self.selected_track().map_or(0., |t| t.duration)
+        }
     }
     pub(super) fn start_at(&mut self, slot: usize, queue: Vec<usize>) {
         let Some(&i) = queue.get(slot) else { return };
@@ -219,20 +322,40 @@ impl App {
             self.say("当前为个人服务器曲目")
         }
     }
+    pub(super) fn advance_cycle(&mut self) {
+        self.cycle_mode = (self.cycle_mode + 1) % 4;
+        let slot = self.queue_slot();
+        self.back.clear();
+        self.back.slot = slot;
+        self.dirty = true;
+        self.say(CYCLE_NAMES[self.cycle_mode as usize]);
+    }
     pub(super) fn cycle(&mut self, ui: &mut Ui, x: f32, y: f32) {
-        let i = self.cycle_mode as usize;
-        let name = ["列表循环", "单曲循环", "随机播放", "顺序播放"][i];
-        let ico = [S::Refresh, S::Refresh, S::SwapVertical, S::OrderedList][i];
-        if icon(ui, x, y, 19., ico, if i == 0 { DIM } else { ACC }, name) {
-            self.cycle_mode = (self.cycle_mode + 1) % 4;
-            let slot = self.queue_slot();
-            self.back.clear();
-            self.back.slot = slot;
-            self.dirty = true;
-            self.say(["列表循环", "单曲循环", "随机播放", "顺序播放"][self.cycle_mode as usize]);
+        let mode = self.cycle_mode as usize;
+        let name = CYCLE_NAMES[mode];
+        let control = hit(ui, center(x, y, 32., 32.), "dock-cycle");
+        let hot = control.hovered() || control.has_focus();
+        let pressed = control.is_pointer_button_down_on();
+        if hot || pressed {
+            ui.painter()
+                .circle_filled(pos2(x, y), 16., pale(if pressed { 35 } else { 20 }));
         }
-        if i == 1 {
-            txt(ui, pos2(x, y), Align2::CENTER_CENTER, "1", 9., 2, ACC, 10.);
+        if control.has_focus() {
+            ui.painter()
+                .circle_stroke(pos2(x, y), 16., Stroke::new(1.25_f32, ACC));
+        }
+        let tint = if mode != 0 {
+            ACC
+        } else if hot {
+            FG
+        } else {
+            DIM
+        };
+        let scale = if pressed && !self.reduced { 0.68 } else { 0.74 };
+        super::immersive::cycle_icon(ui, pos2(x, y), scale, mode, tint);
+        control.widget_info(|| WidgetInfo::labeled(WidgetType::Button, control.enabled(), name));
+        if control.on_hover_text(name).clicked() {
+            self.advance_cycle();
         }
     }
     pub(super) fn set_volume(&mut self, v: f32) {
@@ -248,46 +371,21 @@ impl App {
             self.set_volume(self.previous)
         }
     }
-    pub(super) fn volume(&mut self, ui: &mut Ui, r: Rect, deep: bool) {
+    fn dock_volume(&mut self, ui: &mut Ui, r: Rect) {
         let y = r.center().y;
-        let col = if deep { pale(177) } else { DIM };
-        let left = if self.volume == 0. {
+        let icon_id = if self.volume == 0. {
             S::VolumeOff
-        } else if deep || self.volume < 0.45 {
+        } else if self.volume < 0.45 {
             S::VolumeLow
         } else {
             S::VolumeHigh
         };
-        if icon(
-            ui,
-            r.left() + 10.,
-            y,
-            if deep { 16. } else { 19. },
-            left,
-            col,
-            "静音 / 恢复",
-        ) {
-            self.mute()
+        if icon(ui, r.left() + 10., y, 19., icon_id, DIM, "静音 / 恢复") {
+            self.mute();
         }
-        if deep && icon(ui, r.right() - 10., y, 20., S::VolumeHigh, col, "最大音量") {
-            self.set_volume(1.)
-        }
-        let track = rect(
-            r.left() + 32.,
-            y - 11.,
-            r.width() - if deep { 64. } else { 34. },
-            22.,
-        );
-        if let Some(v) = slider(
-            ui,
-            track,
-            "vol",
-            self.volume,
-            if deep { pale(183) } else { FG },
-            if deep { 5. } else { 3. },
-            false,
-        ) {
-            self.set_volume(v)
+        let track = rect(r.left() + 32., y - 12., r.width() - 34., 24.);
+        if let Some(v) = slider(ui, track, "vol", self.volume, FG, 3., false) {
+            self.set_volume(v);
         }
     }
     pub(super) fn fullscreen(&mut self, ctx: &Context) {
@@ -420,14 +518,24 @@ impl App {
         use crate::timer::Sleep;
         let x = r.left();
         let y = r.top();
-        let r_timer = center(r.right() - 92., y + 23., 102., 32.);
+        // The QQ header includes a longer title and a count. In the narrow
+        // immersive panel, keep the full timer text and drop only the symbol.
+        let compact = self.deck.active() && r.width() < 334.;
+        let timer_width = if compact {
+            64.
+        } else if self.timer == Sleep::AfterTrack {
+            98.
+        } else {
+            86.
+        };
+        let r_timer = rect(r.right() - 42. - timer_width, y + 7., timer_width, 32.);
         if !self.deck.active() {
             label(ui, x + 5., y + 22., "播放队列", 20., 2, FG, 90.);
             label(
                 ui,
                 x + 96.,
                 y + 23.,
-                self.queue.len().to_string(),
+                format!("{} 首", self.queue.len()),
                 14.,
                 1,
                 DIM,
@@ -458,33 +566,51 @@ impl App {
         } else {
             DIM
         };
+        let pressed = resp.is_pointer_button_down_on();
         let fill = if active {
-            ACC.gamma_multiply(if hover { 0.20 } else { 0.12 })
+            ACC.gamma_multiply(if pressed {
+                0.28
+            } else if hover {
+                0.2
+            } else {
+                0.12
+            })
         } else {
-            pale(if hover { 23 } else { 11 })
+            pale(if pressed {
+                33
+            } else if hover {
+                23
+            } else {
+                13
+            })
         };
-        if self.glass {
-            crate::glass::surface(ui, r_timer, 16., fill, if self.reduced { 0. } else { 0.21 });
-        } else {
-            ui.painter().rect_filled(r_timer, 16., fill);
+        ui.painter().rect_filled(r_timer, 16., fill);
+        if resp.has_focus() {
+            ui.painter()
+                .rect_stroke(r_timer, 16., Stroke::new(1.25_f32, ACC), StrokeKind::Inside);
         }
-        let timer_x = r_timer.left()
-            + match self.timer {
-                Sleep::Off => 34.,
-                Sleep::AfterTrack => 21.,
-                Sleep::At(_) => 28.,
-            };
-        draw(ui, timer_x, r_timer.center().y, 17., S::Timer, color);
-        label(
+        let time = LabelLayout::single_line(
             ui,
-            timer_x + 16.,
-            r_timer.center().y,
-            status,
+            &status,
             13.,
             1,
             color,
-            r_timer.right() - timer_x - 22.,
+            r_timer.width() - if compact { 8. } else { 32. },
         );
+        let mut at = r_timer.center();
+        if !compact {
+            draw(
+                ui,
+                at.x - time.width() * 0.5 - 3.,
+                at.y,
+                16.,
+                S::Timer,
+                color,
+            );
+            at.x += 11.;
+        }
+        time.paint(ui, at, Align2::CENTER_CENTER, color);
+        resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, resp.enabled(), "定时停止"));
         Popup::menu(&resp)
             .align(RectAlign::BOTTOM_END)
             .width(150.)
@@ -511,9 +637,11 @@ impl App {
         }
         let list = rect(x, y + 54., r.width(), r.height() - 58.);
         if self.queue.is_empty() {
+            let c = list.center();
+            draw(ui, c.x, c.y - 15., 29., S::Playlist, QUIET);
             txt(
                 ui,
-                list.center(),
+                c + vec2(0., 18.),
                 Align2::CENTER_CENTER,
                 "队列为空",
                 15.,
@@ -523,87 +651,51 @@ impl App {
             );
             return;
         }
+        const ROW: f32 = 56.;
+        const GAP: f32 = 2.;
         let current_slot = self.queue_slot();
         ui.scope_builder(UiBuilder::new().max_rect(list), |ui| {
-            ui.set_clip_rect(list);
-            ui.spacing_mut().item_spacing.y = 2.;
-            ScrollArea::vertical().id_salt("queue").show_rows(
-                ui,
-                56.,
-                self.queue.len(),
-                |ui, range| {
-                    for n in range {
-                        let i = self.queue[n];
-                        let (r, _) =
-                            ui.allocate_exact_size(vec2(list.width() - 8., 56.), Sense::hover());
-                        let Some(t) = self.queue_track(i) else {
-                            continue;
-                        };
-                        let y = r.center().y;
-                        let resp = hit(ui, rect(x, y - 27., r.width() - 40., 54.), ("jump", n));
-                        let on = Some(n) == current_slot;
-                        if on {
-                            ui.painter().rect(
-                                r,
-                                12.,
-                                ACC.gamma_multiply(if resp.hovered() { 0.17 } else { 0.12 }),
-                                Stroke::new(1_f32, ACC.gamma_multiply(0.16)),
-                                StrokeKind::Inside,
-                            );
-                            draw(
-                                ui,
-                                r.right() - 18.,
-                                y,
-                                16.,
-                                if !self.engine.is_playing() {
-                                    S::PauseFill
-                                } else if self.volume == 0. {
-                                    S::VolumeOff
-                                } else {
-                                    S::VolumeLow
-                                },
-                                ACC,
-                            );
-                        } else if resp.hovered() || resp.has_focus() {
-                            let alpha = if resp.is_pointer_button_down_on() {
-                                24
-                            } else {
-                                14
-                            };
-                            ui.painter().rect_filled(r, 12., pale(alpha));
-                        }
-                        let thumb = rect(x + 8., y - 19., 38., 38.);
-                        if let Some(index) = i.local() {
-                            self.thumb(ui, thumb, index);
-                        } else {
-                            ui.painter().rect_filled(thumb, 7., pale(14));
-                            draw(ui, x + 27., y, 22., S::Cloud, DIM);
-                        }
-                        label(
-                            ui,
-                            x + 58.,
-                            y - 10.,
-                            t.title,
-                            15.,
-                            1,
-                            if on { ACC } else { FG },
-                            r.width() - 106.,
-                        );
-                        label(
-                            ui,
-                            x + 58.,
-                            y + 11.,
-                            t.artist,
-                            13.,
-                            0,
-                            if self.deep { pale(181) } else { DIM },
-                            r.width() - 106.,
-                        );
-                        if resp.clicked() {
+            ui.set_clip_rect(ui.clip_rect().intersect(list));
+            ui.spacing_mut().item_spacing.y = GAP;
+            let mut scroll = ScrollArea::vertical()
+                .id_salt("queue")
+                .auto_shrink([false; 2]);
+            // Reveal a newly playing occurrence once. Manual scrolling should
+            // never pull the listener back to the current row on each frame.
+            let id = ui.make_persistent_id(Id::new("queue"));
+            let key = id.with("playing");
+            let playing = current_slot.map(|n| (n, self.queue[n]));
+            let changed = ui.data_mut(|data| {
+                if data.get_temp::<Option<(usize, QueueId)>>(key) == Some(playing) {
+                    return false;
+                }
+                data.insert_temp(key, playing);
+                true
+            });
+            if changed && let Some(n) = current_slot {
+                let offset = scroll_area::State::load(ui.ctx(), id).map_or(0., |s| s.offset.y);
+                let top = n as f32 * (ROW + GAP);
+                if top < offset || top + ROW > offset + list.height() {
+                    let end = self.queue.len() as f32 * (ROW + GAP) - GAP;
+                    let middle = top - (list.height() - ROW) * 0.5;
+                    scroll = scroll.vertical_scroll_offset(middle.min(end - list.height()).max(0.));
+                }
+            }
+            scroll.show_rows(ui, ROW, self.queue.len(), |ui, range| {
+                for n in range {
+                    let (_, row) = ui.allocate_space(vec2((list.width() - 8.).max(1.), ROW));
+                    let i = self.queue[n];
+                    match self.queue_row(ui, row, n, Some(n) == current_slot) {
+                        Some(QueueAction::Play) => {
                             self.back.slot = Some(n);
-                            self.select_queue(i)
+                            self.select_queue(i);
                         }
-                        if !on && icon(ui, r.right() - 17., y, 14., S::Close, DIM, "移出队列") {
+                        Some(QueueAction::Toggle) => {
+                            // Keep the decoder position and the selected occurrence.
+                            self.toggle();
+                            ui.ctx().request_repaint();
+                        }
+                        Some(QueueAction::Remove) => {
                             self.queue.remove(n);
                             if self.server_queue.pending == Some(i) {
                                 self.sources.cancel_song();
@@ -612,221 +704,290 @@ impl App {
                             self.back.clear();
                             self.back.slot =
                                 current_slot.map(|slot| if slot > n { slot - 1 } else { slot });
+                            // Keep the listener's scroll position when a
+                            // deletion shifts the current occurrence.
+                            let playing = self.back.slot.map(|slot| (slot, self.queue[slot]));
+                            ui.data_mut(|data| data.insert_temp(key, playing));
                             self.dirty = true;
                             break;
                         }
+                        None => {}
                     }
-                },
-            );
+                }
+            });
         });
     }
 
+    fn queue_row(&mut self, ui: &mut Ui, row: Rect, n: usize, on: bool) -> Option<QueueAction> {
+        let y = row.center().y;
+        let i = self.queue[n];
+        // During a server handoff the old track can still be current. The dock
+        // owns cancellation. Don't cancel or resubmit the transfer from a row.
+        let waiting = if on {
+            self.sources.song_pending() || self.server_queue.pending.is_some()
+        } else {
+            self.server_queue.pending == Some(i) && self.back.slot.is_none_or(|slot| slot == n)
+        };
+        let playing = on && self.engine.is_playing();
+        let (action, verb) = if waiting {
+            (None, "正在缓冲")
+        } else if playing {
+            (Some(QueueAction::Toggle), "暂停")
+        } else if on {
+            let verb = if self.loaded || self.resume_at > 0. {
+                "继续播放"
+            } else {
+                "播放"
+            };
+            (Some(QueueAction::Toggle), verb)
+        } else {
+            (Some(QueueAction::Play), "播放")
+        };
+        let mut body = row;
+        if !on {
+            body.max.x -= 36.;
+        }
+        let play = if waiting {
+            ui.interact(
+                body,
+                ui.make_persistent_id(("jump", n)),
+                Sense::focusable_noninteractive(),
+            )
+        } else {
+            hit(ui, body, ("jump", n))
+        };
+        let remove = (!on).then(|| hit(ui, center(row.right() - 18., y, 32., 32.), ("remove", n)));
+        let hot = ui.rect_contains_pointer(row)
+            || play.has_focus()
+            || remove
+                .as_ref()
+                .is_some_and(|b| b.hovered() || b.has_focus());
+        let pressed = play.is_pointer_button_down_on();
+        if on || hot || pressed {
+            let fill = if on {
+                ACC.gamma_multiply(if pressed {
+                    0.23
+                } else if hot {
+                    0.17
+                } else {
+                    0.12
+                })
+            } else {
+                pale(if pressed { 26 } else { 14 })
+            };
+            ui.painter().rect_filled(row, 12., fill);
+        }
+        if play.has_focus() {
+            ui.painter()
+                .rect_stroke(row, 12., Stroke::new(1.25_f32, ACC), StrokeKind::Inside);
+        }
+
+        let thumb = rect(row.left() + 8., y - 19., 38., 38.);
+        let remote;
+        let track = if let Some(index) = i.local() {
+            if index >= self.lib.tracks.len() {
+                return None;
+            }
+            self.thumb(ui, thumb, index);
+            &self.lib.tracks[index]
+        } else {
+            remote = self.queue_track(i)?;
+            ui.painter().rect_filled(thumb, 7., pale(14));
+            draw(ui, thumb.center().x, y, 21., S::Cloud, DIM);
+            &remote
+        };
+        let hover = play.hovered() || play.has_focus();
+        if !on && (waiting || hover) {
+            ui.painter()
+                .rect_filled(thumb, 6., Color32::from_black_alpha(119));
+            if waiting {
+                draw(ui, thumb.center().x, y, 18., S::Timer, ACC);
+            } else {
+                draw(ui, thumb.center().x + 1., y, 18., S::PlayFill, FG);
+            }
+        }
+        let title = if track.title.is_empty() {
+            "未命名歌曲"
+        } else {
+            &track.title
+        };
+        let artist = if track.artist.is_empty() {
+            "未知歌手"
+        } else {
+            &track.artist
+        };
+        let duration = track.duration;
+        let timed = duration.is_finite() && duration > 0.;
+        let tail = if on || !timed {
+            41.
+        } else if duration >= 600. {
+            62.
+        } else {
+            52.
+        };
+        track_labels(
+            ui,
+            &play,
+            rect(
+                row.left() + 57.,
+                row.top(),
+                row.width() - 57. - tail,
+                row.height(),
+            ),
+            title,
+            artist,
+            if on { ACC } else { FG },
+            if self.deep { pale(181) } else { DIM },
+        );
+        play.widget_info(|| {
+            WidgetInfo::selected(
+                WidgetType::Button,
+                play.enabled() && action.is_some(),
+                on,
+                format!("{verb}，{title}，{artist}"),
+            )
+        });
+        if play
+            .hover_pos()
+            .is_some_and(|p| thumb.contains(p) || (on && p.x >= row.right() - tail))
+        {
+            play.clone().on_hover_text(verb);
+        }
+        if let Some(remove) = remove {
+            if hot {
+                let focus = remove.hovered() || remove.has_focus();
+                if focus {
+                    let tint = if remove.is_pointer_button_down_on() {
+                        38
+                    } else {
+                        22
+                    };
+                    ui.painter()
+                        .circle_filled(remove.rect.center(), 14., pale(tint));
+                }
+                draw(
+                    ui,
+                    remove.rect.center().x,
+                    y,
+                    15.,
+                    S::Close,
+                    if focus { FG } else { DIM },
+                );
+            } else if timed {
+                txt(
+                    ui,
+                    pos2(row.right() - 12., y),
+                    Align2::RIGHT_CENTER,
+                    clock_text(duration),
+                    12.5,
+                    0,
+                    DIM,
+                    tail - 16.,
+                );
+            }
+            remove.widget_info(|| {
+                WidgetInfo::labeled(
+                    WidgetType::Button,
+                    remove.enabled(),
+                    format!("移出队列，{title}"),
+                )
+            });
+            if remove.on_hover_text("移出队列").clicked() {
+                return Some(QueueAction::Remove);
+            }
+        } else {
+            let x = row.right() - 21.;
+            if waiting {
+                draw(ui, x, y, 17., S::Timer, ACC);
+            } else if !playing {
+                draw(ui, x + 1., y, 18., S::PlayFill, ACC);
+            } else if hover || pressed {
+                draw(ui, x, y, 18., S::PauseFill, ACC);
+            } else if self.volume == 0. {
+                draw(ui, x, y, 17., S::VolumeOff, ACC);
+            } else {
+                // The playing marker needs no additional audio samples or frames.
+                for (dx, height) in [(-5., 8.), (0., 14.), (5., 10.)] {
+                    ui.painter()
+                        .rect_filled(center(x + dx, y, 2.8, height), 1.4, ACC);
+                }
+            }
+        }
+        if !play.clicked() {
+            return None;
+        }
+        // A held activation key must not alternate pause and resume.
+        if on
+            && play.has_focus()
+            && ui.input(|input| {
+                input.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        Event::Key {
+                            key: Key::Enter | Key::Space,
+                            pressed: true,
+                            repeat: true,
+                            ..
+                        }
+                    )
+                })
+            })
+        {
+            return None;
+        }
+        action
+    }
+
     pub(super) fn dock(&mut self, ui: &mut Ui, r: Rect) {
-        let show_time = r.width() > 1030.;
         let r = Rect::from_min_max(r.min + vec2(12., 4.), r.max - vec2(12., 10.));
         if self.glass {
             crate::glass::surface(
                 ui,
                 r,
-                22.,
-                Color32::from_rgba_unmultiplied(38, 42, 52, 228),
-                if self.reduced { 0. } else { 0.48 },
+                23.,
+                Color32::from_rgba_unmultiplied(37, 42, 53, 224),
+                if self.reduced { 0. } else { 0.52 },
             );
         } else {
             ui.painter().rect(
                 r,
-                22.,
+                23.,
                 Color32::from_rgb(33, 36, 44),
                 Stroke::new(1_f32, pale(19)),
                 StrokeKind::Inside,
             );
         }
-        let dur = self.duration();
-        let pos = self.position();
-        // Keep the entire seek hit area above the cover and inside the rounded face.
-        let c = r.center() + vec2(0., 3.);
-        if let Some(v) = slider(
-            ui,
-            rect(r.left() + 26., r.top(), r.width() - 52., 16.),
-            "dock-progress",
-            pos / dur.max(0.01),
-            ACC,
-            2.5,
-            true,
-        ) {
-            self.seek(v * dur)
+        let selected = self.selected_track().is_some();
+        let layout = DockLayout::new(r, selected, self.deck.active());
+        self.dock_track(ui, &layout);
+        self.dock_transport(ui, layout.controls, selected || !self.queue.is_empty());
+        if selected && let Some(target) = self.dock_timeline(ui, &layout) {
+            self.seek(target);
+            ui.ctx().request_repaint();
         }
-        let t = self.track();
-        let cover = rect(r.left() + 13., c.y - 27., 54., 54.);
-        let text_x = cover.right() + 14.;
-        let w = (c.x - text_x - 180.).clamp(92., 232.);
-        let lifting = self.reveal.lift(false, cover, 11.);
-        if !lifting {
-            self.artwork(ui, cover, 11.);
-            ui.painter()
-                .rect_stroke(cover, 11., Stroke::new(1_f32, pale(25)), StrokeKind::Inside);
-        }
-        let info = hit(
-            ui,
-            rect(
-                cover.left(),
-                cover.top(),
-                text_x + w - cover.left(),
-                cover.height(),
-            ),
-            "dock-art",
-        );
-        if !lifting && (info.hovered() || info.has_focus()) {
-            ui.painter()
-                .rect_filled(cover, 11., Color32::from_black_alpha(104));
-            draw(ui, cover.center().x, c.y, 22., S::ExpandLess, FG);
-        }
-        if info.on_hover_text("打开沉浸播放").clicked() {
-            self.open_player(false);
-        }
-        let pending = self
-            .server_queue
-            .pending
-            .and_then(|id| self.queue_track(id));
-        let buffering = pending.is_some() || self.deck.pending();
-        let message;
-        let description = if let Some(next) = pending {
-            message = format!("缓冲中  ·  {}", next.title);
-            &message
-        } else if self.deck.active() {
-            message = self.deck.subtitle(&t.artist);
-            &message
-        } else {
-            &t.artist
-        };
-        let title = if t.title.is_empty() {
-            "尚未选择歌曲"
-        } else {
-            &t.title
-        };
-        let title_y = if description.is_empty() {
-            c.y
-        } else {
-            c.y - 11.
-        };
-        label(ui, text_x, title_y, title, 15.5, 1, FG, w);
-        label(
-            ui,
-            text_x,
-            c.y + 12.,
-            description,
-            13.,
-            0,
-            if buffering { ACC } else { DIM },
-            w,
-        );
-        let width = ui
-            .painter()
-            .layout_no_wrap(title.to_owned(), font(15.5, 1), FG)
-            .size()
-            .x
-            .min(w);
-        if (self.current.is_some() || self.deck.active())
-            && icon(
-                ui,
-                text_x + width + 22.,
-                title_y,
-                18.,
-                if t.favorite {
-                    S::FavoritesFill
-                } else {
-                    S::Favorites
-                },
-                if t.favorite { HEART } else { DIM },
-                "喜欢当前歌曲",
-            )
+
+        let y = r.center().y;
+        if let Some(badge) = layout.quality
+            && pill_response(ui, badge, None, self.deck.badge(), false)
+                .on_hover_text("切换播放音质")
+                .clicked()
         {
-            self.heart()
+            self.deck.options = true;
         }
-        let x = c.x;
-        let y = c.y;
-        self.cycle(ui, x - 106., y);
-        if icon(ui, x - 54., y, 23., S::SkipPreviousFill, FG, "上一首") {
-            self.step(true, false)
-        }
-        let play = hit(ui, center(x, y, 48., 48.), "dock-play");
-        let pressed = play.is_pointer_button_down_on();
-        let radius = if !self.reduced && pressed {
-            21.5
-        } else if !self.reduced && play.hovered() {
-            24.
-        } else {
-            23.
-        };
-        let fill = if pressed {
-            ACC
-        } else if play.hovered() {
-            WHITE
-        } else {
-            FG
-        };
-        ui.painter().circle_filled(c, radius, fill);
-        if play.has_focus() {
+        self.dock_volume(ui, layout.volume);
+        let lyrics = self.overlay.is_open();
+        if lyrics {
             ui.painter()
-                .circle_stroke(c, 26., Stroke::new(1.5_f32, ACC));
+                .circle_filled(pos2(r.right() - 67., y), 16., ACC.gamma_multiply(0.14));
         }
-        let playing = self.engine.is_playing();
-        draw(
-            ui,
-            x + if playing { 0. } else { 1. },
-            y,
-            24.,
-            if playing { S::PauseFill } else { S::PlayFill },
-            BASE,
-        );
-        if play.on_hover_text("播放 / 暂停    Space").clicked() {
-            self.toggle()
-        }
-        if icon(ui, x + 54., y, 23., S::SkipNextFill, FG, "下一首") {
-            self.step(false, false)
-        }
-        if icon(
-            ui,
-            x + 106.,
-            y,
-            20.,
-            S::Playlist,
-            if self.queue_open { ACC } else { DIM },
-            "播放队列",
-        ) {
-            self.queue_open = !self.queue_open;
-            if self.queue_open {
-                ui.memory_mut(|m| m.stop_text_input());
-            }
-        }
-        let right = r.right() - 218.;
-        if self.deck.active() {
-            let badge = rect(right - 76., y - 15., 76., 30.);
-            if pill(ui, badge, None, self.deck.badge(), false) {
-                self.deck.options = true;
-            }
-        }
-        if show_time && (!self.deck.active() || r.width() > 1110.) {
-            txt(
-                ui,
-                pos2(right - if self.deck.active() { 91. } else { 0. }, y),
-                Align2::RIGHT_CENTER,
-                format!("{}  /  {}", clock_text(pos), clock_text(dur)),
-                13.,
-                0,
-                DIM,
-                128.,
-            );
-        }
-        self.volume(ui, rect(r.right() - 195., y - 13., 106., 26.), false);
         if icon(
             ui,
             r.right() - 67.,
             y,
             19.,
             S::QuotationMarks,
-            if self.overlay.is_open() { ACC } else { DIM },
-            if self.overlay.is_open() {
+            if lyrics { ACC } else { DIM },
+            if lyrics {
                 "收起桌面歌词    Ctrl+L"
             } else {
                 "桌面歌词    Ctrl+L"
@@ -847,5 +1008,560 @@ impl App {
         ) {
             self.open_player(false);
         }
+    }
+
+    fn dock_track(&mut self, ui: &mut Ui, layout: &DockLayout) {
+        let cover = layout.cover;
+        let lifting = self.reveal.lift(false, cover, 11.);
+        if !lifting {
+            self.artwork(ui, cover, 11.);
+            ui.painter()
+                .rect_stroke(cover, 11., Stroke::new(1_f32, pale(24)), StrokeKind::Inside);
+        }
+        let can_like = self.current.is_some() || self.deck.active();
+        let area = rect(
+            layout.text_x(),
+            cover.top(),
+            layout.text_width(can_like),
+            cover.height(),
+        );
+        let info = hit(ui, cover.union(area), "dock-art");
+        if !lifting && (info.hovered() || info.has_focus()) {
+            let dim = if info.is_pointer_button_down_on() {
+                148
+            } else {
+                104
+            };
+            ui.painter()
+                .rect_filled(cover, 11., Color32::from_black_alpha(dim));
+            draw(
+                ui,
+                cover.center().x,
+                cover.center().y,
+                22.,
+                S::ExpandLess,
+                FG,
+            );
+            if info.has_focus() {
+                ui.painter().rect_stroke(
+                    cover.expand(2.),
+                    13.,
+                    Stroke::new(1.5_f32, ACC),
+                    StrokeKind::Outside,
+                );
+            }
+        }
+        if info.hover_pos().is_some_and(|p| cover.contains(p)) {
+            info.clone().on_hover_text("打开沉浸播放");
+        }
+        info.widget_info(|| {
+            WidgetInfo::labeled(WidgetType::Button, info.enabled(), "打开沉浸播放")
+        });
+        if info.clicked() {
+            self.open_player(false);
+        }
+
+        let track = self.selected_track();
+        let pending = self
+            .server_queue
+            .pending
+            .and_then(|id| self.queue_track(id));
+        let buffering = pending.is_some() || self.deck.pending();
+        let title = match track.or(pending.as_ref()) {
+            Some(t) if !t.title.is_empty() => &t.title,
+            Some(_) => "未命名歌曲",
+            None => "尚未选择歌曲",
+        };
+        let message;
+        let description = match (track, &pending) {
+            (Some(_), Some(next)) => {
+                message = format!("缓冲中  ·  {}", next.title);
+                &message
+            }
+            (None, Some(_)) => "正在缓冲…",
+            (Some(t), _) if self.deck.active() => {
+                message = self.deck.subtitle(&t.artist);
+                &message
+            }
+            (Some(t), _) => &t.artist,
+            (None, None) => "",
+        };
+        let end = track_labels(
+            ui,
+            &info,
+            area,
+            title,
+            description,
+            if track.is_some() || buffering {
+                FG
+            } else {
+                DIM
+            },
+            if buffering { ACC } else { DIM },
+        );
+        let favorite = track.is_some_and(|t| t.favorite);
+        if can_like
+            && icon(
+                ui,
+                end.x + 21.,
+                end.y,
+                18.,
+                if favorite {
+                    S::FavoritesFill
+                } else {
+                    S::Favorites
+                },
+                if favorite { HEART } else { DIM },
+                if favorite {
+                    "取消喜欢"
+                } else {
+                    "喜欢当前歌曲"
+                },
+            )
+        {
+            self.heart();
+        }
+    }
+
+    fn dock_timeline(&self, ui: &mut Ui, layout: &DockLayout) -> Option<f32> {
+        let duration = self.duration();
+        let known = duration.is_finite() && duration > 0.;
+        let mut at = self.position().max(0.);
+        if known {
+            at = at.min(duration);
+        }
+        let rail = layout.seek_bar(duration);
+        if !rail.is_positive() {
+            return None;
+        }
+        let y = rail.center().y;
+        let cursor = if known && (!self.deck.active() || self.loaded) {
+            slider(ui, rail, "dock-progress", at / duration, ACC, 3.5, false)
+        } else {
+            ui.painter()
+                .rect_filled(center(rail.center().x, y, rail.width(), 3.5), 2., pale(40));
+            None
+        };
+        // The elapsed clock previews the pointer while the decoder keeps playing.
+        let preview = cursor.map(|value| value * duration);
+        if let Some(seconds) = preview {
+            at = seconds;
+        }
+        let width = rail.left() - layout.timeline.left() - 9.;
+        txt(
+            ui,
+            pos2(rail.left() - 9., y),
+            Align2::RIGHT_CENTER,
+            clock_text(at),
+            12.5,
+            1,
+            if cursor.is_some() { ACC } else { DIM },
+            width,
+        );
+        label(
+            ui,
+            rail.right() + 9.,
+            y,
+            if known {
+                clock_text(duration)
+            } else {
+                "--:--".to_owned()
+            },
+            12.5,
+            0,
+            DIM,
+            width,
+        );
+        preview.filter(|_| {
+            !ui.ctx()
+                .is_being_dragged(ui.make_persistent_id("dock-progress"))
+        })
+    }
+
+    fn dock_skip(&mut self, ui: &mut Ui, c: Pos2, prev: bool, enabled: bool) {
+        let (symbol, name) = if prev {
+            (S::SkipPreviousFill, "上一首")
+        } else {
+            (S::SkipNextFill, "下一首")
+        };
+        if !enabled {
+            draw(ui, c.x, c.y, 23., symbol, QUIET.gamma_multiply(0.58));
+        } else if icon(ui, c.x, c.y, 23., symbol, FG, name) {
+            self.step(prev, false);
+        }
+    }
+
+    fn dock_transport(&mut self, ui: &mut Ui, c: Pos2, can_step: bool) {
+        self.cycle(ui, c.x - 100., c.y);
+        self.dock_skip(ui, c - vec2(51., 0.), true, can_step);
+        let play = hit(ui, center(c.x, c.y, 46., 46.), "dock-play");
+        let pressed = play.is_pointer_button_down_on();
+        let radius = if self.reduced {
+            20.
+        } else {
+            let hover =
+                ui.ctx()
+                    .animate_bool_with_time(play.id.with("hover"), play.hovered(), 0.12);
+            let down = ui
+                .ctx()
+                .animate_bool_with_time(play.id.with("down"), pressed, 0.075);
+            20. + hover - 2.25 * down
+        };
+        let fill = if pressed {
+            ACC
+        } else if play.hovered() {
+            WHITE
+        } else {
+            FG
+        };
+        if self.glass {
+            ui.painter().circle_filled(
+                c + vec2(0., 1.5),
+                radius + 0.7,
+                Color32::from_black_alpha(48),
+            );
+        }
+        ui.painter().circle_filled(c, radius, fill);
+        if play.has_focus() {
+            ui.painter()
+                .circle_stroke(c, 23.5, Stroke::new(1.5_f32, ACC));
+        }
+        let cancel = (self.deck.pending() && !self.loaded) || self.sources.song_pending();
+        let (symbol, offset, tip) = if cancel {
+            (S::Close, 0., "取消缓冲    Space")
+        } else if self.engine.is_playing() {
+            (S::PauseFill, 0., "暂停    Space")
+        } else if can_step {
+            (S::PlayFill, 1., "播放    Space")
+        } else {
+            (S::PlayFill, 1., "选择音乐文件    Space")
+        };
+        draw(
+            ui,
+            c.x + offset,
+            c.y,
+            if cancel { 18. } else { 22. },
+            symbol,
+            BASE,
+        );
+        play.widget_info(|| WidgetInfo::labeled(WidgetType::Button, play.enabled(), tip));
+        if play.on_hover_text(tip).clicked() {
+            self.toggle()
+        }
+        self.dock_skip(ui, c + vec2(51., 0.), false, can_step);
+        let x = c.x + 100.;
+        if self.queue_open {
+            ui.painter()
+                .circle_filled(pos2(x, c.y), 16., ACC.gamma_multiply(0.14));
+        }
+        if icon(
+            ui,
+            x,
+            c.y,
+            20.,
+            S::Playlist,
+            if self.queue_open { ACC } else { DIM },
+            if self.queue_open {
+                "收起队列    Ctrl+J"
+            } else {
+                "播放队列    Ctrl+J"
+            },
+        ) {
+            self.queue_open = !self.queue_open;
+            if self.queue_open {
+                ui.memory_mut(|m| m.stop_text_input());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dock_reserves_track_and_utility_targets_for_every_clock_size() {
+        for width in [884., 960., 1030., 1230., 1920.] {
+            let face = rect(12., 508., width - 24., 82.);
+            for qq in [false, true] {
+                let dock = DockLayout::new(face, true, qq);
+                assert_eq!(dock.controls.x, face.center().x);
+                assert!(dock.controls.y + 23. < dock.timeline.top());
+                assert!(dock.text_width(true) >= 128.);
+                let heart_right = dock.text_x() + dock.text_width(true) + 21. + 15.;
+                assert!(heart_right + 12. <= dock.timeline.left());
+                let tools = dock.quality.unwrap_or(dock.volume);
+                assert!(dock.timeline.right() + 14. <= tools.left());
+                if qq {
+                    assert!(tools.right() + 10. < dock.volume.left());
+                }
+                for duration in [148., 600., 6000., 86400.] {
+                    let rail = dock.seek_bar(duration);
+                    assert!(rail.width() >= 154.);
+                    assert!(rail.bottom() < face.bottom());
+                }
+            }
+            let empty = DockLayout::new(face, false, false);
+            assert_eq!(empty.controls, face.center());
+        }
+    }
+
+    fn sample() -> App {
+        let ctx = Context::default();
+        let mut fonts = FontDefinitions::default();
+        let fallback = fonts.families[&FontFamily::Proportional].clone();
+        for name in ["Bold", "Medium"] {
+            fonts
+                .families
+                .insert(FontFamily::Name(name.into()), fallback.clone());
+        }
+        ctx.set_fonts(fonts);
+        App::with_state(
+            &ctx,
+            visuals::Visuals::default(),
+            Library::default(),
+            &[],
+            Some(Capture::new(PathBuf::new(), 0, 1, false)),
+        )
+    }
+
+    #[test]
+    fn compact_dock_keeps_both_clocks_and_omits_them_until_a_track_is_selected() {
+        let mut app = sample();
+        let labels = |app: &mut App| {
+            let r = rect(0., 0., 884., 96.);
+            let out = app.ctx.clone().run(
+                RawInput {
+                    screen_rect: Some(r),
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default()
+                        .frame(Frame::NONE)
+                        .show(ctx, |ui| app.dock(ui, r));
+                },
+            );
+            out.shapes
+                .into_iter()
+                .filter_map(|s| {
+                    if let Shape::Text(text) = s.shape {
+                        Some((text.galley.text().to_owned(), text.galley.elided))
+                    } else {
+                        None
+                    }
+                })
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        let empty = labels(&mut app);
+        assert!(empty.contains_key("尚未选择歌曲"));
+        assert!(!empty.contains_key("0:00"));
+        let long = "A very long track title ".repeat(10);
+        app.deck.track = Some(Track {
+            title: long.clone(),
+            duration: 600.,
+            ..Default::default()
+        });
+        app.resume_at = 599.;
+        let active = labels(&mut app);
+        assert!(active[&long]);
+        assert!(!active["9:59"] && !active["10:00"]);
+        assert!(active.contains_key("音质"));
+    }
+
+    #[test]
+    fn dock_scrub_previews_time_but_only_commits_on_release() {
+        let mut app = sample();
+        app.lib.tracks.push(Track {
+            duration: 121.,
+            ..Default::default()
+        });
+        app.current = Some(0);
+        let face = rect(12., 4., 860., 82.);
+        let layout = DockLayout::new(face, true, false);
+        let rail = layout.seek_bar(121.);
+        let start = rail.left_center() + vec2(6., 0.);
+        let end = rail.center();
+        let press = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let frame = |events| {
+            let mut commit = None;
+            let out = app.ctx.run(
+                RawInput {
+                    screen_rect: Some(rect(0., 0., 884., 96.)),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        commit = app.dock_timeline(ui, &layout).or(commit);
+                    });
+                },
+            );
+            let preview = out
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Text(text) if text.galley.text() == "1:00"));
+            (commit, preview)
+        };
+        assert_eq!(frame(vec![]), (None, false));
+        frame(vec![Event::PointerMoved(start), press(start, true)]);
+        assert_eq!(frame(vec![Event::PointerMoved(end)]), (None, true));
+        let (commit, _) = frame(vec![press(end, false)]);
+        assert!((commit.unwrap() - 60.5).abs() < 0.01);
+        assert_eq!(frame(vec![]), (None, false));
+    }
+
+    fn activate_queue_row(app: &mut App, n: usize, key: Option<Key>) -> Option<QueueAction> {
+        let row = rect(4., 4., 320., 56.);
+        let on = app.queue_slot() == Some(n);
+        let mut frame = |events| {
+            let mut action = None;
+            let _ = app.ctx.clone().run(
+                RawInput {
+                    screen_rect: Some(rect(0., 0., 336., 66.)),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        if key.is_some() {
+                            let id = ui.make_persistent_id(("jump", n));
+                            ui.memory_mut(|m| m.request_focus(id));
+                        }
+                        action = app.queue_row(ui, row, n, on).or(action);
+                    });
+                },
+            );
+            action
+        };
+        let _ = frame(vec![]);
+        if let Some(key) = key {
+            let press = |pressed, repeat| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat,
+                modifiers: Modifiers::NONE,
+            };
+            let action = frame(vec![press(true, false)]);
+            assert_eq!(frame(vec![press(true, true)]), None);
+            let _ = frame(vec![press(false, false)]);
+            action
+        } else {
+            let pos = if on {
+                row.right_center() - vec2(21., 0.)
+            } else {
+                row.center()
+            };
+            let click = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            frame(vec![Event::PointerMoved(pos), click(true), click(false)])
+        }
+    }
+
+    #[test]
+    fn current_queue_row_toggles_while_another_occurrence_still_selects() {
+        let mut app = sample();
+        app.lib.tracks.push(Track::default());
+        app.thumbs.insert(PathBuf::new(), None);
+        app.current = Some(0);
+        app.resume_at = 57.;
+        app.queue = vec![QueueId::Local(0); 2];
+        app.back.slot = Some(1);
+        for key in [None, Some(Key::Enter), Some(Key::Space)] {
+            assert_eq!(
+                activate_queue_row(&mut app, 1, key),
+                Some(QueueAction::Toggle)
+            );
+        }
+        assert_eq!(
+            activate_queue_row(&mut app, 0, None),
+            Some(QueueAction::Play)
+        );
+        assert_eq!(app.queue_slot(), Some(1));
+        assert_eq!(app.position(), 57.);
+    }
+
+    #[test]
+    fn queue_activation_leaves_a_pending_server_handoff_alone() {
+        let mut app = sample();
+        app.lib.tracks.push(Track::default());
+        app.thumbs.insert(PathBuf::new(), None);
+        app.current = Some(0);
+        let pending = QueueId::Server(1);
+        app.queue = vec![QueueId::Local(0), pending];
+        app.back.slot = Some(1);
+        app.server_queue.pending = Some(pending);
+        for key in [None, Some(Key::Enter), Some(Key::Space)] {
+            assert_eq!(activate_queue_row(&mut app, 0, key), None);
+        }
+        assert_eq!(app.server_queue.pending, Some(pending));
+        assert_eq!(app.back.slot, Some(1));
+    }
+
+    #[test]
+    fn queue_reveals_the_selected_duplicate_and_removal_keeps_that_occurrence() {
+        let mut app = sample();
+        app.lib.tracks = (0..100)
+            .map(|i| Track {
+                title: format!("Row{i}"),
+                duration: 148.,
+                ..Default::default()
+            })
+            .collect();
+        app.thumbs.insert(PathBuf::new(), None);
+        app.current = Some(0);
+        app.queue = (0..100).chain([0]).map(QueueId::Local).collect();
+        app.back.slot = Some(100);
+        let area = rect(0., 0., 336., 270.);
+        let frame = |app: &mut App, events| {
+            app.ctx.clone().run(
+                RawInput {
+                    screen_rect: Some(area),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default()
+                        .frame(Frame::NONE)
+                        .show(ctx, |ui| app.queue_view(ui, area));
+                },
+            )
+        };
+        let out = frame(&mut app, vec![]);
+        let mut titles = std::collections::HashMap::new();
+        for s in out.shapes {
+            if let Shape::Text(text) = s.shape
+                && text.galley.text().starts_with("Row")
+            {
+                titles.insert(
+                    text.galley.text().to_owned(),
+                    text.visual_bounding_rect().center(),
+                );
+            }
+        }
+        assert!(titles.len() <= 6 && titles.contains_key("Row0"));
+        let pos = pos2(area.right() - 26., titles["Row99"].y + 10.5);
+        let press = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let _ = frame(
+            &mut app,
+            vec![Event::PointerMoved(pos), press(true), press(false)],
+        );
+        assert_eq!(app.queue.len(), 100);
+        assert_eq!(app.queue_slot(), Some(99));
+        assert_eq!(app.occurrence(), 1);
     }
 }

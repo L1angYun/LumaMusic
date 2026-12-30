@@ -11,6 +11,8 @@ pub(super) struct Reveal {
     pub from_banner: bool,
     source: Option<(Rect, f32)>,
     pub lifted_banner: Option<bool>,
+    // Keep the departing panel visible until the transport changes sides.
+    last_queue: bool,
 }
 
 impl Reveal {
@@ -61,14 +63,23 @@ fn scene_weights(reveal: f32, mix: f32) -> (f32, f32) {
 
 struct AlbumGeometry {
     art: Rect,
-    artwork: Rect,
+    controls_top: f32,
     split: bool,
     show_words: bool,
     x: f32,
     side: f32,
     full_side: f32,
-    a: f32,
+    opacity: f32,
+    departing: bool,
     pulse: f32,
+}
+
+// The cover leads the controls into the split layout, leaving enough room
+// beneath it before the title fades up. Run the same path in reverse on exit.
+fn album_handoff(progress: f32) -> (f32, f32) {
+    let travel = 1. - (1. - progress).powi(3);
+    let opacity = smooth((2. * progress - 1.).abs());
+    (travel, opacity)
 }
 
 fn scene_cover(r: Rect, s: f32) -> Rect {
@@ -96,7 +107,25 @@ fn scene_bar(r: Rect, s: f32) -> Rect {
 }
 
 fn scene_button(r: Rect) -> Rect {
-    center(r.right() - 110., r.top() + 31., 92., 35.)
+    center(r.right() - 110., r.top() + 31., 94., 38.)
+}
+
+// A very wide window should expose more of the ambient background rather
+// than stretch the gap between the small cover and the lyric column.
+fn album_stage(r: Rect) -> Rect {
+    Rect::from_center_size(
+        r.center(),
+        vec2(r.width().min(1.88 * r.height()), r.height()),
+    )
+}
+
+fn title_at(ui: &Ui, at: Pos2, title: &str, size: f32, width: f32) {
+    let (used, cut) = recording_title(ui, at, title, size, 2, WHITE, width);
+    if cut && used > 0. {
+        let bounds = Align2::LEFT_CENTER.anchor_size(at, vec2(used, size * 1.2));
+        ui.interact(bounds, ui.id().with("title-hint"), Sense::hover())
+            .on_hover_text(title);
+    }
 }
 
 fn player_scale(size: Vec2) -> f32 {
@@ -253,7 +282,7 @@ impl App {
         for x in [r.left() + 37., r.right() - 37.] {
             lenses.add(center(x, r.top() + 31., 38., 38.), 19., 0.18);
         }
-        lenses.add(scene_button(r), 18., 0.18);
+        lenses.add(scene_button(r), 19., 0.18);
         let ready = self.fx.ready(self.mode);
         let layers = self.transition.tick(
             self.mode,
@@ -331,11 +360,12 @@ impl App {
         } else {
             0.
         };
-        let geom = self.album_geometry(ui, r, scale);
+        let stage = album_stage(r);
+        let geom = self.album_geometry(ui, stage, scale);
         let opacity = ui.opacity();
         ui.multiply_opacity((2. * amount - 1.).abs());
         if amount >= 0.5 {
-            self.album_page(ui, r, scale, &track, &geom);
+            self.album_page(ui, stage, scale, &track, &geom);
         } else {
             self.scene_player(ui, r, scale, &track);
         }
@@ -385,13 +415,13 @@ impl App {
             3.,
             pale(if drag.hovered() { 154 } else { 84 }),
         );
-        if icon(
+        let glass = self.glass && self.fx.supports_lenses();
+        if header_icon(
             ui,
-            r.left() + 37.,
-            y,
-            24.,
+            pos2(r.left() + 37., y),
+            25.,
             S::ExpandList,
-            pale(222),
+            glass,
             "收起播放器",
         ) {
             self.deep = false;
@@ -402,18 +432,17 @@ impl App {
         } else {
             (S::ZoomInFullScreen, "全屏")
         };
-        if icon(ui, r.right() - 37., y, 23., glyph, pale(232), tip) {
+        if header_icon(ui, pos2(r.right() - 37., y), 22., glyph, glass, tip) {
             self.fullscreen(ui.ctx());
         }
 
         if can_hide
-            && icon(
+            && header_icon(
                 ui,
-                r.right() - 185.,
-                y,
+                pos2(r.right() - 185., y),
                 21.,
                 S::Hide,
-                pale(232),
+                glass,
                 "纯净视图    H · 单击画面恢复",
             )
         {
@@ -424,19 +453,8 @@ impl App {
         }
         let button = scene_button(r);
         let resp = hit(ui, button, "immersive-scenes");
-        let highlighted = resp.hovered() || resp.has_focus();
-        ui.painter().rect_filled(
-            button,
-            18.,
-            pale(
-                match (self.glass && self.fx.supports_lenses(), highlighted) {
-                    (true, false) => 0,
-                    (true, true) => 22,
-                    (false, false) => 24,
-                    (false, true) => 47,
-                },
-            ),
-        );
+        let open = super::scene_picker::is_open(ui.ctx());
+        header_surface(ui, &resp, glass, open);
         draw(ui, button.left() + 18., y, 19., S::SoundWave, pale(233));
         label(
             ui,
@@ -448,7 +466,8 @@ impl App {
             FG,
             36.,
         );
-        draw(ui, button.right() - 15., y, 18., S::ExpandList, pale(197));
+        let arrow = if open { S::CollapseList } else { S::ExpandList };
+        draw(ui, button.right() - 15., y, 17., arrow, pale(207));
         self.scene_picker(ui, &resp, palette, analysis);
     }
 
@@ -456,9 +475,11 @@ impl App {
         !self.lines.is_empty() || self.deck.active()
     }
 
-    fn album_geometry(&self, ui: &Ui, r: Rect, s: f32) -> AlbumGeometry {
-        let show_words = self.lyric_open && self.has_lyric_panel() && !self.queue_open;
-        let split = show_words || self.queue_open;
+    fn album_geometry(&mut self, ui: &Ui, r: Rect, s: f32) -> AlbumGeometry {
+        let split = (self.lyric_open && self.has_lyric_panel()) || self.queue_open;
+        if split {
+            self.reveal.last_queue = self.queue_open;
+        }
         let x = r.left() + r.width() * 0.266;
         let side = (r.width() * 0.345)
             .min(r.height() - 404. * s)
@@ -479,8 +500,11 @@ impl App {
                 smooth,
             )
         };
-        let artwork =
-            Rect::from_min_max(large.min.lerp(small.min, a), large.max.lerp(small.max, a));
+        let (travel, opacity) = album_handoff(a);
+        let artwork = Rect::from_min_max(
+            large.min.lerp(small.min, travel),
+            large.max.lerp(small.max, travel),
+        );
         let playing = self.engine.is_playing();
         let pulse = if self.reduced {
             1.
@@ -492,17 +516,18 @@ impl App {
                 smooth,
             )
         };
-        let art =
-            Rect::from_center_size(artwork.center(), artwork.size() * (0.913 + 0.087 * pulse));
+        let art = Rect::from_center_size(artwork.center(), artwork.size() * (0.89 + 0.11 * pulse));
+        let showing_split = a >= 0.5;
         AlbumGeometry {
             art,
-            artwork,
-            split,
-            show_words,
+            controls_top: artwork.bottom().min(small.bottom() + 12. * s),
+            split: showing_split,
+            show_words: showing_split && !self.reveal.last_queue && self.has_lyric_panel(),
             x,
             side,
             full_side,
-            a,
+            opacity,
+            departing: split != showing_split,
             pulse,
         }
     }
@@ -520,7 +545,7 @@ impl App {
         reveal: f32,
     ) {
         let target = moving_cover(scene_cover(r, s), album.art, amount);
-        let radius = egui::lerp(8. * s..=(album.art.width() * 0.037).clamp(9., 26.), amount);
+        let radius = egui::lerp(8. * s..=(album.art.width() * 0.041).clamp(9., 27.), amount);
         let (art, corner) = if let Some((source, rounding)) = self.reveal.source {
             (
                 moving_cover(source, target, reveal),
@@ -529,20 +554,30 @@ impl App {
         } else {
             (target, radius)
         };
-        if amount > 0. {
-            let shadow = Shadow {
-                offset: [0, ((7. * s + album.pulse * 6.) * amount) as i8],
-                blur: ((24. * s + album.pulse * 26.) * amount) as u8,
-                spread: 0,
-                color: Color32::from_black_alpha((93. * amount) as u8),
-            };
-            ui.painter().add(shadow.as_shape(art, corner));
+        let lift = amount * reveal;
+        if lift > 0. {
+            // Keep a crisp contact shadow near the sleeve. The softer layer
+            // lifts with playback and shrinks with the actual moving cover.
+            let depth = art.width().min(560.) * (0.68 + 0.32 * album.pulse);
+            for (offset, blur, inset, alpha) in
+                [(0.046, 0.139, 0.014, 82.), (0.009, 0.031, 0.002, 44.)]
+            {
+                let inset = depth * inset;
+                let shadow = Shadow {
+                    offset: [0, (depth * offset).round() as i8],
+                    blur: (depth * blur).round() as u8,
+                    spread: 0,
+                    color: Color32::from_black_alpha((alpha * lift).round() as u8),
+                };
+                ui.painter()
+                    .add(shadow.as_shape(art.shrink(inset), (corner - inset).max(0.)));
+            }
         }
         self.artwork(ui, art, corner);
         ui.painter().rect_stroke(
             art,
             corner,
-            Stroke::new(1_f32, pale(24)),
+            Stroke::new(1. / ui.pixels_per_point(), pale(37)),
             StrokeKind::Inside,
         );
         if self.reveal.lifting() {
@@ -576,11 +611,21 @@ impl App {
             split,
             x,
             side,
-            artwork,
+            controls_top,
             full_side,
-            a,
+            opacity,
+            departing,
             ..
         } = *album;
+        if opacity <= 0. {
+            return;
+        }
+        let mut page = ui.new_child(UiBuilder::new().id_salt("album-page").max_rect(r));
+        if departing {
+            page.disable();
+        }
+        page.set_opacity(ui.opacity() * opacity);
+        let ui = &mut page;
         // Header buttons are fixed-size even in a compact high-DPI window.
         let inset = (57. * s).max(60.);
         let right = rect(
@@ -592,7 +637,7 @@ impl App {
         // Keep the transport beneath the moving cover throughout the change
         // from a large cover to the two-column lyric layout.
         let (cx, width, y, unit) = if split {
-            (x, side, artwork.bottom(), s)
+            (x, side, controls_top, s)
         } else {
             let k = s * 1.13;
             (
@@ -604,58 +649,30 @@ impl App {
         };
         let left = cx - width * 0.5;
         let end = left + width;
-        let title_w = width - 94. * unit;
-        let opacity = ui.opacity();
-        ui.multiply_opacity(if split { a } else { 1. - a });
+        let title_w = width - 92. * unit;
+        title_at(
+            ui,
+            pos2(left, y + 38. * unit),
+            &track.title,
+            23.5 * unit,
+            title_w,
+        );
         label(
             ui,
             left,
-            y + 39. * unit,
-            &track.title,
-            24. * unit,
-            2,
-            WHITE,
-            title_w,
-        );
-        let badge = if self.deck.active() {
-            let b = center(left + 31. * unit, y + 68. * unit, 62. * unit, 23. * unit);
-            let response = hit(ui, b, "immersive-quality").on_hover_text("切换播放音质");
-            ui.painter()
-                .rect_filled(b, 6. * unit, pale(if response.hovered() { 56 } else { 33 }));
-            txt(
-                ui,
-                b.center(),
-                Align2::CENTER_CENTER,
-                self.deck.badge(),
-                13. * unit,
-                2,
-                pale(224),
-                b.width() - 3.,
-            );
-            if response.clicked() {
-                self.deck.options = true;
-            }
-            71. * unit
-        } else {
-            0.
-        };
-        label(
-            ui,
-            left + badge,
-            y + 68. * unit,
+            y + 67. * unit,
             &track.artist,
             20.5 * unit,
             1,
-            pale(170),
-            (title_w - badge).max(0.),
+            pale(181),
+            title_w,
         );
-        self.album_actions(ui, end - 17. * unit, y + 54. * unit, unit, track.favorite);
+        self.album_actions(ui, end - 17. * unit, y + 53. * unit, unit, track.favorite);
         let scrub = self.album_progress(ui, center(cx, y + 108. * unit, width, 24. * unit), unit);
         self.album_transport(ui, pos2(cx, y + 184. * unit), unit);
-        self.volume(ui, center(cx, y + 244. * unit, width, 27. * unit), true);
+        self.album_volume(ui, center(cx, y + 244. * unit, width, 28. * unit), unit);
         self.album_tools(ui, pos2(cx, y + 300. * unit), unit, 82. * unit);
-        ui.set_opacity(opacity);
-        if split && self.queue_open {
+        if split && self.reveal.last_queue {
             self.queue_view(ui, right);
         } else if show_words {
             if self.lines.is_empty() && self.deck.active() {
@@ -683,25 +700,58 @@ impl App {
         }
     }
 
+    fn button_face(&self, ui: &Ui, r: Rect, radius: f32, resp: &Response, base: u8) {
+        let alpha = base
+            + if resp.is_pointer_button_down_on() {
+                41
+            } else if resp.hovered() || resp.has_focus() {
+                23
+            } else {
+                0
+            };
+        if self.glass && base > 0 {
+            crate::glass::surface(
+                ui,
+                r,
+                radius,
+                pale(alpha),
+                if self.reduced { 0. } else { 0.23 },
+            );
+        } else if alpha > 0 {
+            ui.painter().rect_filled(r, radius, pale(alpha));
+        }
+    }
+
     fn album_actions(&mut self, ui: &mut Ui, x: f32, y: f32, s: f32, favorite: bool) {
         let (heart, color, tip) = if favorite {
             (S::FavoritesFill, HEART, "取消喜欢")
         } else {
             (S::Favorites, pale(237), "喜欢")
         };
-        if icon(ui, x - 47. * s, y, 26. * s, heart, color, tip) {
+        let side = 34. * s;
+        let disc = center(x, y, side, side);
+        let like = disc.translate(vec2(-44. * s, 0.));
+        let save = hit(ui, like.expand(3. * s), "album-like");
+        self.button_face(ui, like, side * 0.5, &save, 28);
+        let size = if save.is_pointer_button_down_on() {
+            19.
+        } else {
+            21.5
+        };
+        draw(ui, like.center().x, y, size * s, heart, color);
+        if save.on_hover_text(tip).clicked() {
             self.heart();
         }
-        let disc = center(x, y, 34. * s, 34. * s);
-        let more = hit(ui, disc.expand(3.), "album-more");
-        ui.painter().circle_filled(
-            disc.center(),
-            disc.width() * 0.5,
-            pale(if more.hovered() { 56 } else { 28 }),
-        );
+        let more = hit(ui, disc.expand(3. * s), "album-more");
+        self.button_face(ui, disc, side * 0.5, &more, 28);
+        let k = if more.is_pointer_button_down_on() {
+            s * 0.89
+        } else {
+            s
+        };
         for i in -1..=1 {
             ui.painter()
-                .circle_filled(pos2(x + i as f32 * 6.2 * s, y), 1.8 * s, WHITE);
+                .circle_filled(pos2(x + i as f32 * 6.2 * k, y), 1.8 * k, WHITE);
         }
         if more
             .on_hover_text(if self.deck.active() {
@@ -718,22 +768,59 @@ impl App {
     fn album_progress(&mut self, ui: &mut Ui, bar: Rect, s: f32) -> Option<f32> {
         let duration = self.duration().max(0.);
         let mut position = self.position().clamp(0., duration);
-        let value = position / duration.max(0.001);
-        let key = "album-progress";
-        let scrub =
-            slider(ui, bar, key, value, pale(185), 4.6 * s, false).filter(|_| duration > 0.);
-        if let Some(t) = scrub {
+        let value = (duration > 0.).then(|| position / duration);
+        let scrub = player_rail(ui, bar, "album-progress", value, s, self.reduced);
+        if let Some(t) = scrub.update {
             position = duration * t;
             self.karaoke.follow_position();
             // Show the pending time continuously, restart the decoder only
             // on release. Clicking without dragging also commits immediately.
-            if !ui.ctx().is_being_dragged(ui.make_persistent_id(key)) {
+            if !scrub.dragging {
                 self.seek(position);
                 ui.ctx().request_repaint();
             }
         }
-        let y = bar.center().y + 19. * s;
+        let y = bar.center().y + 21. * s;
         let size = (13. * s).max(11.);
+        let color = pale((166. + 82. * scrub.emphasis) as u8);
+        // Reserve the middle of the time row for the actual stream tier,
+        // keeping the artist aligned with the title at all widths.
+        let badge = if self.deck.active() {
+            let tier = self.deck.badge();
+            let font = (11.8 * s).max(10.5);
+            let width = (tier.chars().count() as f32 + 2.8) * font;
+            let b = center(bar.center().x, y, width, 18. * s);
+            let mut area = b;
+            area.max.y = area.max.y.max(area.min.y + 18.);
+            let response = hit(ui, area, "immersive-quality").on_hover_text("切换播放音质");
+            ui.painter().rect_filled(
+                b,
+                5. * s,
+                pale(if response.hovered() || response.has_focus() {
+                    53
+                } else {
+                    24
+                }),
+            );
+            draw(ui, b.left() + font, y, 1.30 * font, S::SoundWave, pale(211));
+            label(
+                ui,
+                b.left() + 1.85 * font,
+                y,
+                tier,
+                font,
+                1,
+                pale(211),
+                width - 2.1 * font,
+            );
+            if response.clicked() {
+                self.deck.options = true;
+            }
+            width + 12. * s
+        } else {
+            0.
+        };
+        let time_width = (bar.width() - badge) * 0.5;
         label(
             ui,
             bar.left(),
@@ -741,8 +828,8 @@ impl App {
             clock_text(position),
             size,
             1,
-            pale(159),
-            bar.width() * 0.47,
+            color,
+            time_width,
         );
         txt(
             ui,
@@ -751,10 +838,48 @@ impl App {
             format!("−{}", clock_text(duration - position)),
             size,
             1,
-            pale(159),
-            bar.width() * 0.47,
+            color,
+            time_width,
         );
-        scrub.map(|_| position)
+        scrub.update.map(|_| position)
+    }
+
+    fn album_volume(&mut self, ui: &mut Ui, r: Rect, s: f32) {
+        let y = r.center().y;
+        let gap = (31. * s).max(27.);
+        let bar = r.shrink2(vec2(gap, 0.));
+        let level = player_rail(ui, bar, "vol", Some(self.volume), s, self.reduced);
+        if let Some(v) = level.update {
+            self.set_volume(v);
+        }
+        let color = pale((178. + 60. * level.emphasis) as u8);
+        let low = if self.volume == 0. {
+            S::VolumeOff
+        } else {
+            S::VolumeLow
+        };
+        for (mute, x, size, glyph, tip) in [
+            (true, r.left() + gap * 0.36, 18., low, "静音 / 恢复"),
+            (
+                false,
+                r.right() - gap * 0.36,
+                21.,
+                S::VolumeHigh,
+                "最大音量",
+            ),
+        ] {
+            let target = Rect::from_center_size(pos2(x, y), Vec2::splat(gap));
+            let response = hit(ui, target, tip);
+            self.button_face(ui, target, gap * 0.5, &response, 0);
+            draw(ui, x, y, size * s, glyph, color);
+            if response.on_hover_text(tip).clicked() {
+                if mute {
+                    self.mute();
+                } else {
+                    self.set_volume(1.);
+                }
+            }
+        }
     }
 
     fn album_transport(&mut self, ui: &mut Ui, c: Pos2, s: f32) {
@@ -767,25 +892,34 @@ impl App {
             if playing { "暂停" } else { "播放" },
         );
         let weight = if resp.is_pointer_button_down_on() {
-            0.9
+            0.90
         } else {
             1.
         };
-        if playing {
+        let pause = if self.reduced {
+            f32::from(playing)
+        } else {
+            ui.ctx()
+                .animate_bool_with_time_and_easing(resp.id.with("pause"), playing, 0.15, smooth)
+        };
+        if pause < 1. {
+            let k = s * weight * (1. - 0.26 * pause);
+            triangle(
+                ui,
+                c + vec2(2. * k, 0.),
+                vec2(37., 43.) * k,
+                pale((255. * (1. - pause)) as u8),
+            );
+        }
+        if pause > 0. {
+            let k = s * weight * (0.74 + 0.26 * pause);
             for direction in [-1., 1.] {
                 ui.painter().rect_filled(
-                    center(
-                        c.x + direction * 10.4 * s * weight,
-                        c.y,
-                        12.2 * s * weight,
-                        40. * s * weight,
-                    ),
-                    3.2 * s,
-                    WHITE,
+                    center(c.x + direction * 10.1 * k, c.y, 11.6 * k, 39. * k),
+                    3.4 * k,
+                    pale((255. * pause) as u8),
                 );
             }
-        } else {
-            triangle(ui, c + vec2(2. * s, 0.), vec2(37., 43.) * (s * weight));
         }
         if resp.clicked() {
             self.toggle();
@@ -803,6 +937,7 @@ impl App {
                     ui,
                     pos + vec2(side * 9.3 * k, 0.),
                     vec2(sign * 22.2, 27.) * k,
+                    WHITE,
                 );
             }
             if resp.clicked() {
@@ -811,13 +946,21 @@ impl App {
         }
     }
 
+    fn tool_hit(&self, ui: &mut Ui, c: Pos2, s: f32, active: bool, tip: &str) -> bool {
+        let button = Rect::from_center_size(c, Vec2::splat((40. * s).max(32.)));
+        let resp = hit(ui, button, tip);
+        self.button_face(ui, button, 11. * s, &resp, if active { 47 } else { 0 });
+        resp.on_hover_text(tip).clicked()
+    }
+
     fn album_tools(&mut self, ui: &mut Ui, c: Pos2, s: f32, gap: f32) {
         let lyrics =
             self.mode == 0 && self.lyric_open && !self.queue_open && self.has_lyric_panel();
         let lyric_c = c - vec2(gap, 0.);
-        let active = tool_hit(ui, lyric_c, s, lyrics, "歌词");
-        let bubble = center(lyric_c.x, lyric_c.y - 1.3 * s, 23. * s, 18.5 * s);
-        let stroke = Stroke::new(1.7 * s, pale(227));
+        let active = self.tool_hit(ui, lyric_c, s, lyrics, "歌词");
+        let bubble = center(lyric_c.x, lyric_c.y - 1.3 * s, 22. * s, 17.5 * s);
+        let tint = if lyrics { WHITE } else { pale(215) };
+        let stroke = Stroke::new(1.8 * s, tint);
         ui.painter()
             .rect_stroke(bubble, 5. * s, stroke, StrokeKind::Middle);
         let tail = bubble.left_bottom() + vec2(6.3 * s, 0.);
@@ -827,7 +970,7 @@ impl App {
                 tail + vec2(6. * s, -0.7 * s),
                 tail + vec2(0., 4.7 * s),
             ],
-            pale(227),
+            tint,
             Stroke::NONE,
         ));
         draw(
@@ -836,7 +979,7 @@ impl App {
             bubble.center().y,
             15. * s,
             S::QuotationMarks,
-            pale(235),
+            tint,
         );
         if active {
             if !self.has_lyric_panel() {
@@ -854,18 +997,23 @@ impl App {
                 }
             }
         }
-        self.cycle(ui, c.x, c.y);
+        let mode = self.cycle_mode as usize;
+        let name = super::player::CYCLE_NAMES[mode];
+        if self.tool_hit(ui, c, s, mode != 0, name) {
+            self.advance_cycle();
+        }
+        cycle_icon(ui, c, s, mode, if mode == 0 { pale(215) } else { WHITE });
         let queue_c = c + vec2(gap, 0.);
-        if tool_hit(ui, queue_c, s, self.queue_open, "播放队列") {
+        if self.tool_hit(ui, queue_c, s, self.queue_open, "播放队列") {
             self.queue_open = !self.queue_open;
         }
         draw(
             ui,
             queue_c.x,
             queue_c.y,
-            31. * s,
+            29. * s,
             S::UnorderedList,
-            pale(237),
+            if self.queue_open { WHITE } else { pale(215) },
         );
     }
 
@@ -884,14 +1032,11 @@ impl App {
         let art = scene_cover(r, s);
         let x = art.right() + 16. * s;
         let meta_w = r.width() * 0.292 - (x - r.left());
-        label(
+        title_at(
             ui,
-            x,
-            y - 13. * s,
+            pos2(x, y - 13. * s),
             &track.title,
             (21. * s).max(15.),
-            2,
-            WHITE,
             meta_w,
         );
         label(
@@ -906,18 +1051,13 @@ impl App {
         );
         let cx = r.center().x;
         self.album_transport(ui, pos2(cx, bottom - 98. * s), 0.87 * s);
-        let _ = self.album_progress(
-            ui,
-            center(cx, bottom - 49. * s, r.width() * 0.329, 24. * s),
-            s,
-        );
+        // Reserve the time row (including the quality button's hit area)
+        // inside the glass even at the minimum window size.
+        let rail_y = bottom - 53. * s;
+        let _ = self.album_progress(ui, center(cx, rail_y, r.width() * 0.329, 24. * s), s);
         let end = r.right() - margin;
         let width = 262. * s;
-        self.volume(
-            ui,
-            center(end - width * 0.5, bottom - 50. * s, width, 29. * s),
-            true,
-        );
+        self.album_volume(ui, center(end - width * 0.5, rail_y, width, 29. * s), s);
         self.album_actions(ui, end - 17. * s, bottom - 100. * s, s, track.favorite);
         self.album_tools(
             ui,
@@ -945,6 +1085,88 @@ fn smooth(v: f32) -> f32 {
     v * v * (3. - 2. * v)
 }
 
+fn header_surface(ui: &Ui, resp: &Response, glass: bool, selected: bool) {
+    let alpha = if resp.is_pointer_button_down_on() || selected {
+        39
+    } else if resp.hovered() || resp.has_focus() {
+        22
+    } else {
+        0
+    };
+    if !glass || alpha > 0 {
+        ui.painter()
+            .rect_filled(resp.rect, 19., pale(alpha + if glass { 0 } else { 24 }));
+    }
+}
+
+fn header_icon(ui: &mut Ui, c: Pos2, size: f32, glyph: S, glass: bool, tip: &str) -> bool {
+    // Keep the entire lens interactive, including its outer edge.
+    let response = hit(ui, Rect::from_center_size(c, Vec2::splat(38.)), tip);
+    header_surface(ui, &response, glass, false);
+    let scale = if response.is_pointer_button_down_on() {
+        0.92
+    } else {
+        1.
+    };
+    draw(ui, c.x, c.y, size * scale, glyph, pale(232));
+    response.on_hover_text(tip).clicked()
+}
+
+struct Rail {
+    update: Option<f32>,
+    dragging: bool,
+    emphasis: f32,
+}
+
+// Progress and volume have the same silhouette. Only the thickness changes
+// during a scrub, so neither endpoint moves under the pointer.
+fn player_rail(
+    ui: &mut Ui,
+    area: Rect,
+    key: &str,
+    value: Option<f32>,
+    s: f32,
+    reduced: bool,
+) -> Rail {
+    let enabled = value.is_some();
+    let resp = if enabled {
+        ui.interact(area, ui.make_persistent_id(key), Sense::click_and_drag())
+            .on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        ui.interact(area, ui.make_persistent_id(key), Sense::hover())
+    };
+    let dragging = enabled && resp.dragged() && !resp.drag_stopped();
+    let update = value.and_then(|v| rail_input(ui, &resp, v, key == "vol"));
+    let active = enabled && (resp.hovered() || dragging || resp.has_focus());
+    let emphasis = if reduced {
+        f32::from(active)
+    } else {
+        ui.ctx()
+            .animate_bool_with_time_and_easing(resp.id.with("emphasis"), active, 0.16, smooth)
+    };
+    let h = (4.8 + 4.6 * emphasis) * s;
+    let track = Rect::from_center_size(area.center(), vec2(area.width(), h));
+    ui.painter()
+        .rect_filled(track, h * 0.5, pale((53. + 14. * emphasis) as u8));
+    let t = update.or(value).unwrap_or_default().clamp(0., 1.);
+    if t > 0. {
+        let fill = Rect::from_min_size(track.min, vec2(t * track.width(), h));
+        let color = pale((183. + 72. * emphasis) as u8);
+        if fill.width() < h {
+            // Clip the left cap at song start rather than painting a tall
+            // sliver outside the rounded background.
+            ui.painter_at(fill).rect_filled(track, h * 0.5, color);
+        } else {
+            ui.painter().rect_filled(fill, h * 0.5, color);
+        }
+    }
+    Rail {
+        update,
+        dragging,
+        emphasis,
+    }
+}
+
 fn transport_hit(ui: &mut Ui, c: Pos2, side: f32, key: &str, tip: &str) -> Response {
     let resp = hit(ui, Rect::from_center_size(c, Vec2::splat(side)), key);
     if resp.hovered() || resp.has_focus() {
@@ -961,18 +1183,49 @@ fn transport_hit(ui: &mut Ui, c: Pos2, side: f32, key: &str, tip: &str) -> Respo
     resp.on_hover_text(tip)
 }
 
-fn tool_hit(ui: &mut Ui, c: Pos2, s: f32, active: bool, tip: &str) -> bool {
-    let button = Rect::from_center_size(c, Vec2::splat((38. * s).max(32.)));
-    let resp = hit(ui, button, tip);
-    if active || resp.hovered() || resp.has_focus() {
-        ui.painter()
-            .rect_filled(button, 9. * s, pale(if active { 43 } else { 21 }));
+// A horizontal repeat loop leaves room for the single-track indicator.
+pub(super) fn cycle_icon(ui: &Ui, c: Pos2, s: f32, mode: usize, tint: Color32) {
+    if mode == 3 {
+        draw(ui, c.x, c.y, 29. * s, S::OrderedList, tint);
+        return;
     }
-    resp.on_hover_text(tip).clicked()
+    let stroke = Stroke::new(2.1 * s, tint);
+    for sign in [-1., 1.] {
+        let p = |x: f32, y: f32| c + vec2(x * if mode == 2 { 1. } else { sign }, y * sign) * s;
+        let path = if mode == 2 {
+            vec![
+                p(-10.5, 6.8),
+                p(-7., 6.8),
+                p(-5.1, 6.),
+                p(4.9, -5.9),
+                p(7., -6.8),
+                p(10., -6.8),
+            ]
+        } else {
+            vec![
+                p(-10.4, 3.),
+                p(-10.4, -2.),
+                p(-10., -4.),
+                p(-8.9, -5.6),
+                p(-7., -6.6),
+                p(-5., -6.8),
+                p(8., -6.8),
+            ]
+        };
+        ui.painter().add(Shape::line(path, stroke));
+        let x = if mode == 2 { 10. } else { 8. };
+        ui.painter().add(Shape::line(
+            vec![p(x - 3.25, -10.1), p(x, -6.8), p(x - 3.25, -3.5)],
+            stroke,
+        ));
+    }
+    if mode == 1 {
+        txt(ui, c, Align2::CENTER_CENTER, "1", 9.8 * s, 2, tint, 10. * s);
+    }
 }
 
 // Rounded transport triangles, mirrored by the sign of their width.
-fn triangle(ui: &Ui, c: Pos2, size: Vec2) {
+fn triangle(ui: &Ui, c: Pos2, size: Vec2, color: Color32) {
     let h = size * 0.5;
     let corners = [c - h, c + vec2(h.x, 0.), c + vec2(-h.x, h.y)];
     let mut points = Vec::with_capacity(21);
@@ -989,12 +1242,105 @@ fn triangle(ui: &Ui, c: Pos2, size: Vec2) {
         points.reverse();
     }
     ui.painter()
-        .add(Shape::convex_polygon(points, WHITE, Stroke::NONE));
+        .add(Shape::convex_polygon(points, color, Stroke::NONE));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn album_columns_stay_together_but_controls_keep_their_full_viewport() {
+        for (w, h) in [
+            (884., 600.),
+            (1194., 834.),
+            (1920., 1080.),
+            (1580., 600.),
+            (3440., 1440.),
+        ] {
+            let view = rect(13., 20., w, h);
+            let stage = album_stage(view);
+            assert_eq!(stage.center(), view.center());
+            assert_eq!(stage.height(), h);
+            assert!(stage.width() <= h * 1.88 + 0.01);
+            assert!(view.contains_rect(stage));
+            if w / h < 1.88 {
+                assert_eq!(stage, view);
+            }
+        }
+    }
+
+    #[test]
+    fn split_handoff_clears_the_title_and_keeps_tools_inside_the_window() {
+        assert_eq!(album_handoff(0.), (0., 1.));
+        assert_eq!(album_handoff(1.), (1., 1.));
+        assert_eq!(album_handoff(0.5).1, 0.);
+        for (w, h) in [(884., 600.), (1230., 790.), (1920., 1024.), (3440., 1440.)] {
+            let s = player_scale(vec2(w, h));
+            let w = album_stage(rect(0., 0., w, h)).width();
+            let small = (w * 0.345).min(h - 404. * s).min(622.);
+            let large = (w * 0.389).min(h * 0.72).min(760.);
+            let end = h * 0.5 + small * 0.5 - 143. * s;
+            let start = (h + large) * 0.5;
+            for frame in 50..=100 {
+                let (travel, opacity) = album_handoff(frame as f32 / 100.);
+                let bottom = egui::lerp(start..=end, travel);
+                let top = bottom.min(end + 12. * s);
+                assert!(bottom < top + 24. * s);
+                assert!(top + 300. * s + (20. * s).max(16.) < h);
+                assert!((0.0..=1.).contains(&opacity));
+            }
+        }
+    }
+
+    #[test]
+    fn rail_previews_during_drag_and_commits_the_clamped_release_once() {
+        let ctx = Context::default();
+        let area = rect(30., 30., 200., 26.);
+        let sample = |value, events| {
+            let mut rail = None;
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(rect(0., 0., 320., 120.)),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        rail = Some(player_rail(ui, area, "test", value, 1., true));
+                    });
+                },
+            );
+            rail.unwrap()
+        };
+        let press = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let start = area.center();
+        let end = area.right_center() + vec2(16., 0.);
+        let value = Some(0.1);
+        sample(value, vec![]);
+        sample(value, vec![Event::PointerMoved(start), press(start, true)]);
+        let drag = sample(value, vec![Event::PointerMoved(end)]);
+        assert!(drag.dragging && drag.emphasis == 1.);
+        assert_eq!(drag.update, Some(1.));
+        let release = sample(value, vec![press(end, false)]);
+        assert_eq!(release.update, Some(1.));
+        assert!(!release.dragging);
+        assert_eq!(sample(value, vec![]).update, None);
+        let click = || {
+            vec![
+                Event::PointerMoved(start),
+                press(start, true),
+                press(start, false),
+            ]
+        };
+        assert_eq!(sample(value, click()).update, Some(0.5));
+        assert_eq!(sample(None, click()).update, None);
+    }
 
     #[test]
     fn qq_empty_lyrics_fit_the_column_and_only_the_button_chooses_words() {
