@@ -103,7 +103,7 @@ fn receiving_more_reindexes_new_songs_without_losing_duplicate_queue_positions()
     for slot in [29, 30] {
         assert_eq!(view.local[slot].index(), Some(0));
     }
-        let play = tests::click_label("播放", 0, |ui, r| view.results(ui, r, &[]));
+    let play = tests::click_label("播放", 0, |ui, r| view.results(ui, r, &[]));
     let Action::OnlineSong { songs, slot: 0 } = play else {
         panic!("expected QQ queue")
     };

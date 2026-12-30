@@ -1215,7 +1215,7 @@ mod tests {
         let mut view = Collection::default();
         view.server_ready(&available("a"));
         for (occurrence, slot) in [(0, 0), (1, 2)] {
-        let action = crate::qqview::tests::click_label("播放", occurrence, |ui, r| {
+            let action = crate::qqview::tests::click_label("播放", occurrence, |ui, r| {
                 view.show(ui, r, &[], &lists)
             });
             assert!(matches!(action, Action::OnlineSong { songs, slot: i }
@@ -1223,9 +1223,8 @@ mod tests {
         }
         view.server_ready(&Arc::default());
         view.pending_only = true;
-        let action = crate::qqview::tests::click_label("播放", 0, |ui, r| {
-            view.show(ui, r, &[], &lists)
-        });
+        let action =
+            crate::qqview::tests::click_label("播放", 0, |ui, r| view.show(ui, r, &[], &lists));
         assert_eq!(view.pending, [1, 2]);
         assert!(matches!(action, Action::OnlineSong { songs, slot: 2 } if songs == lists[0].songs));
     }

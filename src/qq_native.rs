@@ -22,16 +22,16 @@ pub(crate) use browse::{song_search, works};
 pub(crate) use rankings::{Chart, chart, charts};
 #[path = "qq_catalog_native.rs"]
 mod catalog;
-#[path = "qq_native_phone.rs"]
-mod phone_data;
 #[path = "qq_native_words.rs"]
 mod lyrics;
 #[path = "qq_own_library.rs"]
 mod own;
+#[path = "qq_native_phone.rs"]
+mod phone_data;
 pub(crate) use catalog::playlist;
-pub(crate) use phone_data::home as phone_home;
 pub(crate) use lyrics::{join_notes, text_lines as readable_word_lines, words};
 pub(crate) use own::{Directory, daily, mine};
+pub(crate) use phone_data::home as phone_home;
 
 type Shared = Arc<Client>;
 // Dropping this slot on sign-out also prevents any later request from
@@ -486,10 +486,7 @@ async fn desktop_track(api: &Client, mid: &str) -> Result<qqmusic_api::Song, Str
 
 /// Same typed track lookup used by native playback, for sibling modules that
 /// need the full file/vs metadata rather than the display-only recording.
-pub(crate) async fn query_track(
-    api: &Client,
-    mid: &str,
-) -> Result<qqmusic_api::Song, String> {
+pub(crate) async fn query_track(api: &Client, mid: &str) -> Result<qqmusic_api::Song, String> {
     desktop_track(api, mid).await
 }
 

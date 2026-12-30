@@ -220,7 +220,13 @@ fn empty(ui: &mut Ui, r: Rect, loading: bool, error: Option<&str>, phone: &mut P
                     DIM,
                     r.width() - 24.,
                 );
-                if pill(ui, center(c.x, c.y + 41., 118., 34.), None, "重新加载", false) {
+                if pill(
+                    ui,
+                    center(c.x, c.y + 41., 118., 34.),
+                    None,
+                    "重新加载",
+                    false,
+                ) {
                     phone.begin(ui.ctx());
                 }
             }
@@ -394,19 +400,18 @@ fn entries_grid(
                 break;
             }
             let item = entries[i];
-            let cell = rect(
-                row.left() + col as f32 * (w + gap),
-                row.top(),
-                w,
-                h,
-            );
+            let cell = rect(row.left() + col as f32 * (w + gap), row.top(), w, h);
             let resp = hit(ui, cell, ("qq-phone-entry", item.id, i));
             let hovered = resp.hovered() || resp.has_focus();
             ui.painter()
                 .rect_filled(cell, 12., if hovered { pale(18) } else { PANEL });
             if hovered {
-                ui.painter()
-                    .rect_stroke(cell, 12., Stroke::new(1_f32, pale(22)), StrokeKind::Inside);
+                ui.painter().rect_stroke(
+                    cell,
+                    12.,
+                    Stroke::new(1_f32, pale(22)),
+                    StrokeKind::Inside,
+                );
             }
             label(
                 ui,
@@ -486,9 +491,7 @@ fn entry_action(item: &PhoneEntry, data: &PhoneHome) -> Option<Action> {
 fn songs_for<'a>(data: &'a PhoneHome, key: &str) -> Option<&'a [QqSong]> {
     data.modules.iter().find_map(|module| match module {
         PhoneModule::Songs {
-            key: found,
-            songs,
-            ..
+            key: found, songs, ..
         } if found == key => Some(songs.as_slice()),
         _ => None,
     })
@@ -550,10 +553,7 @@ fn exclusive_card(
         (cell.width() - 12.).max(0.),
         (cell.width() - 12.).max(0.),
     );
-    let texture = card
-        .cover
-        .as_deref()
-        .and_then(|url| covers.texture(url));
+    let texture = card.cover.as_deref().and_then(|url| covers.texture(url));
     home::cover_art(ui, art, texture);
     if hovered {
         ui.painter()
@@ -666,10 +666,7 @@ fn group_block(
     home::cover_art(
         ui,
         art,
-        group
-            .cover
-            .as_deref()
-            .and_then(|url| covers.texture(url)),
+        group.cover.as_deref().and_then(|url| covers.texture(url)),
     );
     label(
         ui,
@@ -733,10 +730,7 @@ fn playlists_grid(
                     side,
                     strip_h,
                 );
-                let texture = item
-                    .cover
-                    .as_deref()
-                    .and_then(|url| covers.texture(url));
+                let texture = item.cover.as_deref().and_then(|url| covers.texture(url));
                 if home::playlist(ui, cell, item, index + col, texture) {
                     *action = Some(Action::OnlineList(item.id));
                 }
@@ -778,17 +772,10 @@ fn podcasts_grid(
                 home::cover_art(
                     ui,
                     art,
-                    item.cover
-                        .as_deref()
-                        .and_then(|url| covers.texture(url)),
+                    item.cover.as_deref().and_then(|url| covers.texture(url)),
                 );
                 let title_area = rect(cell.left(), art.bottom() + 6., card_w, 34.);
-                two_line_title(
-                    ui,
-                    title_area,
-                    &item.title,
-                    if hovered { ACC } else { FG },
-                );
+                two_line_title(ui, title_area, &item.title, if hovered { ACC } else { FG });
                 label(
                     ui,
                     cell.left(),

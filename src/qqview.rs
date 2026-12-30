@@ -3,10 +3,10 @@
 mod collection;
 #[path = "qq_home.rs"]
 mod home;
-#[path = "qq_phone.rs"]
-mod phone;
 #[path = "qq_personal.rs"]
 mod personal;
+#[path = "qq_phone.rs"]
+mod phone;
 #[path = "qq_public_list.rs"]
 mod public_list;
 #[path = "qq_ranks.rs"]
@@ -688,7 +688,14 @@ impl QqView {
                 }
                 let sections = [
                     (4, "推荐"),
-                    (5, if compact_width { "手机" } else { "手机推荐" }),
+                    (
+                        5,
+                        if compact_width {
+                            "手机"
+                        } else {
+                            "手机推荐"
+                        },
+                    ),
                     (0, "搜索"),
                     (3, "排行榜"),
                     (1, "本机歌单"),

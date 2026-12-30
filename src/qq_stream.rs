@@ -220,11 +220,7 @@ fn allowed(url: &str) -> bool {
         })
 }
 
-fn fetch(
-    url: Zeroizing<String>,
-    cancelled: &AtomicBool,
-    ready: &mut Pending,
-) -> Outcome<()> {
+fn fetch(url: Zeroizing<String>, cancelled: &AtomicBool, ready: &mut Pending) -> Outcome<()> {
     let agent: Agent = Agent::config_builder()
         .https_only(true)
         .proxy(None)
@@ -531,8 +527,8 @@ fn identify(data: &[u8; 16]) -> Outcome<&'static str> {
         (
             _,
             b"ftyp",
-            b"M4A " | b"M4B " | b"isom" | b"iso2" | b"iso5" | b"iso6" | b"dash" | b"mp41"
-            | b"mp42" | b"NDAS" | b"MSNV",
+            b"M4A " | b"M4B " | b"isom" | b"iso2" | b"iso5" | b"iso6" | b"dash" | b"mp41" | b"mp42"
+            | b"NDAS" | b"MSNV",
         ) => Ok("m4a"),
         _ if data[0] == 0xff && data[1] & 0xf6 == 0xf0 => Ok("aac"),
         _ if &data[..3] == b"ID3"
@@ -714,7 +710,9 @@ mod tests {
 
     #[test]
     fn native_streams_are_validated_like_regular_https_audio_hosts() {
-        assert!(allowed("https://isure.stream.qqmusic.qq.com/C400abc.m4a?vkey=1"));
+        assert!(allowed(
+            "https://isure.stream.qqmusic.qq.com/C400abc.m4a?vkey=1"
+        ));
         assert!(allowed("https://isure.stream.qqmusic.qq.com/F000abc.flac"));
         assert!(!allowed("http://isure.stream.qqmusic.qq.com/F000abc.flac"));
         assert!(!allowed("https://127.0.0.1/F000abc.flac"));

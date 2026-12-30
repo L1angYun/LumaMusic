@@ -531,5 +531,4 @@ mod tests {
         let list=collection(json!({"id":1,"title":"演示","creator":"","plays":2,"count":10,"cover":"https://invalid.example/x"})).unwrap();
         assert!(list.cover.is_none());
     }
-
 }

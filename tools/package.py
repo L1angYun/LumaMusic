@@ -34,7 +34,8 @@ VISUAL_SOURCES = (
     *(f"src/scenes/{scene}.{ext}" for scene in SCENE_SHADERS for ext in ("glsl", "wgsl")),
 )
 QQ_SOURCES = (
-    "src/qq_native.rs", "src/qq_browse.rs", "src/qq_charts.rs", "src/qq_ranks.rs", "src/qq_song_menu.rs", "src/qq_transport.rs", "src/qq_catalog_native.rs", "src/qq_account.rs",
+    "src/qq_native.rs", "src/qq_native_phone.rs", "src/qq_phone.rs", "src/qq_phone_stream.rs",
+    "src/qq_browse.rs", "src/qq_charts.rs", "src/qq_ranks.rs", "src/qq_song_menu.rs", "src/qq_transport.rs", "src/qq_catalog_native.rs", "src/qq_account.rs",
     "src/qq_native_words.rs", "src/qq_song_words.rs", "src/qq_word_timing.rs",
     "src/qq_catalog_port.rs", "src/qq_text_import.rs", "src/qq_format_labels.rs",
     "src/qq_public_list.rs", "src/qq_own_library.rs",
@@ -244,7 +245,8 @@ def main():
                      "README.md", "src/main.rs", *VISUAL_SOURCES, "crates/luma-core/src/lib.rs",
                      "crates/luma-core/src/qm_catalog.rs", notices.QM_NOTICE, "tools/notices.py",
                      "tools/package.py", notices.MPL_NOTICE, *QQ_SOURCES,
-                     "docs/qqmusic.md", "docs/qq-access.md", "docs/catalog.md", "docs/verification-05.md",
+                     "docs/qqmusic.md", "docs/qq-access.md", "docs/catalog.md",
+                     "docs/verification-05.md", "docs/verification-06.md",
                      "vendor/miuix/Cargo.toml", "vendor/miuix/src/lib.rs",
                      *(f"vendor/miuix/{filename}" for filename in notices.MIUIX_NOTICES)):
         if not files.get(required):

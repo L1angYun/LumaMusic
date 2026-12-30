@@ -46,7 +46,13 @@ fn spatial_enabled() -> bool {
 
 /// Upstream file prefix/extension table (matches the phone-core constants).
 /// `a` is the plain name and `b` the QMCv2-encrypted name.
-fn spec(code: u16) -> Option<(&'static str, &'static str, Option<(&'static str, &'static str)>)> {
+fn spec(
+    code: u16,
+) -> Option<(
+    &'static str,
+    &'static str,
+    Option<(&'static str, &'static str)>,
+)> {
     Some(match code {
         24 => ("C100", ".m4a", None),
         48 => ("C200", ".m4a", None),
@@ -385,12 +391,7 @@ async fn desktop(
     })
 }
 
-async fn android(
-    api: &Client,
-    mid: &str,
-    ft: NativeFileType,
-    media: &str,
-) -> Option<Vkey> {
+async fn android(api: &Client, mid: &str, ft: NativeFileType, media: &str) -> Option<Vkey> {
     let file = filename(&ft, media);
     let param = serde_json::json!({
         "uin": api.credential().str_musicid(),
@@ -587,11 +588,7 @@ fn playing_code(code: u16) -> Option<PlayingQuality> {
         1000 => (Quality::High, "Ogg · 1000 kbps", &["ogg"]),
         2400 => (Quality::HiRes, "FLAC · Hi-Res", &["flac"]),
         2500 => (Quality::Vinyl, "FLAC · 黑胶", &["flac"]),
-        330 => (
-            Quality::Virtuoso,
-            "AI 音质",
-            &["flac", "m4a", "ogg", "mp3"],
-        ),
+        330 => (Quality::Virtuoso, "AI 音质", &["flac", "m4a", "ogg", "mp3"]),
         4000 => (Quality::Dolby, "Dolby Atmos AC-4", &["m4a"]),
         4100 => (Quality::Dolby, "Dolby Atmos 448", &["m4a"]),
         4200 => (Quality::Dolby, "Dolby Atmos 1500", &["m4a"]),
@@ -643,7 +640,12 @@ mod tests {
         let tiers = Quality::available_from_codes(&[5500, 700, 128]);
         assert_eq!(
             tiers,
-            vec![Quality::Auto, Quality::Standard, Quality::Lossless, Quality::Master]
+            vec![
+                Quality::Auto,
+                Quality::Standard,
+                Quality::Lossless,
+                Quality::Master
+            ]
         );
         assert!(!tiers.contains(&Quality::HiRes));
         assert!(!tiers.contains(&Quality::FiveOne));

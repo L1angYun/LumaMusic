@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use qqmusic_api::modules::song::SongQueryInfo;
 use qqmusic_api::{CgiOptions, Client, Platform, Song, SongList};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::library::QqSong;
 use crate::qq_catalog_port::{
@@ -223,9 +223,7 @@ fn num_of(value: &Value) -> Option<i64> {
             }
         }
         Value::String(text) => {
-            if text.is_empty()
-                || text.len() > 20
-                || !text.bytes().all(|byte| byte.is_ascii_digit())
+            if text.is_empty() || text.len() > 20 || !text.bytes().all(|byte| byte.is_ascii_digit())
             {
                 return None;
             }
@@ -256,9 +254,7 @@ fn big_of(value: &Value) -> Option<u64> {
             }
         }
         Value::String(text) => {
-            if text.is_empty()
-                || text.len() > 20
-                || !text.bytes().all(|byte| byte.is_ascii_digit())
+            if text.is_empty() || text.len() > 20 || !text.bytes().all(|byte| byte.is_ascii_digit())
             {
                 return None;
             }
@@ -305,17 +301,18 @@ fn cover_str(raw: &str) -> Option<String> {
     if raw.is_empty() || raw.len() > 4096 {
         return None;
     }
-    if raw
-        .chars()
-        .any(|ch| ch.is_control() || ch.is_whitespace())
-    {
+    if raw.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
         return None;
     }
     let rest = raw
         .strip_prefix("https://")
         .or_else(|| raw.strip_prefix("http://"))?;
     let (host, path) = rest.split_once('/')?;
-    if path.is_empty() || !COVER_HOSTS.iter().any(|allowed| host.eq_ignore_ascii_case(allowed)) {
+    if path.is_empty()
+        || !COVER_HOSTS
+            .iter()
+            .any(|allowed| host.eq_ignore_ascii_case(allowed))
+    {
         return None;
     }
     Some(format!("https://{rest}"))
@@ -434,9 +431,7 @@ fn manual_song(row: &Value) -> Option<QqSong> {
     }
     let artist = artist_from(row);
     let album = album_from(row);
-    let duration = num(row.get("interval"))
-        .unwrap_or(0)
-        .clamp(0, 86_400) as f32;
+    let duration = num(row.get("interval")).unwrap_or(0).clamp(0, 86_400) as f32;
     Some(QqSong {
         title,
         artist,
@@ -486,7 +481,9 @@ fn track_row(item: &Value) -> Option<Row> {
 }
 
 fn mini_row(item: &Value, details: &HashMap<i64, Song>) -> Option<Row> {
-    let id = num(item.get("ID")).or_else(|| num(item.get("id"))).unwrap_or(0);
+    let id = num(item.get("ID"))
+        .or_else(|| num(item.get("id")))
+        .unwrap_or(0);
     if id > 0 {
         if let Some(detail) = details.get(&id) {
             if let Some(row) = row_from_song(detail) {
@@ -541,7 +538,9 @@ fn vector_songs(data: &Value) -> Vec<&Value> {
         data.get("data").and_then(|inner| inner.get("data")),
     ];
     for container in containers.into_iter().flatten() {
-        for key in ["VecSongs", "vecSong", "vec_song", "tracks", "songlist", "songs"] {
+        for key in [
+            "VecSongs", "vecSong", "vec_song", "tracks", "songlist", "songs",
+        ] {
             if let Some(array) = container.get(key).and_then(Value::as_array) {
                 if !array.is_empty() {
                     return array.iter().collect();
@@ -682,11 +681,7 @@ fn feed_playlists(shelves: &[Value]) -> (Option<DailyCard>, Vec<Collection>) {
                 .unwrap_or(0);
             let subtype = num(card.get("subtype")).unwrap_or(0);
             if daily.is_none() && (title.contains("每日30首") || subtype == 510) {
-                daily = Some(DailyCard {
-                    id,
-                    dirid,
-                    title,
-                });
+                daily = Some(DailyCard { id, dirid, title });
                 continue;
             }
             if !seen.insert((id, dirid)) {
@@ -772,7 +767,11 @@ fn build_mix_card(
     let mut fallback_cover: Option<String> = None;
     let mut rows: Vec<Row> = Vec::new();
     let mut mids: HashSet<String> = HashSet::new();
-    for raw in list.into_iter().flatten().chain(tracks.into_iter().flatten()) {
+    for raw in list
+        .into_iter()
+        .flatten()
+        .chain(tracks.into_iter().flatten())
+    {
         let row = if raw.get("MID").is_some() {
             if fallback_cover.is_none() {
                 fallback_cover = cover_at(raw.get("Cover"));
@@ -1028,10 +1027,13 @@ async fn call_android(api: &Client, module: &str, method: &str, param: Value) ->
         require_login: true,
         ..Default::default()
     };
-    let reply = tokio::time::timeout(REQUEST_TIMEOUT, api.request_cgi(module, method, param, &opts))
-        .await
-        .ok()?
-        .ok()?;
+    let reply = tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        api.request_cgi(module, method, param, &opts),
+    )
+    .await
+    .ok()?
+    .ok()?;
     reply.require_success().ok()
 }
 
@@ -1175,12 +1177,11 @@ async fn fetch_details(api: &Arc<Client>, ids: &[i64]) -> HashMap<i64, Song> {
                 };
                 let info = [SongQueryInfo::by_id(id)];
                 let query = api.song.query_song(&info);
-                let response = tokio::time::timeout(REQUEST_TIMEOUT, query).await.ok()?.ok()?;
-                response
-                    .tracks
-                    .into_iter()
-                    .next()
-                    .map(|track| (id, track))
+                let response = tokio::time::timeout(REQUEST_TIMEOUT, query)
+                    .await
+                    .ok()?
+                    .ok()?;
+                response.tracks.into_iter().next().map(|track| (id, track))
             });
         }
         let mut out: HashMap<i64, Song> = HashMap::new();
@@ -1294,7 +1295,8 @@ async fn similar_task(api: Arc<Client>, seed_id: i64) -> Vec<QqSong> {
 async fn fallback_playlists(api: &Client) -> Vec<Collection> {
     let response = tokio::time::timeout(
         REQUEST_TIMEOUT,
-        api.recommend.get_recommend_songlist(1, MAX_PLAYLISTS as i64),
+        api.recommend
+            .get_recommend_songlist(1, MAX_PLAYLISTS as i64),
     )
     .await
     .ok()
@@ -1315,10 +1317,7 @@ async fn fallback_playlists(api: &Client) -> Vec<Collection> {
         }
         let cover = cover_str(&base.picurl);
         let creator = clean_label(&item.creator_nick);
-        let count = item
-            .songnum
-            .max(base.songnum)
-            .clamp(0, u32::MAX as i64) as u32;
+        let count = item.songnum.max(base.songnum).clamp(0, u32::MAX as i64) as u32;
         let plays = item.listennum.max(base.listennum).max(0) as u64;
         out.push(Collection {
             id: base.id,
@@ -1404,12 +1403,8 @@ async fn mine_task(api: Arc<Client>) -> Vec<Collection> {
             if !owner.is_empty() {
                 if let Ok(Ok(favorites)) = tokio::time::timeout(
                     REQUEST_TIMEOUT,
-                    api.user.get_fav_songlist(
-                        &owner,
-                        1,
-                        MAX_PLAYLISTS as i64,
-                        Some(&credential),
-                    ),
+                    api.user
+                        .get_fav_songlist(&owner, 1, MAX_PLAYLISTS as i64, Some(&credential)),
                 )
                 .await
                 {
@@ -1697,13 +1692,9 @@ async fn build(api: Arc<Client>) -> Option<PhoneHome> {
         } else {
             format!("听「{seed_name}」也会喜欢")
         };
-        if let Some(module) = songs_module(
-            "similar",
-            &title,
-            "相似口味",
-            similar,
-            MAX_LIST_SONGS_SMALL,
-        ) {
+        if let Some(module) =
+            songs_module("similar", &title, "相似口味", similar, MAX_LIST_SONGS_SMALL)
+        {
             modules.push(module);
         }
     }
@@ -1714,9 +1705,7 @@ async fn build(api: Arc<Client>) -> Option<PhoneHome> {
         .personal
         .iter()
         .filter(|playlist| {
-            playlist.id > 0
-                && !playlist.title.is_empty()
-                && !mine_ids.contains(&playlist.id)
+            playlist.id > 0 && !playlist.title.is_empty() && !mine_ids.contains(&playlist.id)
         })
         .take(MAX_PLAYLISTS)
         .cloned()
@@ -1734,13 +1723,8 @@ async fn build(api: Arc<Client>) -> Option<PhoneHome> {
     }
 
     // new songs
-    if let Some(module) = songs_module(
-        "new",
-        "新歌速递",
-        "刚刚上线",
-        new_songs,
-        MAX_NEW_SONGS,
-    ) {
+    if let Some(module) = songs_module("new", "新歌速递", "刚刚上线", new_songs, MAX_NEW_SONGS)
+    {
         modules.push(module);
     }
 
@@ -1851,7 +1835,10 @@ mod tests {
         )];
         let out = entries_module(&shelves);
         assert_eq!(out.len(), 2);
-        assert_eq!((out[0].id, out[0].kind, out[0].subtype, out[0].dirid), (12, 500, 1, 5));
+        assert_eq!(
+            (out[0].id, out[0].kind, out[0].subtype, out[0].dirid),
+            (12, 500, 1, 5)
+        );
         assert_eq!((out[1].id, out[1].kind, out[1].dirid), (13, 700, 3));
         assert!(out.iter().all(|entry| entry.kind != 900));
         assert_eq!(out[1].subtitle, "听");
@@ -2149,7 +2136,9 @@ mod tests {
         )
         .expect("module");
         match module {
-            PhoneModule::Songs { key, title, songs, .. } => {
+            PhoneModule::Songs {
+                key, title, songs, ..
+            } => {
                 assert_eq!(key, "flow");
                 assert_eq!(title, "为你推荐");
                 assert_eq!(songs.len(), 2);

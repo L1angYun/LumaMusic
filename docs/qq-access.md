@@ -47,6 +47,6 @@ Luma 直接通过内置的 Rust QQ 音乐链路读取上游返回的原始音质
 
 ## 授权与统计范围
 
-- Luma 是第三方客户端，使用开源项目 [YAQMC/qm-api-rs](https://github.com/YAQMC/qm-api-rs/tree/0245f09606b559005835724e3af0a83b0afe5cb1)。[试用反馈](verification-05.md)确认了一次扫码登录、30 首每日推荐、高品质片段和一首歌的双语歌词。本分支已在本机验证手机推荐完整页、SQ 无损、臻品母带与 5.1 声道的流式播放；三种扫码方式尚未逐一验证，个人歌单等原有功能仍以原验证记录为准。 使用服务时请参阅[腾讯音乐服务协议](https://www.tencentmusic.com/zh-cn/protocol.html)。
+- Luma 是第三方客户端，使用开源项目 [YAQMC/qm-api-rs](https://github.com/YAQMC/qm-api-rs/tree/0245f09606b559005835724e3af0a83b0afe5cb1)。[0.5.0 试用反馈](verification-05.md)确认了一次扫码登录、30 首每日推荐、高品质片段和一首歌的双语歌词。0.6.0 的[本机验证](verification-06.md)覆盖手机推荐完整页、我的歌单、SQ 无损、臻品母带与 5.1 声道的流式播放；三种扫码方式尚未逐一验证。使用服务时请参阅[腾讯音乐服务协议](https://www.tencentmusic.com/zh-cn/protocol.html)。
 - 「QQ 音乐 → 个人助手」需单独取得 [QQ 音乐 Skills 授权](https://y.qq.com/n/ryqq_v2/qqmusic_skills)。Luma 仅用它做只读查询，请遵守 [Skills 使用限制](https://github.com/tencentmusic/qqmusic-skills/blob/4697e803b313a6cd946cd458a247566e44e333e4/qqmusic/SKILL.md#L164-L169)。退出播放账号不会清除这份授权。如需移除，在个人助手中点「断开连接」或「忘记已保存授权」。
 - Luma 不会冒充手机端上报播放记录。收听时长是否计入 QQ 音乐好友排行和年度总结尚未验证。

@@ -877,8 +877,7 @@ fn quality_body(
             );
             let resp = hit(ui, r, ("tier", q.key()));
             let selected = q == d.quality;
-            let enabled =
-                d.available.is_empty() || d.available.contains(&q) || q == Quality::Auto;
+            let enabled = d.available.is_empty() || d.available.contains(&q) || q == Quality::Auto;
             if selected || (enabled && (resp.hovered() || resp.has_focus())) {
                 ui.painter().rect_filled(
                     r,
