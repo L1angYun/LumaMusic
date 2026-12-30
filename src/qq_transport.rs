@@ -19,6 +19,7 @@ const LIKES: &str = "我喜欢 · QQ 音乐";
 enum Update {
     Details(native::Recording),
     Audio(Result<native::Source, String>),
+    PhoneAudio(Result<crate::qq_phone_stream::PhoneAudio, String>),
     Art(image::RgbaImage, [[f32; 3]; 4]),
 }
 struct Request {
@@ -82,7 +83,7 @@ impl Deck {
         self.words.loading() || self.words.pending.is_some()
     }
     pub(super) fn badge(&self) -> &'static str {
-        self.actual.map_or("音质", |a| a.tier.label())
+        self.actual.map_or("音质", |a| a.tier.short())
     }
     pub(super) fn subtitle(&self, artist: &str) -> String {
         if self.pending {
@@ -248,10 +249,11 @@ impl App {
         let tx1 = tx.clone();
         let child = stop.clone();
         let with_art = self.cover.is_none();
+        let phone = crate::qq_phone_stream::available();
         let sender = std::thread::Builder::new()
             .name("Luma QQ source".into())
             .spawn(move || {
-                let source = native::resolve(&mid, quality, &child, |info| {
+                let emit_details = |info: native::Recording| {
                     let album = info.album_mid.clone();
                     if !update(&ctx, &tx1, Update::Details(info))
                         || child.is_cancelled()
@@ -275,7 +277,61 @@ impl App {
                                 update(&ctx, &tx, Update::Art(image, palette));
                             }
                         });
-                });
+                };
+                if phone {
+                    let detail_ctx = ctx.clone();
+                    let detail_tx = tx1.clone();
+                    let detail_stop = child.clone();
+                    let detail_mid = mid.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("Luma QQ phone details".into())
+                        .spawn(move || {
+                            if let Ok(mut info) = native::details(&detail_mid, &detail_stop) {
+                                // The native stream resolver reports the
+                                // upstream availability once it has resolved.
+                                info.available.clear();
+                                let album = info.album_mid.clone();
+                                if !update(&detail_ctx, &detail_tx, Update::Details(info))
+                                    || detail_stop.is_cancelled()
+                                    || !with_art
+                                    || album.is_empty()
+                                {
+                                    return;
+                                }
+                                let tx = detail_tx.clone();
+                                let ctx = detail_ctx.clone();
+                                let stop = detail_stop.clone();
+                                let _ = std::thread::Builder::new()
+                                    .name("Luma QQ phone cover".into())
+                                    .spawn(move || {
+                                        if !stop.is_cancelled()
+                                            && let Ok(image) = crate::qq_cover::album_art(&album)
+                                            && !stop.is_cancelled()
+                                        {
+                                            let image = image.into_rgba8();
+                                            let palette = colors::extract(&image);
+                                            update(&ctx, &tx, Update::Art(image, palette));
+                                        }
+                                    });
+                            }
+                        });
+                    match crate::qq_phone_stream::resolve(&mid, quality, &child) {
+                        Ok(audio) => {
+                            if !child.is_cancelled() {
+                                update(&ctx, &tx1, Update::PhoneAudio(Ok(audio)));
+                            }
+                            return;
+                        }
+                        Err(err) if !quality.native_supported() => {
+                            if !child.is_cancelled() {
+                                update(&ctx, &tx1, Update::PhoneAudio(Err(err)));
+                            }
+                            return;
+                        }
+                        Err(_) => {}
+                    }
+                }
+                let source = native::resolve(&mid, quality, &child, emit_details);
                 if !child.is_cancelled() {
                     update(&ctx, &tx1, Update::Audio(source));
                 }
@@ -352,7 +408,9 @@ impl App {
                 Update::Details(meta) => {
                     if let Some(song) = self.deck.lineup.update_current(meta.song) {
                         self.deck.apply_track(&song, &self.lib.qq_lists);
-                        self.deck.available = meta.available;
+                        if !meta.available.is_empty() {
+                            self.deck.available = meta.available;
+                        }
                     }
                 }
                 Update::Art(img, palette) => {
@@ -365,6 +423,27 @@ impl App {
                         Err(e) => self.qq_failure(e),
                     }
                 }
+                Update::PhoneAudio(result) => match result {
+                    Ok(audio) => {
+                        let quality = audio.source.quality;
+                        let available = audio.available.clone();
+                        let note = (!audio.fallback_reason.is_empty())
+                            .then(|| audio.fallback_reason.clone());
+                        match crate::qq_stream::open_phone(audio.source) {
+                            Ok(stream) => {
+                                self.deck.next = Some((stream, quality));
+                                if !available.is_empty() {
+                                    self.deck.available = available;
+                                }
+                                if let Some(note) = note {
+                                    self.say(note);
+                                }
+                            }
+                            Err(e) => self.qq_failure(e),
+                        }
+                    }
+                    Err(e) => self.qq_failure(e),
+                },
             }
         }
         if self.deck.pending {
@@ -650,7 +729,13 @@ impl App {
                     .corner_radius(22.),
             )
             .show(ctx, |ui| {
-                action = quality_body(ui, &self.deck, self.loaded, self.engine.source_rate());
+                action = quality_body(
+                    ui,
+                    &self.deck,
+                    self.loaded,
+                    self.engine.source_rate(),
+                    !crate::qq_phone_stream::available(),
+                );
                 self.qq_window_chrome(ui);
             });
         if response.should_close() {
@@ -720,7 +805,13 @@ fn quality_hint(d: &Deck, loaded: bool, source_rate: Option<u32>) -> String {
     }
 }
 
-fn quality_body(ui: &mut Ui, d: &Deck, loaded: bool, rate: Option<u32>) -> Option<OptionAction> {
+fn quality_body(
+    ui: &mut Ui,
+    d: &Deck,
+    loaded: bool,
+    rate: Option<u32>,
+    show_catalog: bool,
+) -> Option<OptionAction> {
     let mut action = None;
     let w = 382.;
     ui.set_width(w);
@@ -756,65 +847,97 @@ fn quality_body(ui: &mut Ui, d: &Deck, loaded: bool, rate: Option<u32>) -> Optio
     let hint = quality_hint(d, loaded, rate);
     ui.label(RichText::new(hint).font(font(14., 0)).color(DIM));
     ui.add_space(4.);
-    for q in Quality::ALL {
-        let selected = q == d.quality;
-        let enabled = d.available.is_empty() || d.available.contains(&q);
-        let (_, r) = ui.allocate_space(vec2(w, 46.));
-        let resp = hit(ui, r, ("tier", q.key()));
-        if selected || (enabled && (resp.hovered() || resp.has_focus())) {
-            ui.painter().rect_filled(
-                r,
-                12.,
-                if selected {
-                    Color32::from_rgb(44, 64, 84)
-                } else {
-                    pale(12)
-                },
+    let columns = 2usize;
+    let gap = 8.;
+    let cell_w = (w - gap) / 2.;
+    let row_h = 44.;
+    // Follow the song's upstream availability.  Only show Auto plus tiers
+    // the provider actually reported; before any reply arrives fall back to
+    // the full list so the menu still works for local/native tracks.
+    let visible: Vec<Quality> = if d.available.is_empty() {
+        Quality::ALL.to_vec()
+    } else {
+        Quality::ALL
+            .into_iter()
+            .filter(|q| *q == Quality::Auto || d.available.contains(q))
+            .collect()
+    };
+    let rows = visible.len().div_ceil(columns);
+    for row in 0..rows {
+        let (_, row_rect) = ui.allocate_space(vec2(w, row_h));
+        for col in 0..columns {
+            let Some(q) = visible.get(row * columns + col).copied() else {
+                continue;
+            };
+            let r = rect(
+                row_rect.left() + col as f32 * (cell_w + gap),
+                row_rect.top(),
+                cell_w,
+                row_h,
             );
-        }
-        let y = r.center().y;
-        let color = if !enabled {
-            QUIET
-        } else if selected {
-            ACC
-        } else {
-            FG
-        };
-        label(ui, x + 13., y, q.label(), 15., 2, color, 67.);
-        label(
-            ui,
-            x + 86.,
-            y,
-            if enabled {
-                q.detail()
-            } else if q == Quality::Lossless && d.formats.sq_listed() {
-                "曲库有此版本，当前未提供普通 FLAC"
+            let resp = hit(ui, r, ("tier", q.key()));
+            let selected = q == d.quality;
+            let enabled =
+                d.available.is_empty() || d.available.contains(&q) || q == Quality::Auto;
+            if selected || (enabled && (resp.hovered() || resp.has_focus())) {
+                ui.painter().rect_filled(
+                    r,
+                    10.,
+                    if selected {
+                        Color32::from_rgb(44, 64, 84)
+                    } else {
+                        pale(12)
+                    },
+                );
+            }
+            let color = if !enabled {
+                QUIET
+            } else if selected {
+                ACC
             } else {
-                "当前接口未提供"
-            },
-            13.,
-            0,
-            if enabled { DIM } else { QUIET },
-            w - 130.,
-        );
-        let center = pos2(r.right() - 21., y);
-        ui.painter().circle_stroke(
-            center,
-            8.,
-            Stroke::new(1.4_f32, if selected { ACC } else { QUIET }),
-        );
-        if selected {
-            ui.painter().circle_filled(center, 4., ACC);
-        }
-        if enabled && resp.clicked() {
-            action = Some(OptionAction::Tier(q));
+                FG
+            };
+            label(
+                ui,
+                r.left() + 10.,
+                r.top() + 14.,
+                q.label(),
+                12.8,
+                2,
+                color,
+                cell_w - 50.,
+            );
+            label(
+                ui,
+                r.left() + 10.,
+                r.top() + 31.,
+                q.detail(),
+                10.8,
+                0,
+                if enabled { DIM } else { QUIET },
+                cell_w - 50.,
+            );
+            let center = pos2(r.right() - 13., r.center().y);
+            ui.painter().circle_stroke(
+                center,
+                7.,
+                Stroke::new(1.3_f32, if selected { ACC } else { QUIET }),
+            );
+            if selected {
+                ui.painter().circle_filled(center, 3.4, ACC);
+            }
+            if enabled && resp.clicked() {
+                action = Some(OptionAction::Tier(q));
+            }
         }
     }
-    if let Some(context) = d.formats.context() {
-        let (_, row) = ui.allocate_space(vec2(w, 23.));
-        label(ui, x + 4., row.center().y, &context, 13., 0, DIM, w - 8.);
-        ui.interact(row, ui.id().with("catalog-editions"), Sense::hover())
-            .on_hover_text(context);
+    if show_catalog {
+        if let Some(context) = d.formats.context() {
+            let (_, row) = ui.allocate_space(vec2(w, 23.));
+            label(ui, x + 4., row.center().y, &context, 13., 0, DIM, w - 8.);
+            ui.interact(row, ui.id().with("catalog-editions"), Sense::hover())
+                .on_hover_text(context);
+        }
     }
     if let Some(e) = &d.failed {
         ui.label(
@@ -990,7 +1113,7 @@ mod tests {
                 },
                 |ctx| {
                     CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
-                        if let Some(a) = quality_body(ui, deck, false, None) {
+                        if let Some(a) = quality_body(ui, deck, false, None, true) {
                             result = Some(a);
                         }
                     });
@@ -998,17 +1121,14 @@ mod tests {
             );
             (result, out.shapes)
         };
-        let pick = |deck: &Deck, q: Quality| {
+        let pick = |deck: &Deck, q: Quality| -> Option<OptionAction> {
             let (_, shapes) = frame(deck, vec![]);
-            let pos = shapes
-                .iter()
-                .find_map(|shape| match &shape.shape {
-                    Shape::Text(t) if t.galley.text() == q.label() => {
-                        Some(t.visual_bounding_rect().center())
-                    }
-                    _ => None,
-                })
-                .expect("quality option");
+            let pos = shapes.iter().find_map(|shape| match &shape.shape {
+                Shape::Text(t) if t.galley.text() == q.label() => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })?;
             let click = |pressed| Event::PointerButton {
                 pos,
                 button: PointerButton::Primary,

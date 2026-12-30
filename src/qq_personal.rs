@@ -1952,7 +1952,7 @@ mod tests {
         page.durations.insert("a".into(), 185.25);
         deliver(&mut p, Ask::Playlist(17, 1), Ok(page));
         let action =
-            crate::qqview::tests::click_label("QQ 播放", 2, |ui, r| p.show(ui, r, &[], false));
+            crate::qqview::tests::click_label("播放", 2, |ui, r| p.show(ui, r, &[], false));
         let Action::OnlineSong { songs, slot } = action else {
             panic!("expected QQ playback")
         };

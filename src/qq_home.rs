@@ -398,7 +398,7 @@ pub(super) fn cover_art(ui: &Ui, art: Rect, texture: Option<TextureId>) {
     }
 }
 
-fn playlist(
+pub(super) fn playlist(
     ui: &mut Ui,
     r: Rect,
     item: &Collection,
@@ -551,7 +551,7 @@ pub(super) fn new_song(
         },
         tint,
     );
-    label(ui, r.right() - 71., y, "QQ 播放", 14., 1, tint, 67.);
+    label(ui, r.right() - 71., y, "播放", 14., 1, tint, 67.);
     resp.on_hover_ui(|ui| {
         ui.label(&song.title);
         if !song.artist.is_empty() {
@@ -657,7 +657,7 @@ mod tests {
             "首发",
             "歌手",
             "3:51",
-            "QQ 播放",
+            "播放",
         ] {
             assert!(
                 visible.contains_key(label),
@@ -670,7 +670,7 @@ mod tests {
             frame(&ctx, &home, Some(visible["歌单1"])).0,
             Some(Action::OnlineList(9001))
         ));
-        let (play, _, _) = frame(&ctx, &home, Some(visible["QQ 播放"]));
+        let (play, _, _) = frame(&ctx, &home, Some(visible["播放"]));
         assert!(
             matches!(play, Some(Action::OnlineSong { songs: queue, slot: 0 }) if queue == songs)
         );

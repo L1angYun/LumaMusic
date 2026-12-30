@@ -924,7 +924,29 @@ pub(crate) fn verify_replacement(
     extension: &str,
     target: f32,
 ) -> Result<(), String> {
-    if !reader.is_complete() || !target.is_finite() || target < 0. {
+    verify_replacement_core(reader, extension, target, true)
+}
+
+/// Native QQ Music streams are handed to the decoder while the transfer is
+/// still running. Their probe may therefore start before the body finishes,
+/// but it still has to seek to the target clock and decode a full 40 ms frame
+/// from the bytes that have arrived; reads wait for the producer at most until
+/// the data or a transfer error shows up.
+pub(crate) fn verify_replacement_native(
+    reader: &Reader,
+    extension: &str,
+    target: f32,
+) -> Result<(), String> {
+    verify_replacement_core(reader, extension, target, false)
+}
+
+fn verify_replacement_core(
+    reader: &Reader,
+    extension: &str,
+    target: f32,
+    require_complete: bool,
+) -> Result<(), String> {
+    if (require_complete && !reader.is_complete()) || !target.is_finite() || target < 0. {
         return Err(TRANSFER_ERROR.into());
     }
     let input = Input::Stream {

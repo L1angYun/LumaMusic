@@ -3,6 +3,8 @@
 mod collection;
 #[path = "qq_home.rs"]
 mod home;
+#[path = "qq_phone.rs"]
+mod phone;
 #[path = "qq_personal.rs"]
 mod personal;
 #[path = "qq_public_list.rs"]
@@ -260,6 +262,7 @@ pub struct QqView {
     account: Option<String>,
     detail: Option<public_list::Detail>,
     feed: crate::qq_feed::Feed,
+    phone: phone::Phone,
     albums: crate::qq_feed::Albums,
     ranks: ranks::Ranks,
     collection: collection::Collection,
@@ -362,6 +365,7 @@ impl QqView {
         self.detail = None;
         self.section = match n {
             0..=3 => n,
+            5 => 5,
             _ => 4,
         };
     }
@@ -438,7 +442,7 @@ impl QqView {
                     ui,
                     slot(0.),
                     (width >= 104.).then_some(S::PlayFill),
-                    "QQ 播放",
+                    "播放",
                     true,
                 ) {
                     let recording = imported_song(mid, lists)
@@ -684,6 +688,7 @@ impl QqView {
                 }
                 let sections = [
                     (4, "推荐"),
+                    (5, if compact_width { "手机" } else { "手机推荐" }),
                     (0, "搜索"),
                     (3, "排行榜"),
                     (1, "本机歌单"),
@@ -695,6 +700,13 @@ impl QqView {
                     let w = match i {
                         0 | 4 => 44.,
                         3 => 58.,
+                        5 => {
+                            if compact_width {
+                                44.
+                            } else {
+                                78.
+                            }
+                        }
                         _ => 74.,
                     };
                     let area = rect(left, tabs_y, w, tabs_height);
@@ -775,6 +787,9 @@ impl QqView {
                     self.feed.begin(ui.ctx(), false);
                     self.feed.poll(ui.ctx());
                     return home::show(ui, content, &mut self.feed, self.playing);
+                }
+                if self.section == 5 {
+                    return phone::show(ui, content, &mut self.phone, self.playing);
                 }
                 if self.section == 3 {
                     if let Some((id, title)) = self.ranks.show(ui, content) {
@@ -1641,7 +1656,7 @@ fn result_row(
             if item.mid.is_empty() {
                 "搜索歌曲"
             } else if song {
-                "QQ 播放"
+                "播放"
             } else if copied(ui, copied_id) {
                 "已复制"
             } else {
@@ -2073,7 +2088,7 @@ mod tests {
         let mut select = |label, n| click_label(label, n, |ui, r| page.results(ui, r, &[]));
         assert!(matches!(select("播放全部", 0),
             Action::OnlineSong { slot: 0, songs } if songs == expected));
-        assert!(matches!(select("QQ 播放", 1),
+        assert!(matches!(select("播放", 1),
             Action::OnlineSong { slot: 2, songs } if songs == expected));
         assert!(matches!(select("测试歌曲", 1),
             Action::OnlineSong { slot: 2, songs } if songs == expected));
@@ -2210,7 +2225,7 @@ mod tests {
         page.submit(&ctx, Share::Song("Ab7".into()).url());
         let (_, controls) = frame(&ctx, &mut page, vec![], &[], &lists);
         assert!(controls.contains_key("复制分享") && !controls.contains_key("打开官网"));
-        let (action, _) = frame(&ctx, &mut page, click(controls["QQ 播放"]), &[], &lists);
+        let (action, _) = frame(&ctx, &mut page, click(controls["播放"]), &[], &lists);
         assert!(matches!(action, Some(Action::OnlineSong { songs, slot: 0 }) if songs == [source]));
         page.submit(&ctx, Share::Playlist(4242).url());
         let (_, controls) = frame(&ctx, &mut page, vec![], &[], &lists);

@@ -273,6 +273,88 @@ fn collection(row: Value) -> Option<Collection> {
     })
 }
 
+#[derive(Clone)]
+pub(crate) struct PhoneHome {
+    pub modules: Vec<PhoneModule>,
+}
+
+#[derive(Clone)]
+pub(crate) enum PhoneModule {
+    Songs {
+        key: String,
+        title: String,
+        subtitle: String,
+        songs: Vec<QqSong>,
+    },
+    Entries {
+        title: String,
+        subtitle: String,
+        entries: Vec<PhoneEntry>,
+    },
+    Exclusive {
+        title: String,
+        subtitle: String,
+        cards: Vec<PhoneCard>,
+    },
+    Groups {
+        title: String,
+        subtitle: String,
+        groups: Vec<PhoneGroup>,
+    },
+    Playlists {
+        title: String,
+        subtitle: String,
+        playlists: Vec<Collection>,
+    },
+    Podcasts {
+        title: String,
+        subtitle: String,
+        podcasts: Vec<PhonePodcast>,
+    },
+}
+
+#[derive(Clone)]
+pub(crate) struct PhoneEntry {
+    pub id: u64,
+    pub kind: u64,
+    pub subtype: u64,
+    pub title: String,
+    pub subtitle: String,
+    pub dirid: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CardKind {
+    Song,
+    Mix,
+    Playlist,
+}
+
+#[derive(Clone)]
+pub(crate) struct PhoneCard {
+    pub kind: CardKind,
+    pub title: String,
+    pub subtitle: String,
+    pub cover: Option<String>,
+    pub songs: Vec<QqSong>,
+    pub playlist: Option<Collection>,
+}
+
+#[derive(Clone)]
+pub(crate) struct PhoneGroup {
+    pub title: String,
+    pub cover: Option<String>,
+    pub songs: Vec<QqSong>,
+}
+
+#[derive(Clone)]
+pub(crate) struct PhonePodcast {
+    pub id: u64,
+    pub title: String,
+    pub subtitle: String,
+    pub cover: Option<String>,
+}
+
 pub(crate) fn playlists() -> Option<Vec<Collection>> {
     let reply = PORT.get()?.request(Query::Playlists, WAIT)?;
     let lists: Vec<_> = reply.items.into_iter().filter_map(collection).collect();
@@ -449,4 +531,5 @@ mod tests {
         let list=collection(json!({"id":1,"title":"演示","creator":"","plays":2,"count":10,"cover":"https://invalid.example/x"})).unwrap();
         assert!(list.cover.is_none());
     }
+
 }

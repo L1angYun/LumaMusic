@@ -203,6 +203,69 @@ impl LoginStore {
         let bytes = process(&self.0.read()?, false, LOGIN_PURPOSE).ok_or(LOAD_ERROR)?;
         serde_json::from_slice(&bytes).map_err(|_| LOAD_ERROR.to_owned())
     }
+
+    /// One-time bridge for an existing local QQ Music sign-in.  The old
+    /// helper stored a plain JSON grant; importing it here means Luma no
+    /// longer needs that helper at runtime, and later launches use only the
+    /// protected Luma copy.
+    pub(crate) fn import_legacy_core(&mut self) -> Result<(), String> {
+        if self.exists() {
+            return Ok(());
+        }
+        let home = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+            .ok_or_else(|| SAVE_ERROR.to_owned())?;
+        let path = home.join(".qqmusic-core").join("credential.json");
+        let meta = std::fs::metadata(&path).map_err(|_| SAVE_ERROR.to_owned())?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() > 64 * 1024 {
+            return Err(SAVE_ERROR.into());
+        }
+        let mut bytes = Zeroizing::new(Vec::new());
+        File::open(&path)
+            .and_then(|f| f.take(64 * 1024 + 1).read_to_end(&mut bytes))
+            .map_err(|_| SAVE_ERROR.to_owned())?;
+        let legacy: LegacyGrant =
+            serde_json::from_slice(&bytes).map_err(|_| SAVE_ERROR.to_owned())?;
+        let grant = qqmusic_api::Credential {
+            openid: legacy.openid,
+            refresh_token: legacy.refresh_token,
+            access_token: legacy.access_token,
+            expired_at: legacy.expired_at,
+            musicid: legacy.musicid,
+            musickey: legacy.musickey,
+            unionid: legacy.unionid,
+            str_musicid: legacy.str_musicid,
+            refresh_key: legacy.refresh_key,
+            musickey_create_time: legacy.musickey_create_time,
+            key_expires_in: legacy.key_expires_in,
+            encrypt_uin: legacy.encrypt_uin,
+            login_type: legacy.login_type,
+            ..Default::default()
+        };
+        if grant.musicid <= 0 || grant.str_musicid.is_empty() || grant.musickey.is_empty() {
+            return Err(SAVE_ERROR.into());
+        }
+        self.remember(&grant)
+    }
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct LegacyGrant {
+    openid: String,
+    refresh_token: String,
+    access_token: String,
+    expired_at: i64,
+    musicid: i64,
+    musickey: String,
+    unionid: String,
+    str_musicid: String,
+    refresh_key: String,
+    musickey_create_time: i64,
+    key_expires_in: i64,
+    encrypt_uin: String,
+    login_type: i64,
 }
 
 #[cfg(test)]

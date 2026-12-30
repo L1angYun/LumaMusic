@@ -45,7 +45,11 @@ pub(super) struct Account {
 impl Account {
     #[cfg(windows)]
     pub(super) fn restore_saved(&mut self, ctx: &Context) {
-        self.saved = crate::qq_grant::LoginStore::default().exists();
+        let mut store = crate::qq_grant::LoginStore::default();
+        if !store.exists() {
+            let _ = store.import_legacy_core();
+        }
+        self.saved = store.exists();
         if self.saved {
             self.begin(ctx, Job::Restore);
         }

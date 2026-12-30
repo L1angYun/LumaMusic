@@ -1,6 +1,8 @@
 //! One user-selected, already authorized, ordinary audio stream. No account,
 //! URL discovery, retries, persistent cache or format-specific decryption.
 use crate::progressive::{self, Reader};
+use crate::qq_phone_stream::PhoneSource;
+use qqmusic_api::qmc::{self, Qmc2Map, Qmc2Rc4};
 use std::{
     io::{Read, Write},
     sync::{
@@ -17,12 +19,12 @@ use std::{
 use ureq::{Agent, http::HeaderMap};
 use zeroize::Zeroizing;
 
-const LIMIT: u64 = 128 * 1024 * 1024;
+const LIMIT: u64 = 512 * 1024 * 1024;
 const PREFIX: usize = 32 * 1024;
 const BAD_ADDRESS: &str = "播放地址不可用，请重新选择歌曲";
 const UNAVAILABLE: &str = "无法连接音乐服务，请稍后重试";
 const BAD_AUDIO: &str = "没有收到支持的普通音频";
-const TOO_LARGE: &str = "单首在线音频不能超过 128 MiB";
+const TOO_LARGE: &str = "单首在线音频不能超过 512 MiB";
 const INCOMPLETE: &str = "在线音频传输中断，请重试";
 const CANCELLED: &str = "已取消在线播放";
 
@@ -37,6 +39,7 @@ pub(crate) struct Stream {
     cancelled: Arc<AtomicBool>,
     source: Option<(Reader, &'static str)>,
     probe: Option<Probe>,
+    native: bool,
 }
 
 struct Probe {
@@ -67,8 +70,9 @@ impl Stream {
     }
 
     /// A first play is progressive. For an in-flight change, leave the old
-    /// audio audible while the new transfer finishes and proves it can seek.
-    /// Neither the network producer nor the UI ever waits for a decoder.
+    /// audio audible while the new transfer proves it can seek at the target
+    /// position. HTTP sources still wait for a complete body; native QQ Music
+    /// streams are probed as soon as the target bytes have arrived.
     pub(crate) fn poll_replacement(&mut self, target: f32) -> Option<Ready> {
         if self.source.is_none()
             && let Err(e) = self.poll()?
@@ -79,7 +83,7 @@ impl Stream {
         if reader.error().is_some() || self.cancelled.load(Acquire) {
             return Some(Err(INCOMPLETE.into()));
         }
-        if !reader.is_complete() {
+        if !self.native && !reader.is_complete() {
             return None;
         }
         if let Some(check) = &self.probe {
@@ -99,11 +103,17 @@ impl Stream {
         let (tx, result) = mpsc::channel();
         let reader = reader.clone();
         let ext = *ext;
+        let native = self.native;
         let started = std::time::Instant::now();
         if thread::Builder::new()
             .name("Luma quality probe".into())
             .spawn(move || {
-                let _ = tx.send(crate::audio::verify_replacement(&reader, ext, target));
+                let check = if native {
+                    crate::audio::verify_replacement_native(&reader, ext, target)
+                } else {
+                    crate::audio::verify_replacement(&reader, ext, target)
+                };
+                let _ = tx.send(check);
             })
             .is_err()
         {
@@ -144,6 +154,18 @@ pub(crate) fn open(url: Zeroizing<String>) -> Result<Stream, String> {
     start(move |cancelled, ready| fetch(url, cancelled, ready))
 }
 
+/// Open a QQ Music stream resolved in-process. The background worker fetches
+/// the CDN bytes and decrypts QMCv2 content on the fly by absolute offset.
+/// Neither the URL nor the ekey leaves this stream.
+pub(crate) fn open_phone(source: PhoneSource) -> Result<Stream, String> {
+    if !allowed(&source.url) {
+        return Err(BAD_ADDRESS.into());
+    }
+    let mut stream = start(move |cancelled, ready| fetch_native(source, cancelled, ready))?;
+    stream.native = true;
+    Ok(stream)
+}
+
 fn start(
     run: impl FnOnce(&AtomicBool, &mut Pending) -> Outcome<()> + Send + 'static,
 ) -> Result<Stream, String> {
@@ -165,6 +187,7 @@ fn start(
         cancelled,
         source: None,
         probe: None,
+        native: false,
     })
 }
 
@@ -197,7 +220,11 @@ fn allowed(url: &str) -> bool {
         })
 }
 
-fn fetch(url: Zeroizing<String>, cancelled: &AtomicBool, ready: &mut Pending) -> Outcome<()> {
+fn fetch(
+    url: Zeroizing<String>,
+    cancelled: &AtomicBool,
+    ready: &mut Pending,
+) -> Outcome<()> {
     let agent: Agent = Agent::config_builder()
         .https_only(true)
         .proxy(None)
@@ -237,6 +264,200 @@ fn fetch(url: Zeroizing<String>, cancelled: &AtomicBool, ready: &mut Pending) ->
         .limit(LIMIT)
         .reader();
     pump(body, info, cancelled, ready, LIMIT)
+}
+
+/// QMCv2 stream cipher selected by key length, matching the reference client.
+enum Cipher {
+    Map(Qmc2Map),
+    Rc4(Qmc2Rc4),
+}
+
+impl Cipher {
+    fn new(ekey: &str) -> Outcome<Self> {
+        let key = Zeroizing::new(qmc::ekey_decrypt(ekey).map_err(|_| BAD_AUDIO)?);
+        if key.len() > 300 {
+            Ok(Self::Rc4(Qmc2Rc4::new(&key).map_err(|_| BAD_AUDIO)?))
+        } else {
+            Ok(Self::Map(Qmc2Map::new(&key).map_err(|_| BAD_AUDIO)?))
+        }
+    }
+
+    fn decrypt(&self, data: &[u8], offset: usize) -> Vec<u8> {
+        match self {
+            Self::Map(cipher) => cipher.decrypt(data, offset),
+            Self::Rc4(cipher) => cipher.decrypt(data, offset),
+        }
+    }
+}
+
+fn fetch_native(source: PhoneSource, cancelled: &AtomicBool, ready: &mut Pending) -> Outcome<()> {
+    let cipher = if source.encrypted {
+        let Some(ekey) = source.ekey.as_deref() else {
+            return Err(BAD_AUDIO);
+        };
+        Some(Cipher::new(ekey)?)
+    } else {
+        None
+    };
+    let agent: Agent = Agent::config_builder()
+        .https_only(true)
+        .proxy(None)
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .max_response_header_size(16 * 1024)
+        .timeout_resolve(Some(Duration::from_secs(4)))
+        .timeout_connect(Some(Duration::from_secs(6)))
+        .timeout_per_write(Some(Duration::from_secs(5)))
+        .timeout_per_read(Some(Duration::from_secs(10)))
+        .timeout_recv_response(Some(Duration::from_secs(10)))
+        .timeout_global(Some(Duration::from_secs(600)))
+        .build()
+        .into();
+    if cancelled.load(Acquire) {
+        return Err(CANCELLED);
+    }
+    let request = agent
+        .get(source.url.as_str())
+        .header(
+            "Accept",
+            "audio/*, application/ogg, application/octet-stream",
+        )
+        .header("Accept-Encoding", "identity")
+        .header("Referer", "https://y.qq.com/")
+        .header("Cache-Control", "no-store")
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        );
+    // Zeroize and drop the signed URL / ekey before touching the network.
+    drop(source);
+    let response = request.call().map_err(|_| UNAVAILABLE)?;
+    let info = inspect_native(
+        response.status().as_u16(),
+        response.headers(),
+        response.body().content_length(),
+    )?;
+    let body = response
+        .into_body()
+        .into_with_config()
+        .limit(LIMIT)
+        .reader();
+    pump_native(body, info, cipher.as_ref(), cancelled, ready)
+}
+
+// The CDN may omit or use a generic MIME type for encrypted files, so only the
+// transport framing is checked here; the decrypted container is identified
+// from its own signature in `pump_native`.
+fn inspect_native(status: u16, headers: &HeaderMap, length: Option<u64>) -> Outcome<Media> {
+    if status != 200 {
+        return Err(BAD_ADDRESS);
+    }
+    if headers.contains_key("content-range")
+        || single(headers, "content-encoding")?.is_some_and(|s| !s.eq_ignore_ascii_case("identity"))
+        || single(headers, "transfer-encoding")?
+            .is_some_and(|s| length.is_some() || !s.eq_ignore_ascii_case("chunked"))
+    {
+        return Err(BAD_AUDIO);
+    }
+    if let Some(raw) = single(headers, "content-length")?
+        && (!raw.bytes().all(|b| b.is_ascii_digit())
+            || Some(raw.parse::<u64>().map_err(|_| BAD_AUDIO)?) != length)
+    {
+        return Err(BAD_AUDIO);
+    }
+    if let Some(mime) = single(headers, "content-type")? {
+        let mime = mime
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        // Reject obvious non-audio error pages served with HTTP 200.
+        if matches!(
+            mime.as_str(),
+            "application/json" | "text/html" | "text/plain" | "application/xml" | "text/xml"
+        ) {
+            return Err(BAD_AUDIO);
+        }
+    }
+    if length.is_some_and(|n| n > LIMIT) {
+        return Err(TOO_LARGE);
+    }
+    if length.is_some_and(|n| n < 16) {
+        return Err(BAD_AUDIO);
+    }
+    Ok(Media {
+        length,
+        format: None,
+    })
+}
+
+fn pump_native(
+    mut body: impl Read,
+    info: Media,
+    cipher: Option<&Cipher>,
+    cancelled: &AtomicBool,
+    pending: &mut Pending,
+) -> Outcome<()> {
+    let (mut writer, reader) = progressive::channel_with_limit(info.length, LIMIT);
+    let mut head = [0u8; 16];
+    let mut filled = 0;
+    let mut total: u64 = 0;
+    let mut buf = vec![0u8; PREFIX];
+    let mut ext: Option<&'static str> = None;
+    loop {
+        if reader.error().is_some() {
+            return Err(CANCELLED);
+        }
+        let n = (LIMIT - total + 1).min(buf.len() as u64) as usize;
+        let count = read_part(&mut body, &mut buf[..n], cancelled)?;
+        if count == 0 {
+            break;
+        }
+        let offset = total as usize;
+        total += count as u64;
+        if total > LIMIT {
+            return Err(TOO_LARGE);
+        }
+        let plain = match cipher {
+            Some(cipher) => cipher.decrypt(&buf[..count], offset),
+            None => buf[..count].to_vec(),
+        };
+        writer.write_all(&plain).map_err(|_| INCOMPLETE)?;
+        if filled < head.len() {
+            let take = (head.len() - filled).min(plain.len());
+            head[filled..filled + take].copy_from_slice(&plain[..take]);
+            filled += take;
+        }
+        if ext.is_none() && filled == head.len() {
+            ext = Some(identify(&head)?);
+        }
+        if pending.is_some()
+            && let Some(found) = ext
+            && total >= PREFIX as u64
+            && info.length != Some(total)
+        {
+            publish(pending, &reader, found)?;
+        }
+    }
+    if total == 0 {
+        return Err(BAD_AUDIO);
+    }
+    writer.finish().map_err(|_| INCOMPLETE)?;
+    if pending.is_some() {
+        let ext = ext.ok_or(BAD_AUDIO)?;
+        // A complete short body is probed before handoff so a signature
+        // followed by garbage is refused without disturbing playback.
+        let mut decoder = rodio::Decoder::builder()
+            .with_data(reader.clone())
+            .with_byte_len(total)
+            .with_hint(ext)
+            .build()
+            .map_err(|_| BAD_AUDIO)?;
+        decoder.next().ok_or(BAD_AUDIO)?;
+        publish(pending, &reader, ext)?;
+    }
+    Ok(())
 }
 
 fn single<'a>(headers: &'a HeaderMap, key: &'static str) -> Outcome<Option<&'a str>> {
@@ -307,7 +528,12 @@ fn identify(data: &[u8; 16]) -> Outcome<&'static str> {
         (b"RIFF" | b"RF64", _, b"WAVE") => Ok("wav"),
         (b"fLaC", _, _) => Ok("flac"),
         (b"OggS", _, _) if data[4] == 0 => Ok("ogg"),
-        (_, b"ftyp", b"M4A " | b"isom" | b"mp41" | b"mp42") => Ok("m4a"),
+        (
+            _,
+            b"ftyp",
+            b"M4A " | b"M4B " | b"isom" | b"iso2" | b"iso5" | b"iso6" | b"dash" | b"mp41"
+            | b"mp42" | b"NDAS" | b"MSNV",
+        ) => Ok("m4a"),
         _ if data[0] == 0xff && data[1] & 0xf6 == 0xf0 => Ok("aac"),
         _ if &data[..3] == b"ID3"
             && (2..=4).contains(&data[3])
@@ -487,6 +713,14 @@ mod tests {
     }
 
     #[test]
+    fn native_streams_are_validated_like_regular_https_audio_hosts() {
+        assert!(allowed("https://isure.stream.qqmusic.qq.com/C400abc.m4a?vkey=1"));
+        assert!(allowed("https://isure.stream.qqmusic.qq.com/F000abc.flac"));
+        assert!(!allowed("http://isure.stream.qqmusic.qq.com/F000abc.flac"));
+        assert!(!allowed("https://127.0.0.1/F000abc.flac"));
+    }
+
+    #[test]
     fn only_complete_unencoded_audio_responses_are_accepted() {
         let headers = response("Audio/WAV; rate=8000");
         assert_eq!(inspect(200, &headers, None).unwrap().format, Some("wav"));
@@ -616,6 +850,124 @@ mod tests {
                 thread::sleep(Duration::from_millis(1));
             }
         }
+    }
+
+    #[test]
+    fn native_replacement_is_probed_before_the_download_finishes() {
+        let data = silence(PREFIX * 2);
+        let info = Media {
+            length: Some(data.len() as u64),
+            format: None,
+        };
+        let split = PREFIX + 4096;
+        let (entered, blocked) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let body = Cursor::new(data[..split].to_vec())
+            .chain(Gate(entered, resume))
+            .chain(Cursor::new(data[split..].to_vec()));
+        let mut stream = start(move |stop, pending| pump_native(body, info, None, stop, pending))
+            .expect("native worker");
+        stream.native = true;
+        // The first prefix is handed over while the rest is still in flight.
+        let before = std::time::Instant::now();
+        let (reader, ext) = loop {
+            if let Some(handoff) = stream.poll() {
+                break handoff.expect("prefix handoff");
+            }
+            assert!(before.elapsed() < WAIT);
+            thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(ext, "wav");
+        assert!(!reader.is_complete());
+        blocked.recv_timeout(WAIT).unwrap();
+        // 0.5 s of 8 kHz mono PCM lives well inside the delivered prefix.
+        let before = std::time::Instant::now();
+        let answer = loop {
+            if let Some(answer) = stream.poll_replacement(0.5) {
+                break answer;
+            }
+            assert!(before.elapsed() < WAIT);
+            thread::sleep(Duration::from_millis(1));
+        };
+        if let Err(error) = &answer {
+            panic!("native replacement rejected: {error}");
+        }
+        assert!(!reader.is_complete());
+        release.send(()).unwrap();
+        reader.wait_finished().unwrap();
+    }
+
+    #[test]
+    fn native_chunks_are_decrypted_at_their_absolute_offsets() {
+        let key = b"0123456789abcdef";
+        let cipher = Cipher::Map(Qmc2Map::new(key).unwrap());
+        let plain = silence(PREFIX + 4096);
+        // The map cipher is symmetric, so decrypting the plaintext yields the
+        // wire format the CDN would serve for this key.
+        let wire = cipher.decrypt(&plain, 0);
+        struct Chunks<'a>(&'a [u8], usize);
+        impl Read for Chunks<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = self.1.min(buf.len()).min(self.0.len());
+                buf[..n].copy_from_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                Ok(n)
+            }
+        }
+        let info = Media {
+            length: Some(wire.len() as u64),
+            format: None,
+        };
+        let (tx, rx) = mpsc::sync_channel(1);
+        let done = pump_native(
+            Chunks(&wire, 7),
+            info,
+            Some(&cipher),
+            &AtomicBool::new(false),
+            &mut Some(tx),
+        );
+        assert_eq!(done, Ok(()));
+        let (mut reader, ext) = rx.try_recv().unwrap().unwrap();
+        assert_eq!(ext, "wav");
+        let mut decoded = Vec::new();
+        reader.read_to_end(&mut decoded).unwrap();
+        assert_eq!(decoded, plain);
+    }
+
+    #[test]
+    fn native_short_bodies_are_decoded_before_handoff() {
+        let data = silence(8044);
+        let info = Media {
+            length: Some(data.len() as u64),
+            format: None,
+        };
+        let (tx, rx) = mpsc::sync_channel(1);
+        let done = pump_native(
+            Cursor::new(data.clone()),
+            info,
+            None,
+            &AtomicBool::new(false),
+            &mut Some(tx),
+        );
+        assert_eq!(done, Ok(()));
+        let (mut reader, ext) = rx.try_recv().unwrap().unwrap();
+        assert_eq!(ext, "wav");
+        let mut decoded = Vec::new();
+        reader.read_to_end(&mut decoded).unwrap();
+        assert_eq!(decoded, data);
+        let junk = Media {
+            length: None,
+            format: None,
+        };
+        let (tx, rx) = mpsc::sync_channel(1);
+        let done = pump_native(
+            Cursor::new(b"<html>missing</html>".to_vec()),
+            junk,
+            None,
+            &AtomicBool::new(false),
+            &mut Some(tx),
+        );
+        assert!(done.is_err() && rx.try_recv().is_err());
     }
 
     #[test]

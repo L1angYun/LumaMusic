@@ -93,7 +93,10 @@ pub(crate) fn public_url(input: &str) -> Option<String> {
     let route = match host.as_str() {
         "music-file.y.qq.com" => path.strip_prefix("songlist/")?,
         "qpic.y.qq.com" => path.strip_prefix("music_cover/")?,
-        "y.qq.com" | "y.gtimg.cn" => path.strip_prefix("music/photo_new/")?,
+        "y.qq.com" => path
+            .strip_prefix("music/photo_new/")
+            .or_else(|| path.strip_prefix("music/common/upload/"))?,
+        "y.gtimg.cn" => path.strip_prefix("music/photo_new/")?,
         _ => return None,
     };
     let mut parts = route.rsplit('/');
@@ -110,8 +113,12 @@ pub(crate) fn public_url(input: &str) -> Option<String> {
                 .and_then(|v| v.split_once("/h/"))
                 .is_some_and(|(w, h)| size(w) && size(h)),
             "qpic.y.qq.com" => matches!(q, "n=0" | "n=1"),
-            _ => q.strip_prefix("max_age=").is_some_and(|v| {
-                (1..=10).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_digit())
+            _ => q.split('&').all(|part| match part.split_once('=') {
+                Some(("max_age", v)) => {
+                    (1..=10).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_digit())
+                }
+                Some(("n", "0" | "1")) | Some(("nowebp", "0" | "1")) => true,
+                _ => false,
             }),
         };
         if !allowed {
@@ -345,6 +352,10 @@ mod tests {
             "https://qpic.y.qq.com/music_cover/Example/0",
             "https://y.qq.com/music/photo_new/T002R300x300M000abc.jpg?max_age=2592000",
             "https://y.gtimg.cn/music/photo_new/abc.webp",
+            "https://y.qq.com/music/common/upload/t_cm3_photo_publish/10193611.png",
+            "https://y.qq.com/music/common/upload/recommend_config/5651673.png",
+            "https://y.qq.com/music/common/upload/ocs/e2c14f284a45818977f710d8693ba282.jpg?max_age=2592000&n=1",
+            "https://y.qq.com/music/common/upload/recommend_config/7169429.jpg?nowebp=1",
         ] {
             assert_eq!(public_url(url).as_deref(), Some(url));
         }
@@ -374,6 +385,9 @@ mod tests {
             "https://y.qq.com/music/photo_new/track.m4a.jpg",
             r"https://y.gtimg.cn/music/photo_new/id\a.png",
             "https://y.qq.com/music/photo_new/a.png\r\n",
+            "https://y.qq.com/music/common/upload/../a.png",
+            "https://y.qq.com/music/common/upload/a.jpg?nowebp=2",
+            "https://y.qq.com/music/common/upload/a.jpg?n=1&token=foo",
         ] {
             assert!(public_url(url).is_none(), "{url}");
         }

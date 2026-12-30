@@ -12,25 +12,21 @@ pub(super) struct Catalog {
 }
 #[derive(Default)]
 struct Labels {
-    sq: bool,
     extra: Vec<&'static str>,
 }
 impl Labels {
     fn new(codes: &[u16]) -> Self {
-        let mut labels = Self {
-            sq: codes.contains(&700),
-            ..Default::default()
-        };
+        let mut labels = Self::default();
         for (name, group) in [
             ("臻品母带", &[5500u16][..]),
-            ("Hi-Res", &[2400]),
+            ("Hi-Res无损品质", &[2400]),
             ("杜比全景声", &[4000, 4100, 4200, 4300]),
-            ("臻品全景声", &[5200, 5300]),
-            ("银河 5.1", &[5000]),
-            ("银河", &[4500]),
-            ("黑胶", &[2500]),
-            ("Ogg 1000k", &[1000]),
-            ("Ogg 640k", &[640]),
+            ("臻品全景声", &[4500, 5200, 5300]),
+            ("5.1声道", &[5000]),
+            ("黑胶音质", &[2500]),
+            ("臻品音质2.0", &[330]),
+            ("360 Reality Audio", &[3500]),
+            ("DTS:X", &[3000]),
         ] {
             if group.iter().any(|code| codes.contains(code)) {
                 labels.extra.push(name);
@@ -82,9 +78,6 @@ impl Catalog {
     pub(super) fn retry_on_open(&mut self) {
         self.failed = false;
     }
-    pub(super) fn sq_listed(&self) -> bool {
-        self.labels.as_ref().is_some_and(|labels| labels.sq)
-    }
     pub(super) fn context(&self) -> Option<String> {
         // Keep the centered modal anchored while lookup results arrive.
         if self.pending.is_some() {
@@ -98,7 +91,7 @@ impl Catalog {
             return Some("曲库未列出其他音质".into());
         }
         let names = extra.join("、");
-        Some(format!("暂不支持的音质  ·  {names}"))
+        Some(format!("曲库另列有  ·  {names}"))
     }
 }
 
@@ -108,8 +101,7 @@ mod tests {
     #[test]
     fn catalog_formats_deduplicate_related_labels_and_cannot_set_playback_state() {
         let info = Labels::new(&[128, 320, 5500, 700, 4000, 4300, 2400, 5500, 1234]);
-        assert_eq!(info.extra, ["臻品母带", "Hi-Res", "杜比全景声"]);
-        assert!(info.sq);
+        assert_eq!(info.extra, ["臻品母带", "Hi-Res无损品质", "杜比全景声"]);
         let mut c = Catalog {
             mid: "A".to_owned(),
             ..Default::default()
@@ -119,9 +111,9 @@ mod tests {
         assert!(c.context().is_some());
         tx.send(Some(vec![320, 700])).unwrap();
         c.update(&Context::default(), "A");
-        assert!(c.sq_listed() && c.context().is_some() && !c.failed);
+        assert!(c.context().is_some() && !c.failed);
         c.update(&Context::default(), "");
-        assert!(!c.sq_listed() && c.context().is_none());
+        assert!(c.context().is_none());
     }
     #[test]
     fn failed_or_empty_lookup_keeps_the_quality_modal_still_and_can_retry() {
@@ -134,7 +126,7 @@ mod tests {
             };
             tx.send(result).unwrap();
             c.update(&Context::default(), "A");
-            assert!(c.failed && !c.sq_listed() && c.context().is_some());
+            assert!(c.failed && c.context().is_some());
             c.retry_on_open();
             assert!(!c.failed);
         }
@@ -149,6 +141,6 @@ mod tests {
         };
         c.update(&Context::default(), "");
         assert!(tx.send(Some(vec![700, 5500])).is_err());
-        assert!(!c.sq_listed() && c.context().is_none());
+        assert!(c.context().is_none());
     }
 }

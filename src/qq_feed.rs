@@ -109,7 +109,7 @@ struct Job {
 }
 
 #[derive(Default)]
-struct Covers {
+pub(crate) struct Covers {
     textures: HashMap<String, TextureHandle>,
     queue: Arc<Mutex<VecDeque<Job>>>,
     workers: Vec<SyncSender<()>>,
@@ -119,6 +119,35 @@ struct Covers {
 }
 
 impl Covers {
+    /// Replace the bounded artwork queue with explicit public URLs.  Used by
+    /// the phone recommendation page, which mixes covers from several modules.
+    pub(crate) fn replace_urls(&mut self, urls: &[String], limit: usize) -> usize {
+        let mut wanted = Vec::new();
+        for url in urls.iter().take(limit) {
+            if !url.is_empty() && !wanted.contains(url) {
+                wanted.push(url.clone());
+            }
+        }
+        self.textures.retain(|url, _| wanted.contains(url));
+        let (done, ready) = mpsc::channel();
+        let jobs: VecDeque<_> = wanted
+            .into_iter()
+            .filter(|url| !self.textures.contains_key(url))
+            .map(|url| Job {
+                url: url.clone(),
+                done: done.clone(),
+            })
+            .collect();
+        let count = jobs.len();
+        self.ready = (count != 0).then_some(ready);
+        *self.queue.lock().unwrap() = jobs;
+        count
+    }
+
+    pub(crate) fn texture(&self, url: &str) -> Option<TextureId> {
+        self.textures.get(url).map(TextureHandle::id)
+    }
+
     /// Swap the queue and reply channel together. In-flight requests from the
     /// previous page can finish, but their old receiver will have been dropped.
     fn replace(&mut self, lists: &[Collection]) -> usize {
@@ -148,7 +177,7 @@ impl Covers {
         count
     }
 
-    fn dispatch(&mut self, ctx: &Context, count: usize) {
+    pub(crate) fn dispatch(&mut self, ctx: &Context, count: usize) {
         if count == 0 {
             return;
         }
@@ -185,7 +214,7 @@ impl Covers {
         }
     }
 
-    fn upload(&mut self, ctx: &Context) {
+    pub(crate) fn upload(&mut self, ctx: &Context) {
         let Some(ready) = &self.ready else {
             return;
         };

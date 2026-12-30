@@ -813,7 +813,7 @@ impl ServerRow<'_> {
                 ui,
                 link.left() + 6.,
                 y,
-                if search { "搜索歌曲" } else { "QQ 播放" },
+                if search { "搜索歌曲" } else { "播放" },
                 14.,
                 0,
                 tint,
@@ -1215,7 +1215,7 @@ mod tests {
         let mut view = Collection::default();
         view.server_ready(&available("a"));
         for (occurrence, slot) in [(0, 0), (1, 2)] {
-            let action = crate::qqview::tests::click_label("QQ 播放", occurrence, |ui, r| {
+        let action = crate::qqview::tests::click_label("播放", occurrence, |ui, r| {
                 view.show(ui, r, &[], &lists)
             });
             assert!(matches!(action, Action::OnlineSong { songs, slot: i }
@@ -1223,7 +1223,7 @@ mod tests {
         }
         view.server_ready(&Arc::default());
         view.pending_only = true;
-        let action = crate::qqview::tests::click_label("QQ 播放", 0, |ui, r| {
+        let action = crate::qqview::tests::click_label("播放", 0, |ui, r| {
             view.show(ui, r, &[], &lists)
         });
         assert_eq!(view.pending, [1, 2]);

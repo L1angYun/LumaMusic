@@ -22,11 +22,14 @@ pub(crate) use browse::{song_search, works};
 pub(crate) use rankings::{Chart, chart, charts};
 #[path = "qq_catalog_native.rs"]
 mod catalog;
+#[path = "qq_native_phone.rs"]
+mod phone_data;
 #[path = "qq_native_words.rs"]
 mod lyrics;
 #[path = "qq_own_library.rs"]
 mod own;
 pub(crate) use catalog::playlist;
+pub(crate) use phone_data::home as phone_home;
 pub(crate) use lyrics::{join_notes, text_lines as readable_word_lines, words};
 pub(crate) use own::{Directory, daily, mine};
 
@@ -118,6 +121,17 @@ fn client() -> Result<Shared, String> {
     }
     fresh()
 }
+
+/// Signed-in client for personal pages such as the phone recommendations.
+/// These pages never silently fall back to an anonymous account.
+pub(crate) fn provided_client() -> Result<Arc<Client>, String> {
+    signed_client()
+}
+
+/// Shared Tokio runtime used by the native QQ Music modules.
+pub(crate) fn runtime_ref() -> Result<&'static Runtime, String> {
+    runtime()
+}
 fn signed_client() -> Result<Shared, String> {
     ACCOUNT
         .read()
@@ -173,51 +187,155 @@ fn message(category: ErrorCategory) -> String {
 pub(crate) enum Quality {
     #[default]
     Auto,
-    Smooth,
     Standard,
     High,
+    Nac,
     Lossless,
+    HiRes,
+    FiveOne,
+    Virtuoso,
+    Galaxy,
+    Master,
+    Dolby,
+    Vinyl,
+    Spatial360,
+    Dts,
 }
 impl Quality {
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 14] = [
         Self::Auto,
-        Self::Smooth,
         Self::Standard,
         Self::High,
+        Self::Nac,
         Self::Lossless,
+        Self::HiRes,
+        Self::FiveOne,
+        Self::Virtuoso,
+        Self::Galaxy,
+        Self::Master,
+        Self::Dolby,
+        Self::Vinyl,
+        Self::Spatial360,
+        Self::Dts,
     ];
     pub(crate) fn key(self) -> &'static str {
         match self {
             Self::Auto => "auto",
-            Self::Smooth => "smooth",
             Self::Standard => "standard",
             Self::High => "high",
+            Self::Nac => "nac",
             Self::Lossless => "lossless",
+            Self::HiRes => "hires",
+            Self::FiveOne => "5.1",
+            Self::Virtuoso => "virtuoso",
+            Self::Galaxy => "galaxy",
+            Self::Master => "master",
+            Self::Dolby => "dolby",
+            Self::Vinyl => "vinyl",
+            Self::Spatial360 => "spatial360",
+            Self::Dts => "dts",
         }
     }
     pub(crate) fn from_key(s: Option<&str>) -> Self {
-        Self::ALL
-            .into_iter()
-            .find(|q| Some(q.key()) == s)
-            .unwrap_or_default()
+        match s {
+            // Older builds persisted one key per internal bitrate.  Keep
+            // those settings working by folding them into the user-facing
+            // tier they belong to.
+            Some("smooth") => Self::Standard,
+            Some("ogg640") | Some("multi1000") => Self::High,
+            Some("galaxy51") => Self::FiveOne,
+            Some("spatial714") | Some("spatial916") => Self::Galaxy,
+            Some("dolby448") | Some("dolby1500") | Some("dolby_eac3") => Self::Dolby,
+            _ => Self::ALL
+                .into_iter()
+                .find(|q| Some(q.key()) == s)
+                .unwrap_or_default(),
+        }
     }
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Auto => "自动",
-            Self::Smooth => "流畅",
+            Self::Standard => "标准品质",
+            Self::High => "HQ高品质",
+            Self::Nac => "NAC品质",
+            Self::Lossless => "SQ无损品质",
+            Self::HiRes => "Hi-Res无损品质",
+            Self::FiveOne => "5.1声道",
+            Self::Virtuoso => "臻品音质2.0",
+            Self::Galaxy => "臻品全景声",
+            Self::Master => "臻品母带",
+            Self::Dolby => "杜比全景声",
+            Self::Vinyl => "黑胶音质",
+            Self::Spatial360 => "360 Reality Audio",
+            Self::Dts => "DTS:X",
+        }
+    }
+    /// Compact name for the now-playing pill.
+    pub(crate) fn short(self) -> &'static str {
+        match self {
+            Self::Auto => "自动",
             Self::Standard => "标准",
-            Self::High => "高品质",
-            Self::Lossless => "无损",
+            Self::High => "HQ",
+            Self::Nac => "NAC",
+            Self::Lossless => "SQ",
+            Self::HiRes => "Hi-Res",
+            Self::FiveOne => "5.1",
+            Self::Virtuoso => "臻品音质",
+            Self::Galaxy => "全景声",
+            Self::Master => "母带",
+            Self::Dolby => "杜比",
+            Self::Vinyl => "黑胶",
+            Self::Spatial360 => "360RA",
+            Self::Dts => "DTS",
         }
     }
     pub(crate) fn detail(self) -> &'static str {
         match self {
-            Self::Auto => "从当前可播音质中优先选无损",
-            Self::Smooth => "48 / 96 kbps  ·  AAC / Ogg",
-            Self::Standard => "128 kbps  ·  MP3",
-            Self::High => "192 / 320 kbps  ·  MP3 / Ogg / AAC",
-            Self::Lossless => "SQ  ·  FLAC",
+            Self::Auto => "最高可用",
+            Self::Standard => "MP3 · 128K",
+            Self::High => "MP3 / Ogg",
+            Self::Nac => "自研 AICodec",
+            Self::Lossless => "FLAC · SQ",
+            Self::HiRes => "FLAC · 高解析",
+            Self::FiveOne => "FLAC · 5.1",
+            Self::Virtuoso => "AI 音质",
+            Self::Galaxy => "FLAC / Vorbis",
+            Self::Master => "FLAC · 192K",
+            Self::Dolby => "AC-4 / E-AC-3",
+            Self::Vinyl => "FLAC · 黑胶",
+            Self::Spatial360 => "360RA",
+            Self::Dts => "DTS",
         }
+    }
+    pub(crate) fn native_supported(self) -> bool {
+        self == Self::Auto || !self.formats().is_empty()
+    }
+    /// Map one raw bitrate code from the upstream into a user-facing tier.
+    /// Several codes belong to the same tier (for example Dolby
+    /// 4000/4100/4200/4300 and Galaxy 4500/5200/5300).
+    pub(crate) fn covers_code(self, code: u16) -> bool {
+        match self {
+            Self::Auto => true,
+            Self::Standard => matches!(code, 24 | 48 | 96 | 128),
+            Self::High => matches!(code, 192 | 320),
+            Self::Nac => matches!(code, 32 | 66 | 160),
+            Self::Lossless => code == 700,
+            Self::HiRes => code == 2400,
+            Self::FiveOne => code == 5000,
+            Self::Virtuoso => code == 330,
+            Self::Galaxy => matches!(code, 4500 | 5200 | 5300),
+            Self::Master => code == 5500,
+            Self::Dolby => matches!(code, 4000 | 4100 | 4200 | 4300),
+            Self::Vinyl => code == 2500,
+            Self::Spatial360 => code == 3500,
+            Self::Dts => code == 3000,
+        }
+    }
+    pub(crate) fn available_from_codes(codes: &[u16]) -> Vec<Self> {
+        Self::ALL
+            .into_iter()
+            .filter(|q| *q == Self::Auto || codes.iter().any(|c| q.covers_code(*c)))
+            .collect()
     }
     fn formats(self) -> &'static [Format] {
         use Format::*;
@@ -225,10 +343,10 @@ impl Quality {
             Self::Auto => &[
                 Flac, Mp3_320, Ogg320, Ogg192, Acc192, Mp3_128, Acc96, Ogg96, Acc48,
             ],
-            Self::Smooth => &[Acc96, Ogg96, Acc48],
-            Self::Standard => &[Mp3_128],
+            Self::Standard => &[Mp3_128, Acc96, Ogg96, Acc48],
             Self::High => &[Mp3_320, Ogg320, Ogg192, Acc192],
             Self::Lossless => &[Flac],
+            _ => &[],
         }
     }
 }
@@ -245,9 +363,9 @@ fn actual(format: Format) -> Option<PlayingQuality> {
         Format::Ogg320 => (Quality::High, "Ogg · 320 kbps", &["ogg"]),
         Format::Ogg192 => (Quality::High, "Ogg · 192 kbps", &["ogg"]),
         Format::Acc192 => (Quality::High, "AAC · 192 kbps", &["m4a", "aac"]),
-        Format::Acc96 => (Quality::Smooth, "AAC · 96 kbps", &["m4a", "aac"]),
-        Format::Acc48 => (Quality::Smooth, "AAC · 48 kbps", &["m4a", "aac"]),
-        Format::Ogg96 => (Quality::Smooth, "Ogg · 96 kbps", &["ogg"]),
+        Format::Acc96 => (Quality::Standard, "AAC · 96 kbps", &["m4a", "aac"]),
+        Format::Acc48 => (Quality::Standard, "AAC · 48 kbps", &["m4a", "aac"]),
+        Format::Ogg96 => (Quality::Standard, "Ogg · 96 kbps", &["ogg"]),
         Format::Flac => (Quality::Lossless, "FLAC", &["flac"]),
         _ => return None,
     };
@@ -366,7 +484,43 @@ async fn desktop_track(api: &Client, mid: &str) -> Result<qqmusic_api::Song, Str
         .ok_or_else(|| "未查到所选的 QQ 音乐版本，请重新搜索".to_owned())
 }
 
+/// Same typed track lookup used by native playback, for sibling modules that
+/// need the full file/vs metadata rather than the display-only recording.
+pub(crate) async fn query_track(
+    api: &Client,
+    mid: &str,
+) -> Result<qqmusic_api::Song, String> {
+    desktop_track(api, mid).await
+}
+
 pub(crate) use qqmusic_api::CancellationToken;
+
+/// Load the same typed track information used by native playback.  The
+/// phone stream uses this only for display metadata; its Rust resolver
+/// remains responsible for resolving and decrypting the actual audio.
+pub(crate) fn details(mid: &str, stop: &CancellationToken) -> Result<Recording, String> {
+    if !valid_mid(mid) {
+        return Err("此歌曲缺少有效的 QQ 音乐标识".into());
+    }
+    let active = ACCOUNT.read().map_err(|_| FAILED)?.clone();
+    let api = match active {
+        Some(session) => session,
+        None => fresh()?,
+    };
+    runtime()?.block_on(async {
+        let request = async {
+            let row = desktop_track(&api, mid).await?;
+            recording(&api, &row, mid)
+        };
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => Err("已取消".into()),
+            answer = tokio::time::timeout(Duration::from_secs(25), request) =>
+                answer.unwrap_or_else(|_| Err("连接 QQ 音乐超时，请重试".into())),
+        }
+    })
+}
+
 pub(crate) fn resolve(
     mid: &str,
     quality: Quality,
@@ -932,6 +1086,37 @@ mod tests {
         }
         assert_eq!(Quality::from_key(None), Quality::Auto);
         assert_eq!(Quality::from_key(Some("arbitrary")), Quality::Auto);
+    }
+
+    #[test]
+    fn legacy_keys_and_upstream_codes_collapse_to_user_facing_tiers() {
+        assert_eq!(Quality::from_key(Some("smooth")), Quality::Standard);
+        assert_eq!(Quality::from_key(Some("ogg640")), Quality::High);
+        assert_eq!(Quality::from_key(Some("galaxy51")), Quality::FiveOne);
+        assert_eq!(Quality::from_key(Some("spatial714")), Quality::Galaxy);
+        assert_eq!(Quality::from_key(Some("dolby_eac3")), Quality::Dolby);
+        assert_eq!(Quality::available_from_codes(&[]), vec![Quality::Auto]);
+        assert_eq!(
+            Quality::available_from_codes(&[128]),
+            vec![Quality::Auto, Quality::Standard]
+        );
+        assert_eq!(
+            Quality::available_from_codes(&[4100, 4200, 4300]),
+            vec![Quality::Auto, Quality::Dolby]
+        );
+        assert_eq!(
+            Quality::available_from_codes(&[48, 96, 128, 192, 320, 700, 4000, 4500, 5000, 5500]),
+            vec![
+                Quality::Auto,
+                Quality::Standard,
+                Quality::High,
+                Quality::Lossless,
+                Quality::FiveOne,
+                Quality::Galaxy,
+                Quality::Master,
+                Quality::Dolby,
+            ]
+        );
     }
 
     #[test]
