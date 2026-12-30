@@ -729,12 +729,14 @@ impl App {
                     .corner_radius(22.),
             )
             .show(ctx, |ui| {
+                let download_label = self.download.label();
                 action = quality_body(
                     ui,
                     &self.deck,
                     self.loaded,
                     self.engine.source_rate(),
                     !crate::qq_phone_stream::available(),
+                    &download_label,
                 );
                 self.qq_window_chrome(ui);
             });
@@ -742,8 +744,10 @@ impl App {
             action = Some(OptionAction::Close)
         }
         if let Some(option) = action {
-            self.deck.options = false;
-            self.deck.formats.retry_on_open();
+            if option != OptionAction::Download {
+                self.deck.options = false;
+                self.deck.formats.retry_on_open();
+            }
             match option {
                 OptionAction::Tier(q) => {
                     let needs = self.deck.quality != q
@@ -758,6 +762,10 @@ impl App {
                 OptionAction::Words => self.choose_qq_words(),
                 OptionAction::Timing => self.qq_word_action(),
                 OptionAction::Account => self.account.open(),
+                OptionAction::Download => {
+                    self.toggle_download();
+                    self.deck.options = true;
+                }
                 OptionAction::Close => {}
             }
             ctx.request_repaint();
@@ -770,6 +778,7 @@ enum OptionAction {
     Account,
     Words,
     Timing,
+    Download,
     Close,
 }
 fn quality_hint(d: &Deck, loaded: bool, source_rate: Option<u32>) -> String {
@@ -811,6 +820,7 @@ fn quality_body(
     loaded: bool,
     rate: Option<u32>,
     show_catalog: bool,
+    download_label: &str,
 ) -> Option<OptionAction> {
     let mut action = None;
     let w = 382.;
@@ -972,6 +982,20 @@ fn quality_body(
             }
         }
         let (_, r) = ui.allocate_space(vec2(w, 36.));
+        if crate::design::pill_response(
+            ui,
+            rect(x, r.top(), w, 36.),
+            Some(S::Download),
+            download_label,
+            false,
+        )
+        .on_hover_text("下载当前歌曲到 音乐\\LumaMusic，使用当前音质；下载中再次点击可取消")
+        .clicked()
+        {
+            action = Some(OptionAction::Download);
+        }
+        ui.add_space(2.);
+        let (_, r) = ui.allocate_space(vec2(w, 36.));
         if pill(
             ui,
             rect(x, r.top(), w * 0.5 - 5., 36.),
@@ -1112,7 +1136,8 @@ mod tests {
                 },
                 |ctx| {
                     CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
-                        if let Some(a) = quality_body(ui, deck, false, None, true) {
+                        if let Some(a) = quality_body(ui, deck, false, None, true, "下载当前歌曲")
+                        {
                             result = Some(a);
                         }
                     });

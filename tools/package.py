@@ -39,11 +39,11 @@ QQ_SOURCES = (
     "src/qq_native_words.rs", "src/qq_song_words.rs", "src/qq_word_timing.rs",
     "src/qq_catalog_port.rs", "src/qq_text_import.rs", "src/qq_format_labels.rs",
     "src/qq_public_list.rs", "src/qq_own_library.rs",
-    "src/qq_match_dialog.rs", "src/qq_report.rs", "src/qq_report_date.rs",
+    "src/qq_match_dialog.rs",
     "src/qq_search_tests.rs", "src/qqmeta.rs",
-    "src/qq_stream.rs", "src/qq_lineup.rs", "src/qq_grant.rs", "src/qq_assistant.rs",
+    "src/qq_stream.rs", "src/qq_lineup.rs", "src/qq_grant.rs", "src/qq_download.rs",
     "src/qq_home.rs", "src/qq_discovery.rs", "src/qq_feed.rs", "src/qq_cover.rs",
-    "src/qqview.rs", "src/qq_collection.rs", "src/qq_personal.rs", "src/qq_local_words.rs",
+    "src/qqview.rs", "src/qq_collection.rs", "src/qq_local_words.rs",
 )
 # New project directories, build tools and file types require an explicit
 # release decision. The pinned upstream submodule has its own layout.
@@ -246,7 +246,7 @@ def main():
                      "crates/luma-core/src/qm_catalog.rs", notices.QM_NOTICE, "tools/notices.py",
                      "tools/package.py", notices.MPL_NOTICE, *QQ_SOURCES,
                      "docs/qqmusic.md", "docs/qq-access.md", "docs/catalog.md",
-                     "docs/verification-05.md", "docs/verification-06.md",
+                     "docs/verification-05.md", "docs/verification-06.md", "docs/verification-07.md",
                      "vendor/miuix/Cargo.toml", "vendor/miuix/src/lib.rs",
                      *(f"vendor/miuix/{filename}" for filename in notices.MIUIX_NOTICES)):
         if not files.get(required):

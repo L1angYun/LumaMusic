@@ -2141,7 +2141,7 @@ mod tests {
     }
 
     #[test]
-    fn skills_playlist_preserves_unmatched_and_duplicate_entries() {
+    fn imported_playlist_json_preserves_unmatched_and_duplicate_entries() {
         let json = r#"{"dissName":"列表","trackList":[
             {"songMid":"MID","songName":"标题","singerName":"歌手","songH5Url":"https://y.qq.com/n/ryqq/songDetail/MID"},
             {"songMid":"XYZ123","songName":"另一首","singerName":"乙","albumName":"专辑二","durationMs":12345},

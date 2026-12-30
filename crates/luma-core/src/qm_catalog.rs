@@ -142,7 +142,7 @@ pub(crate) fn song(row: &Value) -> QqSong {
     track
 }
 
-/// Search and Skills use their own validated strings and identifier rules.
+/// Online search responses use their own validated strings and identifier rules.
 /// A field named "version" can have other meanings in these responses.
 /// Only use explicit known edition codes when an edition label is absent.
 pub fn online_title(row: &Value, base: &str, full: Option<&str>, edition: Option<&str>) -> String {

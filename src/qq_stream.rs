@@ -4,7 +4,9 @@ use crate::progressive::{self, Reader};
 use crate::qq_phone_stream::PhoneSource;
 use qqmusic_api::qmc::{self, Qmc2Map, Qmc2Rc4};
 use std::{
+    fs::File,
     io::{Read, Write},
+    path::Path,
     sync::{
         Arc,
         atomic::{
@@ -164,6 +166,117 @@ pub(crate) fn open_phone(source: PhoneSource) -> Result<Stream, String> {
     let mut stream = start(move |cancelled, ready| fetch_native(source, cancelled, ready))?;
     stream.native = true;
     Ok(stream)
+}
+
+/// Download the whole, already-authorized QQ track to `path`, decrypting QMCv2
+/// bytes without keeping them in memory. The caller owns the temporary file
+/// and its final name. A non-cancelled failure must not be mistaken for a
+/// complete download.
+pub(crate) fn save_phone(
+    source: PhoneSource,
+    path: &Path,
+    cancelled: &AtomicBool,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<&'static str, String> {
+    if !allowed(&source.url) {
+        return Err(BAD_ADDRESS.into());
+    }
+    let cipher = if source.encrypted {
+        let Some(ekey) = source.ekey.as_deref() else {
+            return Err(BAD_AUDIO.into());
+        };
+        Some(Cipher::new(ekey).map_err(str::to_owned)?)
+    } else {
+        None
+    };
+    let agent: Agent = Agent::config_builder()
+        .https_only(true)
+        .proxy(None)
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .max_response_header_size(16 * 1024)
+        .timeout_resolve(Some(Duration::from_secs(4)))
+        .timeout_connect(Some(Duration::from_secs(6)))
+        .timeout_per_write(Some(Duration::from_secs(5)))
+        .timeout_per_read(Some(Duration::from_secs(15)))
+        .timeout_recv_response(Some(Duration::from_secs(10)))
+        .timeout_global(Some(Duration::from_secs(1800)))
+        .build()
+        .into();
+    if cancelled.load(Acquire) {
+        return Err("已取消下载".into());
+    }
+    let request = agent
+        .get(source.url.as_str())
+        .header(
+            "Accept",
+            "audio/*, application/ogg, application/octet-stream",
+        )
+        .header("Accept-Encoding", "identity")
+        .header("Referer", "https://y.qq.com/")
+        .header("Cache-Control", "no-store")
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        );
+    drop(source);
+    let response = request.call().map_err(|_| UNAVAILABLE.to_owned())?;
+    let info = inspect_native(
+        response.status().as_u16(),
+        response.headers(),
+        response.body().content_length(),
+    )
+    .map_err(str::to_owned)?;
+    let mut body = response
+        .into_body()
+        .into_with_config()
+        .limit(LIMIT)
+        .reader();
+    let mut file =
+        File::create(path).map_err(|_| "无法创建下载文件，请检查磁盘空间和写入权限".to_owned())?;
+    let mut head = [0u8; 16];
+    let mut filled = 0;
+    let mut total: u64 = 0;
+    let mut buf = vec![0u8; PREFIX];
+    let mut ext: Option<&'static str> = None;
+    progress(0, info.length);
+    loop {
+        let count = match read_part(&mut body, &mut buf, cancelled) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(_) if cancelled.load(Acquire) => return Err("已取消下载".into()),
+            Err(error) => return Err(error.to_owned()),
+        };
+        let offset = total as usize;
+        total += count as u64;
+        if total > LIMIT {
+            return Err(TOO_LARGE.to_owned());
+        }
+        let plain = match &cipher {
+            Some(cipher) => cipher.decrypt(&buf[..count], offset),
+            None => buf[..count].to_vec(),
+        };
+        if filled < head.len() {
+            let take = (head.len() - filled).min(plain.len());
+            head[filled..filled + take].copy_from_slice(&plain[..take]);
+            filled += take;
+        }
+        if ext.is_none() && filled == head.len() {
+            ext = Some(identify(&head).map_err(str::to_owned)?);
+        }
+        file.write_all(&plain)
+            .map_err(|_| "无法写入下载文件，请检查磁盘空间和写入权限".to_owned())?;
+        progress(total, info.length);
+    }
+    if let Some(expected) = info.length
+        && total != expected
+    {
+        return Err(INCOMPLETE.to_owned());
+    }
+    let ext = ext.ok_or_else(|| BAD_AUDIO.to_owned())?;
+    file.flush()
+        .map_err(|_| "无法写入下载文件，请检查磁盘空间和写入权限".to_owned())?;
+    Ok(ext)
 }
 
 fn start(

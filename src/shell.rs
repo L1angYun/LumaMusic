@@ -214,7 +214,6 @@ impl App {
                         }
                         qqview::Action::OnlineList(id) => self.qq.open_list(id),
                         qqview::Action::OnlineSong { songs, slot } => self.start_qq(songs, slot),
-                        qqview::Action::Open(url) => self.open_qq_action(url),
                         qqview::Action::Account => self.account.open(),
                         qqview::Action::AddToQueue { song, next } => self.queue_qq_song(song, next),
                         qqview::Action::Favorite(song) => self.save_qq_like(song, false),

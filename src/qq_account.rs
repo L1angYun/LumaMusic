@@ -189,12 +189,6 @@ enum Choice {
     Cancel,
 }
 impl App {
-    pub(super) fn open_qq_action(&mut self, url: String) {
-        if self.capture.is_none() && url == "https://y.qq.com/n/ryqq_v2/qqmusic_skills" {
-            // The separate, optional Skills grant has its own help link.
-            self.ctx.open_url(OpenUrl::new_tab(url));
-        }
-    }
     pub(super) fn poll_account(&mut self, ctx: &Context) {
         while let Some(reply) = self.account.receive() {
             if !matches!(reply, Reply::Status(_)) {

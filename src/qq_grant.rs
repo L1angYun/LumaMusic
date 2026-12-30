@@ -1,5 +1,4 @@
-//! Optional Windows-user protection for this application's own grants.
-//! Music sign-in and Skills use different files and DPAPI purposes.
+//! Optional Windows-user protection for this application's own QQ Music login.
 use std::{
     fs::{self, File},
     io::{Read, Write},
@@ -14,9 +13,7 @@ use windows_sys::Win32::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-const FILE_NAME: &str = "qq-skills.v1.dpapi";
 const LIMIT: usize = 16 * 1024;
-const DOMAIN: &[u8] = b"LumaMusic\0QQMusicSkills\0v1";
 const LOAD_ERROR: &str = "无法读取已保存的授权，请使用原 Windows 用户或忘记后重新连接";
 const SAVE_ERROR: &str = "无法保存授权。请检查数据目录权限或先忘记旧授权";
 const REMOVE_ERROR: &str = "无法移除已保存的授权。请检查 LumaData 目录权限后重试";
@@ -90,37 +87,13 @@ pub(crate) struct Store {
     present: Option<bool>,
 }
 
-impl Default for Store {
-    fn default() -> Self {
-        Self {
-            path: crate::library::data_dir().join(FILE_NAME),
-            present: None,
-        }
-    }
-}
-
 impl Store {
-    #[cfg(test)]
-    pub(crate) fn isolated(dir: &std::path::Path) -> Self {
-        Self {
-            path: dir.join(FILE_NAME),
-            present: None,
-        }
-    }
-
     pub(crate) fn present(&mut self) -> bool {
         *self
             .present
             .get_or_insert_with(|| self.path.is_absolute() && self.path.is_file())
     }
 
-    pub(crate) fn save(&mut self, key: &str) -> Result<(), String> {
-        if !self.path.is_absolute() || key.len() > 512 || !key.starts_with("qmk-") {
-            return Err(SAVE_ERROR.into());
-        }
-        let payload = process(key.as_bytes(), true, DOMAIN).ok_or(SAVE_ERROR)?;
-        self.write(&payload)
-    }
     fn write(&mut self, payload: &[u8]) -> Result<(), String> {
         let dir = self.path.parent().ok_or(SAVE_ERROR)?;
         let save = || -> std::io::Result<()> {
@@ -151,12 +124,6 @@ impl Store {
             .map_err(|_| LOAD_ERROR)?;
         Ok(payload)
     }
-    pub(crate) fn load(&mut self) -> Result<Zeroizing<Vec<u8>>, String> {
-        process(&self.read()?, false, DOMAIN)
-            .filter(|k| k.len() <= 512 && k.starts_with(b"qmk-"))
-            .ok_or_else(|| LOAD_ERROR.to_owned())
-    }
-
     pub(crate) fn forget(&mut self) -> Result<(), String> {
         self.present = None;
         if !self.path.is_absolute() {
@@ -273,49 +240,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn provider_and_skills_are_separate_even_when_the_files_are_swapped() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut login = LoginStore::in_dir(dir.path());
-        let mut skills = Store::isolated(dir.path());
-        assert!(!login.exists());
-        let fixture = qqmusic_api::Credential::default();
-        login.remember(&fixture).unwrap();
-        assert!(login.exists() && login.load().is_ok());
-        assert!(login.remember(&fixture).is_err());
-        skills.save("qmk-local-test-only").unwrap();
-        let sealed = fs::read(&login.0.path).unwrap();
-        assert!(serde_json::from_slice::<serde_json::Value>(&sealed).is_err());
-        fs::copy(&skills.path, &login.0.path).unwrap();
-        fs::write(&skills.path, sealed).unwrap();
-        assert!(login.load().is_err() && skills.load().is_err());
-        login.forget().unwrap();
-        assert!(!login.exists() && skills.present());
-    }
-    #[test]
     fn user_protected_roundtrip_rejects_corruption_and_other_slots() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut a = Store::isolated(tmp.path());
-        let mut b = Store::isolated(tmp.path());
-        let fixture = "qmk-local-only-dummy-00000000";
-        assert!(!a.present());
-        a.save(fixture).unwrap();
-        assert!(a.present());
-        assert!(b.save("qmk-local-only-other").is_err());
-        let mut payload = fs::read(&a.path).unwrap();
+        let dir = tmp.path().to_path_buf();
+        let mut a = LoginStore::in_dir(&dir);
+        let mut b = LoginStore::in_dir(&dir);
+        let fixture = qqmusic_api::Credential {
+            musicid: 2021149641,
+            musickey: "local-test-only".into(),
+            ..Default::default()
+        };
+        assert!(!a.exists());
+        a.remember(&fixture).unwrap();
+        assert!(a.exists());
+        let mut payload = fs::read(&a.0.path).unwrap();
         assert!(
             !payload
-                .windows(fixture.len())
-                .any(|b| b == fixture.as_bytes())
+                .windows(fixture.musickey.len())
+                .any(|b| b == fixture.musickey.as_bytes())
         );
-        assert!(b.load().unwrap().as_slice() == fixture.as_bytes());
+        assert_eq!(b.load().unwrap().musicid, fixture.musicid);
+        assert!(b.load().is_ok());
         payload.truncate(payload.len() / 2);
-        fs::write(&a.path, payload).unwrap();
+        fs::write(&a.0.path, payload).unwrap();
         assert!(b.load().is_err());
-        fs::write(&a.path, vec![0; LIMIT + 1]).unwrap();
+        fs::write(&a.0.path, vec![0; LIMIT + 1]).unwrap();
         assert!(b.load().is_err());
         a.forget().unwrap();
         a.forget().unwrap();
-        assert!(!a.present() && a.load().is_err());
+        assert!(!a.exists() && a.load().is_err());
         assert!(fs::read_dir(tmp.path()).unwrap().next().is_none());
     }
 }

@@ -30,6 +30,8 @@ mod output_settings;
 mod playlist_update;
 #[path = "qq_account.rs"]
 mod qq_account;
+#[path = "qq_download.rs"]
+mod qq_download;
 #[path = "qq_transport.rs"]
 mod qq_transport;
 #[path = "scene_picker.rs"]
@@ -147,6 +149,7 @@ pub struct App {
     busy: usize,
     qq: qqview::QqView,
     deck: qq_transport::Deck,
+    download: qq_download::Downloads,
     account: qq_account::Account,
     sources: sources::Sources,
     capture: Option<Capture>,
@@ -375,6 +378,7 @@ impl App {
             busy: 0,
             qq: qqview::QqView::landing(),
             deck: qq_transport::Deck::new(quality),
+            download: Default::default(),
             account: Default::default(),
             sources: Default::default(),
             capture,
@@ -479,10 +483,6 @@ impl App {
                     {
                         a.qq.open_list(id);
                     }
-                    Page::Qq
-                }
-                Some("assistant") => {
-                    a.qq.select_section(2);
                     Page::Qq
                 }
                 Some(page @ ("qqlists" | "qqversion")) => {
@@ -1007,6 +1007,7 @@ impl App {
         }
         let now = Instant::now();
         self.poll_qq(ctx);
+        self.poll_download(ctx);
         self.poll_account(ctx);
         if self
             .timer

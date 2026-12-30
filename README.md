@@ -35,9 +35,9 @@ Luma 采用 [YAQMC 的开源接口库](https://github.com/YAQMC/qm-api-rs/tree/0
 | 调音质 | 点 QQ 音乐页、底栏或沉浸页的音质控件。面板按当前歌曲的上游可用列表显示：自动、标准品质、HQ高品质、NAC品质、SQ无损品质、Hi-Res无损品质、5.1声道、臻品音质2.0、臻品全景声、臻品母带、杜比全景声、黑胶音质、360 Reality Audio、DTS:X。播放时显示实际格式 |
 | 排下一首 | 在推荐新歌、搜索或歌单里右键点击歌曲，或点行末「更多操作」。有 QQ 队列时，可选「下一首播放」或「加入播放队列」 |
 | 保存歌单 | 点「保存到歌单」。点心形或用歌曲菜单的「收藏到本机喜欢」，仅更新本机的喜欢列表 |
-| 查个人数据 | 「个人助手」单独使用 [QQ 音乐 Skills 授权](https://y.qq.com/n/ryqq_v2/qqmusic_skills)，与扫码登录分开 |
+| 下载歌曲 | 播放 QQ 音乐时，在音质面板点「下载当前歌曲」，按当前音质下载、解密并保存；下载中再次点击可取消 |
 
-**[验证范围](https://github.com/L1angYun/LumaMusic/blob/v0.6.0/docs/verification-06.md)**　0.5.0 的试用者已确认扫码登录成功，打开了 30 首每日推荐，播放了高品质片段，并确认一首歌的双语歌词正确。另一首歌未显示同步歌词。桌面端没有模拟手机听歌上报，好友排行和年度总结是否计入未验证。0.6.0 已在本机验证手机推荐完整页、我的歌单，以及 SQ 无损、臻品母带和 5.1 声道的流式播放：音频在内存中边下载、边解密、边播放，单曲上限 512 MiB，不启动外部进程、Python 或本地转发服务。
+**[验证范围](https://github.com/L1angYun/LumaMusic/blob/main/docs/verification-07.md)**　0.5.0 的试用者已确认扫码登录成功，打开了 30 首每日推荐，播放了高品质片段，并确认一首歌的双语歌词正确。另一首歌未显示同步歌词。桌面端没有模拟手机听歌上报，好友排行和年度总结是否计入未验证。0.6.0 已在本机验证手机推荐完整页、我的歌单，以及 SQ 无损、臻品母带和 5.1 声道的流式播放：音频在内存中边下载、边解密、边播放，单曲上限 512 MiB，不启动外部进程、Python 或本地转发服务。0.7.0 新增了「下载当前歌曲」并移除了个人助手。
 
 可选的[只读曲库接口](https://github.com/L1angYun/LumaMusic/blob/main/docs/catalog.md)支持由受信任的本机程序补充推荐、搜索首屏和音质信息。连接后，「推荐」会多出「随心听」。登录、音频和账号授权留在 Luma。直接启动便携版使用内置目录。
 
@@ -49,7 +49,7 @@ Luma 采用 [YAQMC 的开源接口库](https://github.com/YAQMC/qm-api-rs/tree/0
 
 兼容的音频可边接收边播放。暂存在内存中的单曲音频上限为 512 MiB，跳到未到达的位置会等待缓冲。个别文件需要完整索引才能起播。断开后移除服务器队列，服务器地址和授权不写入曲库。
 
-播放 QQ 曲目时先匹配本地歌词，若只有逐行或未匹配到本地歌词，再按同一首录音请求可读的同步歌词。点底栏音质或沉浸页「…」，可以查看逐字、逐行或纯文本状态。只有逐行或没有歌词时，可主动点「查找逐字 · AMLL」，只向 GitHub 上的 AMLL 歌词库查询当前歌曲标识。也可以直接拖入带逐字时间的歌词 JSON 或明文 `.qrc.txt`。在线队列和临时歌词留在内存中。详见[歌词来源与匹配规则](https://github.com/L1angYun/LumaMusic/blob/v0.6.0/docs/qqmusic.md#歌词)。
+播放 QQ 曲目时先匹配本地歌词，若只有逐行或未匹配到本地歌词，再按同一首录音请求可读的同步歌词。点底栏音质或沉浸页「…」，可以查看逐字、逐行或纯文本状态。只有逐行或没有歌词时，可主动点「查找逐字 · AMLL」，只向 GitHub 上的 AMLL 歌词库查询当前歌曲标识。也可以直接拖入带逐字时间的歌词 JSON 或明文 `.qrc.txt`。在线队列和临时歌词留在内存中。详见[歌词来源与匹配规则](https://github.com/L1angYun/LumaMusic/blob/v0.7.0/docs/qqmusic.md#歌词)。
 
 为本地录音查词时，[AMLL](https://github.com/amll-dev/amll-ttml-db/wiki/使用歌词) 使用歌曲标识，[LRCLIB](https://lrclib.net/docs) 使用曲名和歌手。预览、确认曲目后再关联。编辑和新关联的在线歌词另存到 `LumaData/lyrics`，保留原始文件。仅处理可读文本，跳过二进制 QRC 和受保护的歌曲文件。
 
@@ -67,7 +67,7 @@ Windows 默认使用 Direct3D 12 和垂直同步。0.3.0 起，前台桌面默�
 
 如果本机已经使用 `qqmusic-core` 登录，首次启动时 Luma 会自动导入这份登录，并保存为当前 Windows 用户保护的 Luma 登录，无需重新扫码。
 
-只有在个人查询验证成功后主动点击「记住授权」，才会在 `LumaData/qq-skills.v1.dpapi` 写入由当前 Windows 用户保护的副本。下次需点击「使用已保存授权」。请勿分享数据目录。在已保存的连接中点击「断开连接」，或在连接前点击「忘记已保存授权」，可移除本机副本。撤销服务端授权需在服务商处进行。
+在线播放不会把歌曲写入磁盘。点「下载当前歌曲」后，Luma 按当前音质下载并解密，保存到系统音乐文件夹的 `LumaMusic` 子目录；如果系统拒绝创建该目录，则保存到 `LumaData\Downloads`。下载中再次点击可取消，完成前只保留 `.part` 临时文件，失败或取消时会删除。
 
 | 操作 | 快捷键 |
 | --- | --- |
@@ -113,7 +113,7 @@ cargo test --release muted_library_playback -- --ignored --nocapture
 
 图形渲染、逐字歌词及桌面交互为本项目的 Rust、WGSL 和 GLSL 实现。界面设计参考 VoxelightLauncher 和 iPad 横屏音乐播放体验。未打包字体、专辑图或音乐。
 
-源码包 `LumaMusic-0.6.0-source.zip` 包含固定版本的 miuix-rs。GitHub 自动生成的源码压缩包不含子模块。请参阅[验证记录](https://github.com/L1angYun/LumaMusic/blob/main/docs/verification-06.md)和[构建说明](https://github.com/L1angYun/LumaMusic/blob/main/docs/build.md)。
+源码包 `LumaMusic-0.7.0-source.zip` 包含固定版本的 miuix-rs。GitHub 自动生成的源码压缩包不含子模块。请参阅[验证记录](https://github.com/L1angYun/LumaMusic/blob/main/docs/verification-07.md)和[构建说明](https://github.com/L1angYun/LumaMusic/blob/main/docs/build.md)。
 
 ## 许可
 

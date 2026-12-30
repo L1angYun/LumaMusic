@@ -1,10 +1,8 @@
-//! Public catalog, user-owned playlists and the optional personal music assistant.
+//! Public catalog and user-owned QQ Music playlists.
 #[path = "qq_collection.rs"]
 mod collection;
 #[path = "qq_home.rs"]
 mod home;
-#[path = "qq_personal.rs"]
-mod personal;
 #[path = "qq_phone.rs"]
 mod phone;
 #[path = "qq_public_list.rs"]
@@ -57,7 +55,6 @@ pub enum Action {
     Lyrics(Hit, Option<usize>),
     Import,
     Export(usize),
-    Open(String),
     Search(String),
     Server(String, String),
     Refresh(i64),
@@ -266,7 +263,6 @@ pub struct QqView {
     albums: crate::qq_feed::Albums,
     ranks: ranks::Ranks,
     collection: collection::Collection,
-    personal: personal::Personal,
     query: String,
     focus_input: bool,
     state: SearchState,
@@ -344,7 +340,6 @@ impl QqView {
     }
     pub fn library_changed(&mut self) {
         self.collection.invalidate();
-        self.personal.library_changed();
         self.local.clear();
         if matches!(self.state, SearchState::Link(_)) {
             self.hits[0].clear();
@@ -364,8 +359,7 @@ impl QqView {
     pub fn select_section(&mut self, n: usize) {
         self.detail = None;
         self.section = match n {
-            0..=3 => n,
-            5 => 5,
+            0 | 1 | 3 | 5 => n,
             _ => 4,
         };
     }
@@ -699,7 +693,6 @@ impl QqView {
                     (0, "搜索"),
                     (3, "排行榜"),
                     (1, "本机歌单"),
-                    (2, "个人助手"),
                 ];
                 let mut left = x;
                 let mut underline = None;
@@ -807,9 +800,6 @@ impl QqView {
                 }
                 if self.section == 1 {
                     return self.collection.show(ui, content, tracks, lists);
-                }
-                if self.section == 2 {
-                    return self.personal.show(ui, content, tracks, false);
                 }
                 let bar = rect(x, top, r.width(), if compact { 42. } else { 46. });
                 self.search_bar(ui, bar, glass, reduced);
@@ -1118,9 +1108,7 @@ impl QqView {
                 &[Cancel],
             ),
             SearchState::Pending => ("正在搜索 QQ 音乐", "正在获取公开搜索建议…", &[Cancel]),
-            SearchState::Invalid(KEY_WARNING) => {
-                ("请在个人助手中授权", KEY_WARNING, &[Authorize, Edit])
-            }
+            SearchState::Invalid(KEY_WARNING) => ("这段内容无法搜索", KEY_WARNING, &[Edit]),
             SearchState::Invalid(reason) => ("请检查搜索内容", reason, &[Edit]),
             SearchState::Failed(error) => ("未能完成搜索", error, &[Retry, Edit]),
             SearchState::Ready => (
@@ -1137,9 +1125,9 @@ impl QqView {
                 "搜索 QQ 音乐",
                 "输入歌名、歌手或专辑，也可以直接粘贴 QQ 音乐分享链接。",
                 if has_lists {
-                    &[Lyrics, Lists, Authorize]
+                    &[Lyrics, Lists]
                 } else {
-                    &[Lyrics, Authorize]
+                    &[Lyrics]
                 },
             ),
             SearchState::Link(_) => return None,
@@ -1225,7 +1213,6 @@ impl QqView {
             let (title, symbol) = match action {
                 Lyrics => ("查找歌词", S::Music),
                 Lists => ("本机歌单", S::Playlist),
-                Authorize => ("个人授权", S::Key),
                 Retry => ("重新搜索", S::Refresh),
                 Edit => ("修改搜索", S::Search),
                 Cancel => ("停止等待", S::Close),
@@ -1256,10 +1243,6 @@ impl QqView {
                     ));
                 }
                 Lists => self.section = 1,
-                Authorize => {
-                    self.personal.open_authorization();
-                    self.section = 2;
-                }
                 Retry => self.submit(ui.ctx(), self.query.clone()),
                 Edit => self.focus_search(),
                 Cancel => {
@@ -1275,13 +1258,13 @@ impl QqView {
 enum Shortcut {
     Lyrics,
     Lists,
-    Authorize,
     Retry,
     Edit,
     Cancel,
 }
 
-pub(crate) const KEY_WARNING: &str = "请在个人授权中填写 Key，搜索框里的内容已清除。";
+pub(crate) const KEY_WARNING: &str =
+    "搜索框不支持授权 Key，内容已清除。请粘贴歌名、歌手或 QQ 音乐链接。";
 
 pub(crate) fn contains_key(s: &str) -> bool {
     s.as_bytes()
@@ -2131,8 +2114,9 @@ mod tests {
         );
         assert!(page.query.is_empty() && matches!(page.state, SearchState::Invalid(KEY_WARNING)));
         assert!(labels.keys().all(|text| !contains_key(text)));
-        let (action, _) = frame(&ctx, &mut page, click(labels["个人授权"]), &[], &[]);
-        assert!(action.is_none() && page.active.is_none() && page.section == 2);
+        assert!(!labels.contains_key("个人授权") && labels.contains_key("修改搜索"));
+        let (action, _) = frame(&ctx, &mut page, click(labels["修改搜索"]), &[], &[]);
+        assert!(action.is_none() && page.active.is_none() && page.section == 0);
     }
 
     #[test]
@@ -2163,15 +2147,16 @@ mod tests {
     }
 
     #[test]
-    fn account_action_does_not_require_a_skills_connection() {
+    fn account_action_does_not_require_the_removed_personal_assistant() {
         let ctx = Context::default();
         crate::design::setup(&ctx);
         let mut page = QqView::default();
         let (_, labels) = frame(&ctx, &mut page, vec![], &[], &[]);
-        for label in ["登录 QQ 音乐", "推荐", "搜索", "本机歌单", "个人助手"] {
+        for label in ["登录 QQ 音乐", "推荐", "搜索", "本机歌单"] {
             assert!(labels.contains_key(label), "missing {label}");
         }
-        for removed in ["音乐馆", "听歌报告", "收听核对"] {
+        for removed in ["音乐馆", "听歌报告", "收听核对", "个人助手", "个人授权"]
+        {
             assert!(!labels.contains_key(removed));
         }
         let (action, _) = frame(&ctx, &mut page, click(labels["登录 QQ 音乐"]), &[], &[]);
@@ -2246,14 +2231,16 @@ mod tests {
         let ctx = Context::default();
         crate::design::setup(&ctx);
         let mut page = QqView::default();
-        page.select_section(2);
         page.focus_search();
         let (_, controls) = frame(&ctx, &mut page, vec![], &[], &[]);
-        for label in ["导入歌单", "个人授权", "查找歌词", "个人助手"] {
+        for label in ["导入歌单", "查找歌词"] {
             assert!(
                 controls.contains_key(label),
                 "missing {label} in {controls:?}"
             );
+        }
+        for removed in ["个人授权", "个人助手"] {
+            assert!(!controls.contains_key(removed));
         }
         let events = vec![
             Event::Paste("https://i2.y.qq.com/a/song/Ab7?ref=example".into()),
