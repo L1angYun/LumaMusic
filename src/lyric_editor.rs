@@ -490,7 +490,7 @@ impl Editor {
             }
         }
         let border = if active {
-            Color32::from_rgb(83, 112, 153)
+            ACC.lerp_to_gamma(BASE, 0.45)
         } else {
             pale(24)
         };

@@ -16,6 +16,8 @@ use std::{
 };
 #[path = "appearance.rs"]
 mod appearance;
+#[path = "background.rs"]
+mod background;
 #[path = "catalog.rs"]
 mod catalog;
 #[path = "immersive.rs"]
@@ -110,6 +112,14 @@ pub struct App {
     notice: Option<(Instant, String)>,
     cover: Option<TextureHandle>,
     palette: [[f32; 3]; 4],
+    background: Option<background::Background>,
+    dock_glass: Option<TextureHandle>,
+    /// Time of the last fresh dock glass capture.
+    dock_glass_at: f64,
+    /// Time until which the dock reuses its current glass capture.
+    dock_glass_hold: f64,
+    /// Whether the previous frame was on the immersive page.
+    was_deep: bool,
     lines: Vec<Line>,
     karaoke: karaoke::Karaoke,
     fx: visuals::Visuals,
@@ -308,6 +318,17 @@ impl App {
         });
         let now = Instant::now();
         let quality = crate::qq_native::Quality::from_key(lib.settings["qq_quality"].as_str());
+        let mut background_error = None;
+        let background =
+            s["background"].as_str().and_then(|path| {
+                match background::Background::load(ctx, Path::new(path)) {
+                    Ok(background) => Some(background),
+                    Err(err) => {
+                        background_error = Some(err);
+                        None
+                    }
+                }
+            });
         let mut a = Self {
             ctx: ctx.clone(),
             catalog_cache: Default::default(),
@@ -336,9 +357,16 @@ impl App {
             last: now,
             last_save: now,
             dirty: false,
-            notice: lib.load_warning.clone().map(|s| (Instant::now(), s)),
+            notice: background_error
+                .or_else(|| lib.load_warning.clone())
+                .map(|s| (Instant::now(), s)),
             cover: None,
             palette,
+            background,
+            dock_glass: None,
+            dock_glass_at: 0.,
+            dock_glass_hold: 0.,
+            was_deep: false,
             lines: vec![],
             karaoke: Default::default(),
             fx,
@@ -564,7 +592,8 @@ impl App {
             "current":current.and_then(|i|self.lib.tracks.get(i)).map(|t|&t.path),
             "remember":self.remember, "mode":self.mode, "volume":self.volume,
             "glass":self.glass, "intensity":self.intensity, "scene_fps":self.scene_fps,
-            "cycle":self.cycle_mode, "reduced":self.reduced, "steady_desktop":self.steady
+            "cycle":self.cycle_mode, "reduced":self.reduced, "steady_desktop":self.steady,
+            "background":self.background.as_ref().map(|b| b.path().to_path_buf())
         })
     }
     fn save_now(&mut self) {
@@ -591,7 +620,7 @@ impl App {
             image_rect(ui, r, t, radius, 0.5)
         } else {
             ui.painter()
-                .rect_filled(r, radius, Color32::from_rgb(54, 62, 80));
+                .rect_filled(r, radius, crate::design::ARTWORK_FALLBACK);
             draw(
                 ui,
                 r.center().x,
@@ -980,6 +1009,7 @@ impl App {
             self.overlay.set_reduced(self.reduced);
             self.overlay.show(
                 ctx,
+                frame,
                 track.unwrap_or(&Track::default()),
                 &self.lines,
                 pos,
@@ -1175,6 +1205,31 @@ impl App {
         ctx.send_viewport_cmd(ViewportCommand::Close);
     }
 }
+impl App {
+    /// Decide when the dock may spend another software-glass capture.
+    ///
+    /// A fresh sample costs a visible slice of a frame, and every scrolling
+    /// step or page redraw changes the recorded backdrop. Keep the current
+    /// capture while the page is moving, and give the return from the
+    /// immersive page a moment to finish before refreshing.
+    fn pace_dock_glass(&mut self, ctx: &Context) {
+        let now = ctx.input(|i| i.time);
+        let scrolling = ctx.input(|i| {
+            i.raw_scroll_delta != egui::Vec2::ZERO || i.smooth_scroll_delta != egui::Vec2::ZERO
+        });
+        if scrolling {
+            self.dock_glass_hold = now + crate::design::DOCK_GLASS_SCROLL_HOLD;
+        }
+        if self.was_deep && !self.deep {
+            self.dock_glass_hold = self
+                .dock_glass_hold
+                .max(now + crate::design::DOCK_GLASS_RETURN_HOLD);
+        }
+        self.was_deep = self.deep;
+        crate::glass::set_hold(ctx, self.dock_glass_hold);
+    }
+}
+
 impl eframe::App for App {
     fn raw_input_hook(&mut self, _: &Context, input: &mut RawInput) {
         // Background snapshots should not depend on the system pointer
@@ -1186,9 +1241,11 @@ impl eframe::App for App {
         }
     }
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
-        BASE.to_normalized_gamma_f32()
+        crate::design::BASE.to_normalized_gamma_f32()
     }
     fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+        crate::design::warm_clock_glyphs(ctx);
+        self.pace_dock_glass(ctx);
         if self.page != Page::Server || self.deep {
             self.sources.deactivate();
         }
@@ -1226,14 +1283,8 @@ impl eframe::App for App {
                 if self.reveal.lifting() && ui.input(|i| i.viewport().minimized != Some(true)) {
                     ui.ctx().request_repaint();
                 }
-                if amount < 1. {
+                if amount < 1. && !self.reveal.lifting() {
                     let mut desk = ui.new_child(UiBuilder::new().id_salt("desktop").max_rect(r));
-                    if self.reveal.lifting() {
-                        // Disable hits without the instantaneous dimming of
-                        // egui's default disabled style. The scene covers it.
-                        desk.disable();
-                        desk.set_opacity(1.);
-                    }
                     self.desktop(&mut desk, r);
                 }
                 if amount > 0. {

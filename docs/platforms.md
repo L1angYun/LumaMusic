@@ -1,6 +1,6 @@
-# Luma Music 0.7.0 平台支持与共享核心
+# Luma Music 0.8.0 平台支持与共享核心
 
-**0.7.0 提供 Windows x64 桌面客户端。** macOS、Linux、Android、iPhone 和 iPad 暂无可安装版本。下表列出各平台的 Rust 构建目标和还需要在设备上验证的工作。非 Windows 目标的复测范围限于 `luma-core` 共享库。
+**0.8.0 提供 Windows x64 桌面客户端。** macOS、Linux、Android、iPhone 和 iPad 暂无可安装版本。下表列出各平台的 Rust 构建目标和还需要在设备上验证的工作。非 Windows 目标的复测范围限于 `luma-core` 共享库。
 
 | 平台 | Rust 构建目标 | 客户端适配与验收 |
 | --- | --- | --- |

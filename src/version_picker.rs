@@ -569,6 +569,9 @@ impl Dialog {
             Stroke::new(1_f32, if input.has_focus() { ACC } else { pale(18) }),
             StrokeKind::Inside,
         );
+        if input.has_focus() {
+            crate::design::focus_ring(ui, field, 20.);
+        }
         if pill(
             ui,
             rect(r.right() - 207., y + 88., 108., 36.),

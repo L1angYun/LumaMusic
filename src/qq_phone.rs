@@ -90,6 +90,14 @@ impl Phone {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn loaded(home: PhoneHome) -> Self {
+        Self {
+            data: Some(home),
+            ..Default::default()
+        }
+    }
 }
 
 pub(super) fn show(
@@ -174,6 +182,7 @@ pub(super) fn show(
                     .show(ui, |ui| {
                         let width = ui.available_width() - 10.;
                         render_modules(ui, width, data, covers, now, &mut action);
+                        ui.add_space(crate::design::DOCK_CLEARANCE);
                     });
             },
         );
@@ -243,20 +252,21 @@ fn render_modules(
     action: &mut Option<Action>,
 ) {
     let compact = width < 520.;
-    for module in &data.modules {
-        match module {
+    for (mi, module) in data.modules.iter().enumerate() {
+        ui.push_id(("qq-phone-module", mi), |ui| match module {
             PhoneModule::Songs {
                 key,
                 title,
                 subtitle,
                 songs,
             } => {
-                if section_header(ui, width, title, subtitle, !songs.is_empty(), compact)
-                    && !songs.is_empty()
+                let slot = super::first_playable_slot(songs);
+                if section_header(ui, width, title, subtitle, slot.is_some(), compact)
+                    && let Some(slot) = slot
                 {
                     *action = Some(Action::OnlineSong {
                         songs: songs.clone(),
-                        slot: 0,
+                        slot,
                     });
                 }
                 let shown = match key.as_str() {
@@ -315,7 +325,7 @@ fn render_modules(
                 section_header(ui, width, title, subtitle, false, compact);
                 podcasts_grid(ui, width, podcasts, covers, compact);
             }
-        }
+        });
         ui.add_space(18.);
     }
 }
@@ -469,17 +479,18 @@ fn entry_action(item: &PhoneEntry, data: &PhoneHome) -> Option<Action> {
     match (item.kind, item.subtype) {
         (700, _) => songs_for(data, "flow")
             .or_else(|| songs_for(data, "daily"))
-            .filter(|songs| !songs.is_empty())
-            .map(|songs| Action::OnlineSong {
-                songs: songs.to_vec(),
-                slot: 0,
+            .and_then(|songs| {
+                super::first_playable_slot(songs).map(|slot| Action::OnlineSong {
+                    songs: songs.to_vec(),
+                    slot,
+                })
             }),
-        (500, 510) => songs_for(data, "daily")
-            .filter(|songs| !songs.is_empty())
-            .map(|songs| Action::OnlineSong {
+        (500, 510) => songs_for(data, "daily").and_then(|songs| {
+            super::first_playable_slot(songs).map(|slot| Action::OnlineSong {
                 songs: songs.to_vec(),
-                slot: 0,
-            }),
+                slot,
+            })
+        }),
         (500, _) => i64::try_from(item.id)
             .ok()
             .filter(|id| *id > 0)
@@ -641,10 +652,10 @@ fn exclusive_card(
             }
         }
         CardKind::Song | CardKind::Mix => {
-            if !card.songs.is_empty() {
+            if let Some(slot) = super::first_playable_slot(&card.songs) {
                 *action = Some(Action::OnlineSong {
                     songs: card.songs.clone(),
-                    slot: 0,
+                    slot,
                 });
             }
         }
@@ -661,46 +672,47 @@ fn group_block(
     compact: bool,
     action: &mut Option<Action>,
 ) {
-    let head = band(ui, width, 44.);
-    let art = rect(head.left(), head.top() + 2., 38., 38.);
-    home::cover_art(
-        ui,
-        art,
-        group.cover.as_deref().and_then(|url| covers.texture(url)),
-    );
-    label(
-        ui,
-        head.left() + 48.,
-        head.center().y,
-        &group.title,
-        15.5,
-        1,
-        FG,
-        (head.width() - 48. - 108.).max(0.),
-    );
-    if !group.songs.is_empty()
-        && pill(
+    ui.push_id(("qq-group", index), |ui| {
+        let head = band(ui, width, 44.);
+        let art = rect(head.left(), head.top() + 2., 38., 38.);
+        home::cover_art(
             ui,
-            rect(head.right() - 96., head.center().y - 14., 96., 28.),
-            Some(S::PlayFill),
-            "播放全部",
-            false,
-        )
-    {
-        *action = Some(Action::OnlineSong {
-            songs: group.songs.clone(),
-            slot: 0,
-        });
-    }
-    let row_h = if compact { 43. } else { 47. };
-    let shown = group.songs.len().min(4);
-    for i in 0..shown {
-        let row = band(ui, width, row_h);
-        if let Some(chosen) = home::new_song(ui, row, i, &group.songs, now) {
-            *action = Some(chosen);
+            art,
+            group.cover.as_deref().and_then(|url| covers.texture(url)),
+        );
+        label(
+            ui,
+            head.left() + 48.,
+            head.center().y,
+            &group.title,
+            15.5,
+            1,
+            FG,
+            (head.width() - 48. - 108.).max(0.),
+        );
+        if let Some(slot) = super::first_playable_slot(&group.songs)
+            && pill(
+                ui,
+                rect(head.right() - 96., head.center().y - 14., 96., 28.),
+                Some(S::PlayFill),
+                "播放全部",
+                false,
+            )
+        {
+            *action = Some(Action::OnlineSong {
+                songs: group.songs.clone(),
+                slot,
+            });
         }
-    }
-    let _ = index;
+        let row_h = if compact { 43. } else { 47. };
+        let shown = group.songs.len().min(4);
+        for i in 0..shown {
+            let row = band(ui, width, row_h);
+            if let Some(chosen) = home::new_song(ui, row, i, &group.songs, now) {
+                *action = Some(chosen);
+            }
+        }
+    });
 }
 
 fn playlists_grid(
@@ -829,4 +841,206 @@ fn cover_urls(home: &PhoneHome) -> Vec<String> {
         }
     }
     urls
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn song(mid: &str, title: &str, album: &str) -> QqSong {
+        QqSong {
+            mid: mid.into(),
+            title: title.into(),
+            artist: "歌手".into(),
+            album: album.into(),
+            ..Default::default()
+        }
+    }
+
+    fn phone(home: PhoneHome) -> Phone {
+        Phone {
+            data: Some(home),
+            ..Default::default()
+        }
+    }
+
+    fn render(
+        ctx: &Context,
+        phone: &mut Phone,
+        now: Option<song_menu::Current>,
+        events: Vec<Event>,
+    ) -> (Option<Action>, Vec<(String, Pos2)>) {
+        let area = rect(0., 0., 658., 2400.);
+        let mut action = None;
+        let out = ctx.run(
+            RawInput {
+                screen_rect: Some(area),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    if let Some(value) = show(ui, area, phone, now) {
+                        action = Some(value);
+                    }
+                });
+            },
+        );
+        let mut texts = Vec::new();
+        for shape in out.shapes {
+            if let Shape::Text(text) = shape.shape {
+                let bounds = text.visual_bounding_rect();
+                if shape.clip_rect.contains(bounds.center()) {
+                    texts.push((text.galley.text().to_owned(), bounds.center()));
+                }
+            }
+        }
+        (action, texts)
+    }
+
+    fn positions(texts: &[(String, Pos2)], label: &str) -> Vec<Pos2> {
+        texts
+            .iter()
+            .filter_map(|(text, pos)| (text == label).then_some(*pos))
+            .collect()
+    }
+
+    fn position(texts: &[(String, Pos2)], label: &str, occurrence: usize) -> Pos2 {
+        positions(texts, label)
+            .get(occurrence)
+            .copied()
+            .unwrap_or_else(|| panic!("missing {label} #{occurrence} in {texts:?}"))
+    }
+
+    fn clicks(pos: Pos2, button: PointerButton) -> Vec<Event> {
+        let press = |pressed| Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        vec![Event::PointerMoved(pos), press(true), press(false)]
+    }
+
+    fn click(pos: Pos2) -> Vec<Event> {
+        clicks(pos, PointerButton::Primary)
+    }
+
+    fn play_all_home() -> PhoneHome {
+        PhoneHome {
+            modules: vec![
+                PhoneModule::Songs {
+                    key: "daily".into(),
+                    title: "模块甲".into(),
+                    subtitle: "副标题".into(),
+                    songs: vec![song("bad mid", "坏", "甲专辑"), song("M01", "甲", "甲专辑")],
+                },
+                PhoneModule::Songs {
+                    key: "new".into(),
+                    title: "模块乙".into(),
+                    subtitle: "副标题".into(),
+                    songs: vec![song("M02", "乙", "乙专辑"), song("M03", "丙", "丙专辑")],
+                },
+                PhoneModule::Songs {
+                    key: "empty".into(),
+                    title: "空模块".into(),
+                    subtitle: "副标题".into(),
+                    songs: Vec::new(),
+                },
+                PhoneModule::Groups {
+                    title: "分组".into(),
+                    subtitle: "副标题".into(),
+                    groups: vec![PhoneGroup {
+                        title: "分组一".into(),
+                        cover: None,
+                        songs: vec![song("", "空", ""), song("M04", "丁", "丁专辑")],
+                    }],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn each_phone_module_and_group_play_all_targets_its_own_songs_and_slot() {
+        let ctx = Context::default();
+        crate::design::setup(&ctx);
+        let mut phone = phone(play_all_home());
+        let (_, texts) = render(&ctx, &mut phone, None, vec![]);
+        let mut buttons = positions(&texts, "播放全部");
+        buttons.sort_by(|a, b| a.y.total_cmp(&b.y));
+        assert_eq!(buttons.len(), 3, "empty module must not offer play all");
+        let expected = [(1, "M01", 2), (0, "M02", 2), (1, "M04", 2)];
+        for (index, (pos, (slot, mid, len))) in buttons.into_iter().zip(expected).enumerate() {
+            let (action, _) = render(&ctx, &mut phone, None, click(pos));
+            let Some(Action::OnlineSong {
+                songs,
+                slot: chosen,
+            }) = action
+            else {
+                panic!("模块 {index} 播放全部没有返回歌曲");
+            };
+            assert_eq!(chosen, slot, "模块 {index}");
+            assert_eq!(songs.len(), len, "模块 {index}");
+            assert_eq!(songs[chosen].mid, mid, "模块 {index}");
+        }
+    }
+
+    fn shared_song_home() -> PhoneHome {
+        PhoneHome {
+            modules: vec![
+                PhoneModule::Songs {
+                    key: "daily".into(),
+                    title: "模块甲".into(),
+                    subtitle: "副标题".into(),
+                    songs: vec![song("SAME", "甲", "甲专辑"), song("M-A", "甲二", "甲专辑")],
+                },
+                PhoneModule::Songs {
+                    key: "new".into(),
+                    title: "模块乙".into(),
+                    subtitle: "副标题".into(),
+                    songs: vec![song("SAME", "乙", "乙专辑"), song("M-B", "乙二", "乙专辑")],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn identical_rows_in_different_modules_do_not_share_hit_ids() {
+        let ctx = Context::default();
+        crate::design::setup(&ctx);
+        let mut phone = phone(shared_song_home());
+        let (_, texts) = render(&ctx, &mut phone, None, vec![]);
+        for (title, album, length) in [("甲", "甲专辑", 2), ("乙", "乙专辑", 2)] {
+            let (action, _) = render(&ctx, &mut phone, None, click(position(&texts, title, 0)));
+            let Some(Action::OnlineSong { songs, slot }) = action else {
+                panic!("{title} 行没有返回歌曲");
+            };
+            assert_eq!(slot, 0);
+            assert_eq!(songs.len(), length);
+            assert_eq!(songs[0].album, album, "{title} 行命中了另一个模块");
+        }
+    }
+
+    #[test]
+    fn identical_row_menus_in_different_modules_add_the_clicked_song() {
+        let ctx = Context::default();
+        crate::design::setup(&ctx);
+        let mut phone = phone(shared_song_home());
+        let now = Some(song_menu::Current {
+            mid: Id::new("other"),
+            playing: false,
+        });
+        let (_, texts) = render(&ctx, &mut phone, now, vec![]);
+        let pos = position(&texts, "甲", 0);
+        render(&ctx, &mut phone, now, clicks(pos, PointerButton::Secondary));
+        render(&ctx, &mut phone, now, vec![]);
+        let (_, texts) = render(&ctx, &mut phone, now, vec![]);
+        let item = position(&texts, "下一首播放", 0);
+        let (action, _) = render(&ctx, &mut phone, now, click(item));
+        let Some(Action::AddToQueue { song, next: true }) = action else {
+            panic!("第一行菜单没有返回下一首播放");
+        };
+        assert_eq!(song.album, "甲专辑");
+        assert_eq!(song.mid, "SAME");
+    }
 }

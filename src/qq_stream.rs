@@ -636,6 +636,7 @@ fn identify(data: &[u8; 16]) -> Outcome<&'static str> {
     match (&data[..4], &data[4..8], &data[8..12]) {
         (b"RIFF" | b"RF64", _, b"WAVE") => Ok("wav"),
         (b"fLaC", _, _) => Ok("flac"),
+        (b"NAC_", _, _) => Ok("nac"),
         (b"OggS", _, _) if data[4] == 0 => Ok("ogg"),
         (
             _,
@@ -782,6 +783,19 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("content-type", mime.parse().unwrap());
         headers
+    }
+
+    #[test]
+    fn nac_and_dtsx_containers_are_recognized() {
+        // First 16 bytes of a real QQ NAC stream (TL01, `NAC_` magic).
+        let nac = *b"NAC_\x3f\x80\x00\x00\x27\x00\x95\x43\xff\x00\x5c\x7b";
+        assert_eq!(identify(&nac).unwrap(), "nac");
+        // First 16 bytes of the DTS:X MP4 (isom/iso2/mp41, downloaded with DTM3).
+        let dtsx = [
+            0x00, 0x00, 0x00, 0x1c, b'f', b't', b'y', b'p', b'i', b's', b'o', b'm', 0x00, 0x00,
+            0x02, 0x00,
+        ];
+        assert_eq!(identify(&dtsx).unwrap(), "m4a");
     }
 
     #[test]

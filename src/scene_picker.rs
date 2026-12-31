@@ -39,7 +39,7 @@ impl App {
                 if self.fx.ready(i) {
                     self.fx.paint(p, r, i, self.time, palette, analysis);
                 } else {
-                    p.rect_filled(r, 8., Color32::from_rgb(44, 49, 62));
+                    p.rect_filled(r, 8., CONTROL);
                     for dx in [-6., 0., 6.] {
                         p.circle_filled(
                             pos2(r.center().x + dx, r.top() + r.height() * 0.33),
@@ -254,12 +254,12 @@ fn gallery(
             let radius = grid.radius * 2. + 3.;
             if glass {
                 let base = Color32::from_rgba_unmultiplied(24, 27, 37, 235);
-                crate::glass::surface(ui, panel, radius, base, if reduced { 0. } else { 0.58 });
+                crate::glass::plane(ui, panel, radius, base, if reduced { 0. } else { 0.58 });
             } else {
                 ui.painter().rect(
                     panel,
                     radius,
-                    Color32::from_rgb(27, 30, 40),
+                    PANEL,
                     Stroke::new(1_f32, pale(40)),
                     StrokeKind::Inside,
                 );
@@ -331,15 +331,7 @@ fn scene_label(
     let pressed = response.is_pointer_button_down_on();
     let over = response.hovered();
     if let Some(key) = shortcut {
-        p.rect_filled(
-            r,
-            radius,
-            if selected {
-                Color32::from_rgb(54, 76, 110)
-            } else {
-                pale(18)
-            },
-        );
+        p.rect_filled(r, radius, if selected { OPTION_SELECTED } else { pale(18) });
         label(
             ui,
             r.left() + 9.,
@@ -376,7 +368,7 @@ fn scene_label(
         p.with_clip_rect(r).rect_stroke(
             r,
             radius,
-            Stroke::new(radius * 0.5_f32 + 1_f32, Color32::from_rgb(27, 30, 40)),
+            Stroke::new(radius * 0.5_f32 + 1_f32, PANEL),
             StrokeKind::Outside,
         );
     }

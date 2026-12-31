@@ -397,11 +397,12 @@ fn recording(api: &Client, row: &qqmusic_api::Song, mid: &str) -> Result<Recordi
     } else {
         String::new()
     };
-    let formats = api.song.available_qualities(row);
-    let available = Quality::ALL
-        .into_iter()
-        .filter(|q| *q == Quality::Auto || q.formats().iter().any(|f| formats.contains(f)))
-        .collect();
+    // Derive the list from the raw quality codes instead of the SDK's
+    // `available_qualities` alone: several tiers (notably DTS:X, whose
+    // legacy `size_dts` field is often 0 even though `size_new[9]`/`vs[30]`
+    // carry the stream) are otherwise missing from the picker.
+    let codes = crate::qq_phone_stream::available_codes(api, row);
+    let available = Quality::available_from_codes(&codes);
     Ok(Recording {
         song,
         album_mid,

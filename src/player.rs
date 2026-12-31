@@ -57,6 +57,97 @@ impl DockLayout {
     }
 }
 
+/// The dock floats above the page content with a visible margin on every side
+/// of the window. Nothing is reserved for it: rows continue underneath.
+pub(crate) fn dock_island(window: Rect) -> Rect {
+    let margin = (window.width() * DOCK_MARGIN_RATIO).clamp(DOCK_MARGIN_MIN, DOCK_MARGIN_MAX);
+    let width = (window.width() - margin * 2.).min(DOCK_MAX_WIDTH);
+    let height = DOCK_HEIGHT;
+    Rect::from_min_size(
+        pos2(
+            window.center().x - width * 0.5,
+            window.bottom() - DOCK_BOTTOM_GAP - height,
+        ),
+        vec2(width, height),
+    )
+}
+
+/// Colour sampled underneath the glass. It is recorded as an underlay only:
+/// the visible page keeps its real content, while the dock picks up a little
+/// album colour through the blur.
+pub(super) fn dock_ambient(field: Rect, island: Rect, palette: &[[f32; 3]; 4]) -> Mesh {
+    let vivid = |c: [f32; 3]| {
+        let peak = c[0].max(c[1]).max(c[2]).max(0.05);
+        [c[0] / peak * 255., c[1] / peak * 255., c[2] / peak * 255.]
+    };
+    let w = island.width();
+    let center = island.center();
+    let glows = [
+        (
+            pos2(island.left() + w * 0.12, center.y + 8.),
+            w * 0.17,
+            58.,
+            vivid(palette[0]),
+            72.,
+        ),
+        (
+            pos2(island.left() + w * 0.45, center.y),
+            w * 0.22,
+            74.,
+            vivid(palette[1]),
+            42.,
+        ),
+        (
+            pos2(island.left() + w * 0.88, center.y + 4.),
+            w * 0.15,
+            58.,
+            vivid(palette[2]),
+            58.,
+        ),
+        (
+            pos2(island.left() + w * 0.62, island.top() - 6.),
+            w * 0.30,
+            42.,
+            [143., 186., 255.],
+            26.,
+        ),
+    ];
+    let cols = ((field.width() / 26.).ceil() as usize).clamp(12, 96);
+    let rows = 12;
+    let mut mesh = Mesh::default();
+    for iy in 0..=rows {
+        let y = field.top() + field.height() * iy as f32 / rows as f32;
+        for ix in 0..=cols {
+            let x = field.left() + field.width() * ix as f32 / cols as f32;
+            let mut rgb = [BASE.r() as f32, BASE.g() as f32, BASE.b() as f32];
+            for (c, sx, sy, color, amount) in &glows {
+                let dx = (x - c.x) / sx;
+                let dy = (y - c.y) / sy;
+                let falloff = (-0.5 * (dx * dx + dy * dy)).exp() * amount / 255.;
+                rgb[0] += color[0] * falloff;
+                rgb[1] += color[1] * falloff;
+                rgb[2] += color[2] * falloff;
+            }
+            let color = Color32::from_rgb(
+                rgb[0].clamp(0., 255.) as u8,
+                rgb[1].clamp(0., 255.) as u8,
+                rgb[2].clamp(0., 255.) as u8,
+            );
+            mesh.colored_vertex(pos2(x, y), color);
+        }
+    }
+    let stride = cols as u32 + 1;
+    for iy in 0..rows as u32 {
+        for ix in 0..cols as u32 {
+            let a = iy * stride + ix;
+            let b = a + stride;
+            mesh.add_triangle(a, b, a + 1);
+            mesh.add_triangle(a + 1, b, b + 1);
+        }
+    }
+    mesh
+}
+
 /// Lay out each line once and place the heart after the painted title.
 fn track_labels(
     ui: &Ui,
@@ -341,8 +432,7 @@ impl App {
                 .circle_filled(pos2(x, y), 16., pale(if pressed { 35 } else { 20 }));
         }
         if control.has_focus() {
-            ui.painter()
-                .circle_stroke(pos2(x, y), 16., Stroke::new(1.25_f32, ACC));
+            crate::design::focus_ring_circle(ui, pos2(x, y), 16.);
         }
         let tint = if mode != 0 {
             ACC
@@ -586,8 +676,7 @@ impl App {
         };
         ui.painter().rect_filled(r_timer, 16., fill);
         if resp.has_focus() {
-            ui.painter()
-                .rect_stroke(r_timer, 16., Stroke::new(1.25_f32, ACC), StrokeKind::Inside);
+            crate::design::focus_ring(ui, r_timer, 16.);
         }
         let time = LabelLayout::single_line(
             ui,
@@ -778,8 +867,7 @@ impl App {
             ui.painter().rect_filled(row, 12., fill);
         }
         if play.has_focus() {
-            ui.painter()
-                .rect_stroke(row, 12., Stroke::new(1.25_f32, ACC), StrokeKind::Inside);
+            crate::design::focus_ring(ui, row, 12.);
         }
 
         let thumb = rect(row.left() + 8., y - 19., 38., 38.);
@@ -938,25 +1026,88 @@ impl App {
         action
     }
 
-    pub(super) fn dock(&mut self, ui: &mut Ui, r: Rect) {
-        let r = Rect::from_min_max(r.min + vec2(12., 4.), r.max - vec2(12., 10.));
-        if self.glass {
-            crate::glass::surface(
-                ui,
-                r,
-                23.,
-                Color32::from_rgba_unmultiplied(37, 42, 53, 224),
-                if self.reduced { 0. } else { 0.52 },
-            );
+    pub(super) fn dock(
+        &mut self,
+        ui: &mut Ui,
+        window: Rect,
+        source: Option<&miuix::backdrop::LayerBackdrop>,
+    ) {
+        let island = dock_island(window);
+        if self.glass
+            && let Some(source) = source
+        {
+            let shape = miuix::glass_effect::GlassShape::new(RADIUS_DOCK);
+            let shadow = miuix::glass_effect::GlassShadow {
+                color: Color32::from_black_alpha(DOCK_SHADOW_ALPHA),
+                offset: vec2(0., DOCK_SHADOW_OFFSET_Y),
+                radius: DOCK_SHADOW_RADIUS,
+                dispersion: DOCK_SHADOW_DISPERSION,
+            };
+            miuix::glass_effect::glass_shadow(ui, island, shape, shadow, 1.);
+            let mut style = miuix::glass_style::GlassDefaults::style(true);
+            style.inner.tint = GLASS_TINT;
+            style.inner.tint_strength = DOCK_GLASS_TINT_STRENGTH;
+            style.inner.color_mix = DOCK_GLASS_COLOR_MIX;
+            style.inner.alpha = DOCK_GLASS_ALPHA;
+            // Keep the glass lightly blurred so the page stays readable as it
+            // bends through the surface. A wide, deep bevel gives the 82pt
+            // dock a real lens-like refraction instead of a flat blur.
+            style.blur.small = DOCK_GLASS_BLUR;
+            style.edge.pow = DOCK_GLASS_EDGE_POW;
+            style.edge.width = DOCK_GLASS_EDGE_WIDTH;
+            style.edge.thickness = DOCK_GLASS_EDGE_THICKNESS;
+            style.refract.ior = DOCK_GLASS_IOR;
+            let images = crate::glass::backdrop_images();
+            let glass = &mut self.dock_glass;
+            let glass_at = &mut self.dock_glass_at;
+            let hold_until = self.dock_glass_hold;
+            miuix::glass_effect::GlassEffect::new()
+                .shape(shape)
+                .style(style)
+                .stroke(miuix::glass_effect::EdgeStroke::middle(true))
+                .fill(dock_glass_fill())
+                .styled_material_with(
+                    None::<miuix::glass_effect::GlassMaterial>,
+                    move |ui, request| {
+                        let now = ui.input(|i| i.time);
+                        if let Some(handle) = glass.as_ref() {
+                            let wait_until = hold_until.max(*glass_at + DOCK_GLASS_INTERVAL);
+                            if now < wait_until {
+                                // Reusing the last capture keeps scrolling and
+                                // page returns from paying for a software glass
+                                // pass on every frame; the capture refreshes
+                                // once the page has settled.
+                                ui.ctx()
+                                    .request_repaint_after(std::time::Duration::from_secs_f64(
+                                        (wait_until - now).max(0.001),
+                                    ));
+                                return Some(handle.id());
+                            }
+                        }
+                        let id = request.texture_with_at_density(
+                            ui,
+                            source,
+                            glass,
+                            |id| images.get(&id).map(|image| image.as_ref()),
+                            DOCK_GLASS_DENSITY,
+                        );
+                        if id.is_some() {
+                            *glass_at = now;
+                        }
+                        id
+                    },
+                )
+                .paint(ui, island);
         } else {
             ui.painter().rect(
-                r,
-                23.,
-                Color32::from_rgb(33, 36, 44),
-                Stroke::new(1_f32, pale(19)),
+                island,
+                RADIUS_DOCK,
+                DOCK_FALLBACK,
+                Stroke::new(1_f32, pale(DOCK_FALLBACK_EDGE_ALPHA)),
                 StrokeKind::Inside,
             );
         }
+        let r = island;
         let selected = self.selected_track().is_some();
         let layout = DockLayout::new(r, selected, self.deck.active());
         self.dock_track(ui, &layout);
@@ -1043,12 +1194,7 @@ impl App {
                 FG,
             );
             if info.has_focus() {
-                ui.painter().rect_stroke(
-                    cover.expand(2.),
-                    13.,
-                    Stroke::new(1.5_f32, ACC),
-                    StrokeKind::Outside,
-                );
+                crate::design::focus_ring(ui, cover, 13.);
             }
         }
         if info.hover_pos().is_some_and(|p| cover.contains(p)) {
@@ -1223,8 +1369,7 @@ impl App {
         }
         ui.painter().circle_filled(c, radius, fill);
         if play.has_focus() {
-            ui.painter()
-                .circle_stroke(c, 23.5, Stroke::new(1.5_f32, ACC));
+            crate::design::focus_ring_circle(ui, c, radius);
         }
         let cancel = (self.deck.pending() && !self.loaded) || self.sources.song_pending();
         let (symbol, offset, tip) = if cancel {
@@ -1329,7 +1474,7 @@ mod tests {
     fn compact_dock_keeps_both_clocks_and_omits_them_until_a_track_is_selected() {
         let mut app = sample();
         let labels = |app: &mut App| {
-            let r = rect(0., 0., 884., 96.);
+            let r = rect(0., 0., 884., 600.);
             let out = app.ctx.clone().run(
                 RawInput {
                     screen_rect: Some(r),
@@ -1338,7 +1483,7 @@ mod tests {
                 |ctx| {
                     CentralPanel::default()
                         .frame(Frame::NONE)
-                        .show(ctx, |ui| app.dock(ui, r));
+                        .show(ctx, |ui| app.dock(ui, r, None));
                 },
             );
             out.shapes

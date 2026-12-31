@@ -86,7 +86,12 @@ impl Account {
                     [img.width() as usize, img.height() as usize],
                     img.as_raw(),
                 );
-                Progress::Code(ctx.load_texture("qq-sign-in", pixels, TextureOptions::NEAREST))
+                Progress::Code(crate::design::texture_image(
+                    ctx,
+                    "qq-sign-in",
+                    pixels,
+                    TextureOptions::NEAREST,
+                ))
             }
             Stage::Confirm => Progress::Confirm,
             Stage::Exchange => Progress::Exchange,
@@ -296,7 +301,7 @@ fn account_body(ui: &mut Ui, a: &Account) -> Option<Choice> {
     let (_, header) = ui.allocate_space(vec2(w, 34.));
     super::shell::dialog_drag(ui, header);
     let c = header.center().y;
-    let green = Color32::from_rgb(89, 217, 151);
+    let green = SERVICE_MINT;
     draw(ui, header.left() + 12., c, 23., S::MusicNote, green);
     label(
         ui,
@@ -424,7 +429,7 @@ fn account_body(ui: &mut Ui, a: &Account) -> Option<Choice> {
                 choice = Some(Choice::Forget);
             }
             if let Some(error) = &a.message {
-                ui.label(text(error).color(Color32::from_rgb(255, 180, 150)));
+                ui.label(text(error).color(WARNING));
             }
             return choice;
         }
@@ -442,11 +447,7 @@ fn account_body(ui: &mut Ui, a: &Account) -> Option<Choice> {
         ));
     }
     if let Some(message) = &a.message {
-        let color = if message == NAME_NOTICE {
-            DIM
-        } else {
-            Color32::from_rgb(255, 180, 150)
-        };
+        let color = if message == NAME_NOTICE { DIM } else { WARNING };
         ui.label(text(message).color(color));
     }
     choice

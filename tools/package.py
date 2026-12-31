@@ -1,4 +1,4 @@
-"""Build both release archives from a clean git checkout on Windows x64.
+"""Build the release archives and installer from a clean git checkout on Windows x64.
 
 Requires Python 3.11+, git and the populated Cargo cache for the target.
 A new output directory is required. The user's installation is never traversed.
@@ -10,10 +10,13 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import struct
 import subprocess
 import sys
+import tempfile
 from time import gmtime
 import tomllib
+import zlib
 from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
 sys.dont_write_bytecode = True
@@ -22,6 +25,21 @@ import notices
 ROOT = Path(__file__).resolve().parents[1]
 VENDOR = ROOT / "vendor/miuix"
 BINARY_FILES = {"LumaMusic.exe", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.txt"}
+PAYLOAD_MAGIC = b"LUMAINST"
+PAYLOAD_FORMAT_VERSION = 1
+PAYLOAD_MANIFEST = "install-manifest.json"
+PAYLOAD_FILES = ("LumaMusic.exe", "Uninstall.exe", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.txt")
+PAYLOAD_NAMES = (*PAYLOAD_FILES, PAYLOAD_MANIFEST)
+INSTALLER_SOURCES = (
+    "crates/luma-installer/Cargo.toml", "crates/luma-installer/app.manifest",
+    "crates/luma-installer/build.rs", "crates/luma-installer/build_support.rs",
+    "crates/luma-installer/src/bin/luma-setup.rs", "crates/luma-installer/src/common/uninstall_core.rs",
+    "crates/luma-installer/src/engine.rs", "crates/luma-installer/src/gui.rs",
+    "crates/luma-installer/src/lib.rs", "crates/luma-installer/src/payload.rs",
+    "crates/luma-installer/src/shell.rs", "crates/luma-installer/src/sys.rs",
+    "crates/luma-installer/uninstaller/Cargo.toml", "crates/luma-installer/uninstaller/build.rs",
+    "crates/luma-installer/uninstaller/src/main.rs",
+)
 # Keep the two backends paired even when a whole scene is absent from the ZIP.
 SCENE_SHADERS = (
     "aurora", "cover_field", "ink", "kaleido", "lens", "prism", "ripple", "spectrum_city",
@@ -50,13 +68,21 @@ QQ_SOURCES = (
 PUBLIC_FILES = {
     ".gitignore", ".gitmodules", "Cargo.lock", *notices.FIRST_PARTY.values(),
     "LICENSE", "PRODUCT.md", "README.md", notices.MPL_NOTICE,
+    "build.rs", "DESIGN.md",
     "tools/package.py", "tools/notices.py", "tools/test_release_boundary.py",
 }
 PUBLIC_DIRECTORIES = {
     "src": {".rs", ".glsl", ".wgsl"},
     "src/scenes": {".glsl", ".wgsl"},
     "crates/luma-core/src": {".rs"},
+    "crates/luma-installer": {".rs", ".toml", ".manifest"},
+    "crates/luma-installer/src": {".rs"},
+    "crates/luma-installer/src/bin": {".rs"},
+    "crates/luma-installer/src/common": {".rs"},
+    "crates/luma-installer/uninstaller": {".rs", ".toml"},
+    "crates/luma-installer/uninstaller/src": {".rs"},
     "docs": {".md"},
+    "resources": {".ico", ".png"},
 }
 PRIVATE_DIRS = {
     ".git", ".ssh", ".gnupg", "checks", "dist", "lumadata", "target",
@@ -81,6 +107,7 @@ MIUIX_IMAGES = {
     "desktop/assets/blur_test.webp", "desktop/assets/logo.png",
     "desktop/icons/icon.png", "desktop/icons/icon.ico",
 }
+APP_IMAGES = {"resources/luma.ico", "resources/luma-1024.png", "resources/luma-256.png"}
 
 
 def git(root, *args):
@@ -128,11 +155,15 @@ def check_source_path(repo, path):
             raise ValueError(f"Unexpected upstream Python entry {path}")
     if repo == VENDOR and rel.is_relative_to("licenses") and path not in notices.MIUIX_NOTICES:
         raise ValueError(f"Review new upstream notice {path}")
-    # miuix ships documentation screenshots, an example texture and app icons.
+    # The application ships its own icon; miuix ships screenshots and icons.
     if rel.suffix.casefold() in IMAGE_EXTENSIONS:
-        screenshot = rel.parent == PurePosixPath("docs") and rel.suffix == ".png"
-        if repo != VENDOR or not (path in MIUIX_IMAGES or screenshot):
-            raise ValueError(f"Unexpected image in source archive: {path}")
+        if repo == ROOT:
+            if path not in APP_IMAGES:
+                raise ValueError(f"Unexpected image in source archive: {path}")
+        else:
+            screenshot = rel.parent == PurePosixPath("docs") and rel.suffix == ".png"
+            if repo != VENDOR or not (path in MIUIX_IMAGES or screenshot):
+                raise ValueError(f"Unexpected image in source archive: {path}")
 
 
 def source_manifest(repo, commit):
@@ -225,6 +256,114 @@ def package(file, entries, timestamp):
     return sha256(file.read_bytes()).hexdigest()
 
 
+def parse_installer_payload(image, start):
+    """Parse one LUMAINST archive at `start`; return {name: bytes} or None."""
+    position = start + len(PAYLOAD_MAGIC)
+    try:
+        version, count = struct.unpack_from("<II", image, position)
+        position += 8
+        if version != PAYLOAD_FORMAT_VERSION or not 0 < count <= len(PAYLOAD_NAMES):
+            return None
+        entries = {}
+        for _ in range(count):
+            (length,) = struct.unpack_from("<H", image, position)
+            position += 2
+            name = image[position:position + length].decode("utf-8")
+            position += length
+            raw_size, compressed_size = struct.unpack_from("<QQ", image, position)
+            position += 16
+            digest = image[position:position + 32]
+            position += 32
+            if (name in entries or name not in PAYLOAD_NAMES or raw_size == 0
+                    or raw_size > 1 << 30 or compressed_size > raw_size + (1 << 16)):
+                return None
+            blob = image[position:position + compressed_size]
+            if len(blob) != compressed_size:
+                return None
+            position += compressed_size
+            decoder = zlib.decompressobj()
+            data = decoder.decompress(blob, raw_size + 1)
+            if (len(data) != raw_size or decoder.unconsumed_tail
+                    or not decoder.eof or decoder.unused_data):
+                return None
+            if sha256(data).digest() != digest:
+                return None
+            entries[name] = data
+        return entries
+    except (struct.error, UnicodeDecodeError, zlib.error):
+        return None
+
+
+def read_installer_payload(image):
+    """Return the verified embedded payload entries of a setup executable."""
+    matches = []
+    start = 0
+    while True:
+        index = image.find(PAYLOAD_MAGIC, start)
+        if index < 0:
+            break
+        entries = parse_installer_payload(image, index)
+        if entries is not None:
+            matches.append(entries)
+        start = index + 1
+    if len(matches) != 1:
+        raise ValueError(f"Expected one embedded installer payload, found {len(matches)}")
+    entries = matches[0]
+    if set(entries) != set(PAYLOAD_NAMES):
+        raise ValueError(f"Unexpected installer payload entries: {sorted(entries)}")
+    manifest = json.loads(entries[PAYLOAD_MANIFEST])
+    files = manifest.get("files")
+    if (manifest.get("schema") != 1 or manifest.get("name") != "Luma Music"
+            or not isinstance(files, list)
+            or [file.get("name") for file in files] != list(PAYLOAD_FILES)):
+        raise ValueError("Unexpected installer payload manifest")
+    for file in files:
+        data = entries[file["name"]]
+        if file.get("size") != len(data) or file.get("sha256") != sha256(data).hexdigest():
+            raise ValueError(f"Installer payload manifest does not match {file['name']}")
+    return entries
+
+
+def release_installer(env, version, payload):
+    """Build luma-setup.exe with `payload` embedded and compare the archive."""
+    target = ROOT / "target"
+    with tempfile.TemporaryDirectory(prefix="luma-installer-payload-") as directory:
+        for name, data in payload.items():
+            (Path(directory) / name).write_bytes(data)
+        installer_env = {**env, "LUMA_PAYLOAD_DIR": directory}
+        messages = subprocess.check_output(
+            ["cargo", "build", "--locked", "--offline", "--release",
+             "--manifest-path", str(ROOT / "crates/luma-installer/Cargo.toml"),
+             "--package", "luma-installer", "--bin", "luma-setup",
+             "--target-dir", str(target), "--message-format=json-render-diagnostics"],
+            cwd=ROOT, env=installer_env, encoding="utf-8",
+        )
+    executables = []
+    for line in messages.splitlines():
+        event = json.loads(line)
+        if (event.get("reason") == "compiler-artifact"
+                and event["target"]["name"] == "luma-setup" and event.get("executable")):
+            executables.append(Path(event["executable"]))
+    if len(executables) != 1 or executables[0] not in {
+        target / "release/luma-setup.exe",
+        target / notices.TARGET / "release/luma-setup.exe",
+    }:
+        raise ValueError(f"Unexpected Cargo installer executable(s): {executables}")
+    installer = executables[0].read_bytes()
+    if not installer.startswith(b"MZ"):
+        raise ValueError("Installer executable is not a PE image")
+    entries = read_installer_payload(installer)
+    for name, data in payload.items():
+        if entries.get(name) != data:
+            raise ValueError(f"Installer payload {name} does not match release data")
+    manifest = json.loads(entries[PAYLOAD_MANIFEST])
+    if manifest.get("version") != version:
+        raise ValueError("Installer payload version does not match the release")
+    if not entries["Uninstall.exe"].startswith(b"MZ"):
+        raise ValueError("Embedded uninstaller is not a PE image")
+    return installer
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
@@ -245,8 +384,10 @@ def main():
                      "README.md", "src/main.rs", *VISUAL_SOURCES, "crates/luma-core/src/lib.rs",
                      "crates/luma-core/src/qm_catalog.rs", notices.QM_NOTICE, "tools/notices.py",
                      "tools/package.py", notices.MPL_NOTICE, *QQ_SOURCES,
+                     *INSTALLER_SOURCES,
                      "docs/qqmusic.md", "docs/qq-access.md", "docs/catalog.md",
                      "docs/verification-05.md", "docs/verification-06.md", "docs/verification-07.md",
+                     "docs/verification-08.md", "build.rs", "DESIGN.md", "resources/luma.ico",
                      "vendor/miuix/Cargo.toml", "vendor/miuix/src/lib.rs",
                      *(f"vendor/miuix/{filename}" for filename in notices.MIUIX_NOTICES)):
         if not files.get(required):
@@ -279,6 +420,7 @@ def main():
     }
     if set(binary) != BINARY_FILES or not binary["LumaMusic.exe"].startswith(b"MZ"):
         raise ValueError("Unexpected binary release data")
+    installer = release_installer(env, version, binary)
     check_checkout(head, vendor)
     output.mkdir(parents=True)
     sums = []
@@ -286,6 +428,9 @@ def main():
         file = output / f"{name}-{suffix}.zip"
         digest = package(file, entries, timestamp)
         sums.append(f"{digest}  {file.name}\n")
+    setup_name = f"{name}-windows-x64-setup.exe"
+    (output / setup_name).write_bytes(installer)
+    sums.insert(1, f"{sha256(installer).hexdigest()}  {setup_name}\n")
     (output / "SHA256SUMS.txt").write_text("".join(sums), encoding="ascii", newline="\n")
     print(f"Build {head} with miuix {vendor}, {count} dependencies")
     print("".join(sums), end="")

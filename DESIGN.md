@@ -1,0 +1,498 @@
+---
+name: Luma Music
+description: 深色声场里的玻璃浮岛，托起曲库、同步歌词与听歌统计
+colors:
+  starlight: "#F5F7FB"
+  mist: "#A6AEBF"
+  slate: "#848FA2"
+  sky-accent: "#8FBAFF"
+  heart-rose: "#FF647D"
+  ink: "#15171C"
+  panel: "#1D2027"
+  window: "#242831"
+  control: "#2B2F38"
+  control-hover: "#373D4B"
+  control-active: "#3D495E"
+  dock-fallback: "#21242C"
+  glass-tint: "#12161F"
+  queue-surface: "#1B1F29"
+  artwork-fallback: "#363E50"
+  service-mint: "#4CD999"
+  close-red: "#D53C4C"
+  brand-blue: "#9CB3FF"
+  brand-violet: "#B3A9FE"
+  brand-pink: "#E5A5D3"
+  brand-warm: "#FFB49D"
+  on-bright: "#171A20"
+  on-accent: "#0D203B"
+  option-selected: "#2C4054"
+  notice: "#313743"
+  warning: "#FFB496"
+  glass-highlight: "#BDDEFF"
+  white: "#FFFFFF"
+typography:
+  page-title:
+    fontFamily: "MiSans, Microsoft YaHei, sans-serif"
+    fontSize: "28px"
+    fontWeight: 700
+  immersive-title:
+    fontFamily: "MiSans, Microsoft YaHei, sans-serif"
+    fontSize: "23.5px"
+    fontWeight: 700
+  queue-title:
+    fontFamily: "MiSans, Microsoft YaHei, sans-serif"
+    fontSize: "20px"
+    fontWeight: 700
+  section-title:
+    fontFamily: "MiSans, Microsoft YaHei, sans-serif"
+    fontSize: "15px"
+    fontWeight: 500
+  body:
+    fontFamily: "MiSans, Microsoft YaHei, sans-serif"
+    fontSize: "15px"
+    fontWeight: 400
+  ui:
+    fontFamily: "MiSans, Microsoft YaHei, sans-serif"
+    fontSize: "14px"
+    fontWeight: 400
+  caption:
+    fontFamily: "MiSans, Microsoft YaHei, sans-serif"
+    fontSize: "13px"
+    fontWeight: 400
+  label:
+    fontFamily: "MiSans, Microsoft YaHei, sans-serif"
+    fontSize: "12px"
+    fontWeight: 500
+  clock:
+    fontFamily: "MiSans, Microsoft YaHei, sans-serif"
+    fontSize: "12.5px"
+    fontWeight: 500
+rounded:
+  micro: "2px"
+  keycap: "6px"
+  widget: "10px"
+  nav: "11px"
+  row: "12px"
+  panel: "18px"
+  dock: "29px"
+  pill: "999px"
+spacing:
+  atom: "2px"
+  xs: "4px"
+  sm: "8px"
+  md: "12px"
+  lg: "16px"
+  xl: "24px"
+  2xl: "32px"
+  3xl: "48px"
+glass:
+  blur: "20px"
+  edge-width: "118px"
+  edge-power: "2.2"
+  edge-thickness: "170px"
+  ior: "3.2"
+  tint: "{colors.glass-tint}"
+  tint-strength: "0.38"
+  color-mix: "0.75"
+  alpha: "0.94"
+  fallback-fill: "rgba(30, 34, 45, 0.91)"
+  fallback-stroke: "rgba(255, 255, 255, 0.075)"
+  shadow: "0 16px 96px rgba(0, 0, 0, 0.345)"
+  shadow-dispersion: "1.8"
+  density: "0.5"
+  refresh-interval: "0.12s"
+  scroll-hold: "0.14s"
+  return-hold: "0.45s"
+  field: "190px"
+  panel:
+    blur: "20px"
+    edge-width: "52px"
+    edge-power: "2.6"
+    edge-thickness: "64px"
+    ior: "2.4"
+    tint-strength: "0.55"
+    color-mix: "0.85"
+    alpha: "1.0"
+    saturation: "1.25"
+    clear-saturation: "2.0"
+    brightness: "0.06"
+    density: "0.3"
+    refresh-interval: "0.25s"
+  queue:
+    density: "0.35"
+    refresh-interval: "0.15s"
+background:
+  scrim: "rgba(21, 23, 28, 0.84)"
+  sidebar-top-opacity: "0.72"
+  sidebar-bottom-opacity: "0.68"
+  max-side: "2048px"
+components:
+  button-primary:
+    backgroundColor: "{colors.starlight}"
+    textColor: "{colors.on-bright}"
+    typography: "{typography.ui}"
+    rounded: "{rounded.pill}"
+    height: "36px"
+  button-primary-hover:
+    backgroundColor: "{colors.white}"
+    textColor: "{colors.on-bright}"
+    typography: "{typography.ui}"
+    rounded: "{rounded.pill}"
+    height: "36px"
+  button-secondary:
+    backgroundColor: "rgba(255, 255, 255, 0.09)"
+    textColor: "{colors.starlight}"
+    typography: "{typography.ui}"
+    rounded: "{rounded.pill}"
+    height: "36px"
+  button-secondary-hover:
+    backgroundColor: "rgba(255, 255, 255, 0.17)"
+    textColor: "{colors.starlight}"
+    typography: "{typography.ui}"
+    rounded: "{rounded.pill}"
+    height: "36px"
+  icon-button:
+    textColor: "{colors.mist}"
+    rounded: "{rounded.pill}"
+    size: "28px"
+  nav-item:
+    textColor: "{colors.starlight}"
+    typography: "{typography.section-title}"
+    rounded: "{rounded.nav}"
+    height: "38px"
+  nav-item-active:
+    backgroundColor: "rgba(143, 186, 255, 0.14)"
+    textColor: "{colors.sky-accent}"
+    typography: "{typography.section-title}"
+    rounded: "{rounded.nav}"
+    height: "38px"
+  search-field:
+    backgroundColor: "rgba(255, 255, 255, 0.05)"
+    textColor: "{colors.starlight}"
+    typography: "{typography.ui}"
+    rounded: "{rounded.panel}"
+    height: "36px"
+  queue-panel:
+    backgroundColor: "rgba(27, 31, 41, 0.99)"
+    textColor: "{colors.starlight}"
+    typography: "{typography.body}"
+    rounded: "{rounded.panel}"
+    padding: "15px"
+  dock:
+    backgroundColor: "rgba(30, 34, 45, 0.91)"
+    textColor: "{colors.starlight}"
+    typography: "{typography.body}"
+    rounded: "{rounded.dock}"
+    height: "82px"
+  window-button:
+    textColor: "{colors.mist}"
+    rounded: "{rounded.keycap}"
+    width: "36px"
+    height: "30px"
+  window-button-close-hover:
+    backgroundColor: "{colors.close-red}"
+    textColor: "{colors.white}"
+    rounded: "{rounded.keycap}"
+    width: "36px"
+    height: "30px"
+---
+
+# Design System: Luma Music
+
+## Overview
+
+**Creative North Star: "夜海灯岛"**
+
+Luma Music 是给电脑上听歌的人做的原生桌面播放器：启动后直接落在曲库里，点开封面进入沉浸播放，底部一块悬浮玻璃岛承载播放控制。产品把"听"的连续性放在第一位——同步歌词和听歌统计与曲库同等重要，不是附属小组件；任何新界面都要先保证这两类内容读得清、找得到、跟得上。
+
+视觉气质是"深夜听音室 + 一块被打亮的玻璃"：大面积是安静的墨黑与深灰，专辑封面和环境色是唯一被允许的热闹。层级主要靠亮度、表面和 1px 内沿高光建立，而不是阴影堆叠。玻璃只出现在真正的悬浮/浮层位置（底部 dock、队列、导航选中、搜索框、设置分组），而且要读起来像一种材料：透出并模糊真实背景，上亮下暗的细边，近身阴影。拿不到背景就退回同尺寸的实心表面，绝不让玻璃在别处变成一块灰色塑料板。
+
+交互要短、准、可预期：状态反馈约 120–140ms，面板出现和消失控制在 150–250ms，用快起慢收的非线性缓动，不做弹跳和整页入场秀。减少动态时去掉位移和缩放，只保留短淡变和结果。键盘每一步都看得见焦点；最小窗口、150% 缩放和最长的语言下都不能丢操作。
+
+**Key Characteristics:**
+- 深色单主题：墨黑底、三级文字、唯一星蓝强调，心红只给收藏。
+- 内容优先：封面、同步歌词、听歌统计占视觉重头，界面外壳退后。
+- 玻璃是有规则的材料：真实采样、模糊、双边高光、描边、近身阴影，有实色退路，内部不垫不透明灰块。
+- 扁平中带光：层级靠基色与表面亮度区分，不靠大阴影；阴影只服务封面和玻璃边缘。
+- 紧凑的桌面密度：顶部 78px、侧栏 174–228px、dock 82px、设置行 58–68px。
+- 动效克制、可中断、可关闭；一种强调色只有一种用法，一种材质只有一种行为。
+
+界面值以 `src/design.rs`（token 与共享控件）、`src/glass.rs`（玻璃材质）、`src/shell.rs`（桌面格局与侧栏）、`src/player.rs`（悬浮 dock 与队列）、`src/appearance.rs`（设置）和 `src/main.rs`（窗口）为准；本文件 frontmatter 是机器可读层，二者冲突时以代码为准，并回来更新本文件。
+
+## Colors
+
+配色是单主题深色系统，没有浅色主题。底色是墨黑，文字分三级，交互强调只有星蓝；心红只留给收藏。其余颜色要么来自专辑封面的运行时环境色，要么是品牌与状态识别色。完整色值以 YAML frontmatter 为准，下表只建立"代码常量 ↔ token"的对应关系。
+
+| 代码常量 | YAML token | 角色 |
+|---|---|---|
+| `FG` | `starlight` | 主文字、标题、图标悬停 |
+| `DIM` | `mist` | 次级说明、默认图标 |
+| `QUIET` | `slate` | 分区标签、最弱的辅助信息 |
+| `ACC` | `sky-accent` | 唯一交互强调 |
+| `HEART` | `heart-rose` | 收藏专用 |
+| `BASE` | `ink` | 应用底层背景 |
+| `PANEL` | `panel` | 面板、设置分组、浮层退路 |
+| `WINDOW` | `window` | 窗口/对话框与次级表面 |
+| `CONTROL` / `CONTROL_HOVER` / `CONTROL_ACTIVE` | `control` / `control-hover` / `control-active` | 原生控件 inactive / hovered / active |
+| `DOCK_FALLBACK` | `dock-fallback` | 无法采样背景时的实色 dock |
+| `GLASS_TINT` | `glass-tint` | dock 玻璃内染色 |
+| `OPTION_SELECTED` | `option-selected` | 选项列表选中底 |
+| `GLASS_HIGHLIGHT` | `glass-highlight` | 前景玻璃指针高光冷色 |
+| `ARTWORK_FALLBACK` | `artwork-fallback` | 没有封面时的蓝灰底 |
+| `NOTICE` | `notice` | 提示条/通知表面 |
+| `SERVICE_MINT` | `service-mint` | QQ 音乐服务/成功小标记 |
+| `CLOSE_RED` | `close-red` | 窗口关闭按钮悬停 |
+| `WARNING` | `warning` | 错误/警告文字，不铺大面积 |
+| `ON_BRIGHT` | `on-bright` | 亮色主按钮上的反色文字 |
+| `ON_ACCENT` | `on-accent` | 星蓝主按钮上的深色文字 |
+| `BRAND_BLUE` / `BRAND_VIOLET` / `BRAND_PINK` / `BRAND_WARM` | `brand-blue` / `brand-violet` / `brand-pink` / `brand-warm` | 品牌五色条（连同 `ACC`） |
+| `WHITE` | `white` | 主按钮高亮、反色文字、alpha 叠加 |
+
+圆角、字号与 dock 材质同样由 `src/design.rs` 的 token 驱动：`RADIUS_WIDGET` (10)、`RADIUS_PANEL` (18)、`RADIUS_DOCK` (29)、`TYPE_UI` (14)、`TYPE_BODY` (15)，以及 `DOCK_*` 几何/阴影/玻璃参数、`dock_glass_fill()` 与 `queue_surface()`。组件只引用这些 token，不写新的颜色、圆角或材质字面量；材质细节见 Elevation & Depth 与 YAML 的 `glass` 段。
+
+### Primary
+- **星蓝（`sky-accent`，代码 `ACC`）**：唯一允许表示"可交互/当前"的高亮色。用于激活导航的图标与文字、键盘焦点环、滑轨已播部分、链接、主操作按钮的高亮、播放进度强调。一屏内面积要小，优先给状态而不是装饰。
+
+### Secondary
+- **心动玫瑰（`heart-rose`，代码 `HEART`）**：只用于收藏（红心）激活态及其直接相关的统计强调。不得用于错误、删除、警告或主操作；删除确认另走危险样式，不借用这个颜色。
+
+### Tertiary
+- **服务薄荷（`service-mint`）**：QQ 音乐服务图标与登录可用状态的识别色，只做小图标/小标记，不进入大色块。
+- **品牌五色（`brand-blue`、`brand-violet`、`brand-pink`、`brand-warm` + `sky-accent`）**：侧栏 5 根竖条标识的固定顺序色（条宽 3.8、高 10/19/27/17/9、间距 5.4、圆角 2），只在品牌标识处使用。
+
+### Neutral
+- **墨黑（`ink`，代码 `BASE`）**：最底层背景，也是最大面积的"房间"。
+- **面板（`panel`，代码 `PANEL`）**：主内容容器、设置分组、队列与弹层的实色退路。
+- **窗面（`window`）**：egui 窗口/对话框的填充底色，比面板略亮一档。
+- **三级文字**：`starlight` 用于标题与正文；`mist` 用于说明、副标题和默认图标，图标悬停时升到 `starlight`；`slate` 只用于分区标签和可牺牲的辅助信息。
+- **控件三态（`control` / `control-hover` / `control-active`）**：原生控件的 inactive / hovered / active 填充，逐级变亮，属于深色主题的"越高越亮"。
+- **浮层材质（`glass-tint` / `dock-fallback` / `queue-surface`）**：dock 的玻璃内染色、无玻璃时的实色 dock、队列浮层的半透明底（代码 `queue_surface()`，混合星蓝的 `panel` 近似值）；dock 回退填充见 `dock_glass_fill()`。
+- **封面兜底（`artwork-fallback`）**：没有封面时的蓝灰底；实际页面会把专辑主色带进环境光，环境光不算强调色。
+- **白（`white`）与关闭红（`close-red`）**：`white` 用于高亮主按钮与反色文字；`close-red` 只用于窗口关闭按钮悬停。
+
+### Named Rules
+**The One Accent Rule.** 星蓝是全应用唯一"可交互"的高亮色。一屏内它只出现在当前导航、焦点、进度和主操作上；封面与环境色不属于强调色，不得从封面色里提取新的交互色。
+
+**The Heart-Only Rule.** 心红只表示收藏。错误提示用文字、图标与位置表达，不靠红色；删除的危险态只在确认步骤出现。
+
+**The Three-Step Text Rule.** 文字只用三档：`starlight` → `mist` → `slate`。不得自造第四档灰；要变弱就用 `slate`，要强调就加字重或字号，不要加颜色。`slate` 只允许放在 `ink`、`panel`、`dock-fallback`、`queue-surface` 上。
+
+**The Measured Overlay Rule.** 悬停、按下、选中统一用白色 alpha 叠加（悬停 15/255≈6%，按下 25/255≈10%，选中导航 14% 星蓝），叠加后按最终合成色重算对比度。禁用态用更淡的颜色，不用 `opacity` 把底板一起变淡。
+
+**The Contrast Floor Rule.** 正文、标签、占位文字不低于 4.5:1；大字（≥24px 或 ≥18.66px 粗体）、有含义的图标和焦点环不低于 3:1，均按最终像素计算。已知不达标的组合必须避开：`mist` 在 `control-active` 上约 4.08:1，`slate` 在 `control-hover`/`control-active` 上约 3.33/2.78:1，`heart-rose` 在 `control-hover` 上约 3.82:1；`heart-rose` 只做 ≥3:1 的图标或深底上的文字。玻璃上的文字按动态背景的最暗和最亮各测一次，玻璃内最弱的文字也必须达到 4.5:1（大标题 ≥3:1）。
+
+## Typography
+
+**Display Font:** MiSans（Bold），回退 Microsoft YaHei（`msyhbd.ttc`）
+**Body Font:** MiSans（Regular / Medium），回退 Microsoft YaHei（`msyh.ttc`）
+**Label/Mono Font:** 与正文同一字体；没有单独等宽字体，时间码与数字使用等宽数字（tabular figures）
+
+**Character:** 中性、清晰、略带几何感的无衬线，中文优先。MiSans 提供三档字重（400 / 500 / 700），由 `src/design.rs` 从系统字体目录（Windows Fonts 与用户字体目录）加载，只接受含"歌"字字形的字体；缺失时回退微软雅黑，再回退 egui 默认字体。原生渲染通过平台字体度量（`typography::set_platform_metrics`）排版。
+
+**字号刻度：** 11、12、12.5、13、14、14.5、15、15.5、16、17、18、19、20、21、22、23.5×unit（沉浸页随窗口缩放）、28。主要档位是 12 / 14 / 16 / 20 / 28；40px 当前没有使用，不列入基线，如将来引入必须作为新层级完整定义，不能局部硬写。
+
+### Hierarchy
+- **Page title（28 / 700）`page-title`**：设置、个人服务器等整页标题，左上对齐。
+- **Immersive title（23.5 × unit / 700）`immersive-title`**：沉浸播放页的曲名，艺术家一行 20.5 × unit。
+- **Queue title（20 / 700）`queue-title`**：播放队列等浮层的标题。
+- **Dialog title（21–22 / 700）**：查找歌词、登录、绑定等对话框标题；直接沿用 egui 对话框的标题层级。
+- **Section title（15 / 500）`section-title`**：设置分组标题、侧栏激活导航、页面区块标题。
+- **Body（15 / 400）`body`**：默认正文；设置项标题为 15.5 Medium。
+- **UI（14 / 400–500）`ui`**：胶囊按钮文字（Medium 14）、输入框、列表项、二级行；列表双行标题为 14.5 Medium。
+- **Caption（13 / 400）`caption`**：说明文、歌曲副标题、状态提示。
+- **Label（12 / 500）`label`**：侧栏分区标签、小标签、快捷键键帽（11px 也属于这一档）。
+- **Clock（12.5 / 500）`clock`**：播放时间码，等宽数字。
+
+### Named Rules
+**The Three-Weight Rule.** 只用 Normal / Medium / Bold 三档（400 / 500 / 700）。Medium 用于激活标题、按钮和设置项标题；Bold 只用于页面、沉浸、队列和对话框标题；正文不用 Bold，也不用斜体和大写变形。
+
+**The Ellipsis Rule.** 所有单行标签走共享的 `LabelLayout::single_line`：超长省略号截断并附完整文本 tooltip；双行标题用 `two_line_title`。不要靠缩小字号把字塞进去。
+
+**The System-Face Rule.** 字体来自系统（MiSans 优先，微软雅黑兜底），不随安装包分发。缺字时不要用图标字体冒充文字；中文不做额外字距（letter-spacing 0），不使用全大写装饰。
+
+## Layout
+
+一个无系统标题栏的自绘桌面窗口：顶部 78px 是标题栏区，左侧 174–228px 侧栏，右侧内容区，底部一块悬浮 dock 覆盖在滚动内容之上。所有尺寸是逻辑像素，随 DPI 缩放。
+
+### 窗口
+- 默认尺寸 1230×790，最小内部尺寸 884×600；`decorations(false)`、`transparent(false)`。
+- 标题栏拖拽区为 `(1, 1, 宽−128, 66)`，模态层（账户、设置选项）打开时禁用拖拽。
+- 窗口按钮 36×30，中心在 `right−107+n×40`、`y=37`；最小化/最大化/关闭依次排列。
+
+### 侧栏
+- 宽度 `clamp(宽×0.174, 174, 228)`；内边距 12。
+- 品牌"Luma Music"在 `left+22, y=37`，18 Bold（宽 <192 时 16）；分区标签 12 Medium `slate`，位于首行上方 18px，文案为"音乐服务 / 我的音乐 / 我的歌单"。
+- 导航行高 `stride−2`，`stride = round(38 + 4×room)`（随窗口高度在 38–42 之间增长，`room = clamp((高−504)/160, 0, 1)`），行内图标 19 位于 `x+22`，文字 15（歌单 14）位于 `x+44`。
+- 分区顺序：音乐服务（QQ 音乐等）→ 我的音乐（收藏、最近、统计等）→ 我的歌单 → 设置（贴底）。服务区距顶部 `round(96 + 8×room)`，歌单区在服务区两行之后留 `gap = round(34 + 8×room)`；歌单行高 34、行距 2。
+- 侧栏总高 = `窗口高−104`：设置行永远停在 dock 上方，不被浮岛盖住。
+
+### 内容区
+- 内容矩形：`x = 侧栏宽+pad`，`y = 78`，`宽 = 窗口宽−侧栏宽−2×pad`，`高 = 窗口高−86`，其中 `pad = clamp(窗口宽×0.029, 24, 52)`。
+- 页面一直画到窗口底部，让浮岛背后有真实内容；可滚动列表底部统一留 104px（`DOCK_CLEARANCE`），保证最后一行能滚到 dock 上方。
+- 页面头部与标题同一行：标题 28 Bold，操作胶囊高 36。曲库页"添加"胶囊 108×36 位于 `right−298`；搜索框宽 `clamp(正文宽×0.48, 306, 416)`，并且至少与"添加"保持 48px 间距。
+
+### 首页与沉浸页
+- 首页横幅高 `clamp(正文高×0.30 + 32, 156, 274)` 且不超过正文宽×0.31；列表从横幅底 + `clamp(横幅高×0.10, 16, 24)` 开始。
+- 沉浸页内边距 `pad = clamp(高×0.16, 26, 44)`；曲名字号缩放系数 `clamp(高×0.18, 28, 42)`；封面边长 `min(高×0.8, 宽×0.28)`，位于 `right−pad−0.91×边长`；播放按钮 102×36、进入按钮 124×36。
+- 封面圆角：首页 `clamp(边长×0.065, 7, 14)`，dock 内 11，沉浸页从 `8×比例` 过渡到 `clamp(封面宽×0.041, 9, 27)`。
+
+### 底部浮岛（dock）
+- `margin = clamp(窗口宽×0.028, 24, 46)`；岛宽 `min(窗口宽−2×margin, 1320)`；高 82；距底 16；水平居中；圆角 29。见 Components 的 Dock 一节。
+- 队列浮层在 dock 上方右对齐，宽由 dock 宽度决定，面板圆角 18、内缩 15；点击侧栏底以上的外部区域关闭。
+
+### 设置
+- 页标题 28 Bold 在 `top+20`；头部操作胶囊 136×36（"找回文件"，`right−292`）与 148×36（"批量匹配歌词"，`right−148`）在 `top+1`；正文从 `top+48` 开始。
+- 分组间距 12、左右留白 16；分组标题区高 32（图标 18、标题 15 Medium），内容区圆角 18；行高 `clamp(floor((视口高−2×32−12−10)/8), 58, 68)`（按音频输出 2 行 + 外观与动态 6 行共 8 行取整）；分组内缩 16（宽 <740）或 20；行间分隔 1 物理像素白 alpha 23。
+- 设置控件列宽 `clamp(行宽×0.62, 386, 432)`；每行标题 15.5 Medium（中心上方 10px）、说明 13 `mist`（中心下方 11px）。
+
+### 最小窗口、长语言与缩放
+- 884×600 是布局下限。侧栏 174、搜索框 306、设置控件列 386 是三组最窄值；设计新页时按这些下限验证，任何依赖更宽窗口的布局都是缺陷。
+- 1366×768 在 150% 缩放下可用工作区约 911×512，低于最小高度 600。`src/main.rs` 启动时用 `fit_window` 把默认窗口（1230×790）与最小尺寸（884×600）钳制到主屏工作区（`SystemParametersInfoW(SPI_GETWORKAREA)` 除以 DPI 缩放，逻辑点）；侧栏 `SidebarLayout` 在侧栏高 <456pt 时压缩行高（最小 30）与品牌偏移（最小 84），使「新建歌单」仍落在导航与「设置」之间，不重叠。911×512 逻辑窗口实测：页头、标题栏按钮、dock、设置页与侧栏全部可见。
+- 页面绝不允许横向滚动条；文本超长走省略号 + tooltip（见 Typography）。
+
+### Named Rules
+**The Floating Dock Clearance Rule.** 任何可滚动页面底部必须留 104px 空白，让最后一行能滚到 dock 上方；dock 只能覆盖背景，不能永久盖住不可滚动的操作。
+
+**The 884 Floor Rule.** 884×600 是布局下限；新页面必须通过 174 / 306 / 386 三组最窄值验证，低于这些值的窗口不发布。
+
+**The Single Island Rule.** 同一时间只允许一个自由悬浮的玻璃岛（底部 dock）。其他浮层（队列、菜单、对话框）用紧贴语义的面板，不再叠第二块自由漂浮的玻璃。
+
+## Elevation & Depth
+
+深度来自三层：声场底 → 色调面板 → 玻璃。不是靠阴影堆层级；阴影只围绕玻璃和封面，用来把材质从背景里托起来。
+
+### 层次
+- **0 层 · 声场**：`ink` 底色；专辑环境光只作为很低的亮度场，不承载文字。
+- **1 层 · 面板**：`panel`、`window` 实色表面或同色调的平面分组；用亮度差和 1px 内沿白线分层。
+- **2 层 · 玻璃与封面**：底部 dock、队列、搜索框、导航选中、设置分组，以及封面。只有这一层允许出现模糊和明显阴影。
+
+### 玻璃材质基线
+- **真实背景采样**：dock 必须从窗口底部 190px 的录制层采样真实背景（`LayerBackdrop` + `styled_material_with` + `texture_with_at_density`）；录制区自下而上是专辑环境光（`dock_ambient` 网格，按当前封面调色板生成整个底带的柔光，左右一致）→ 页面与侧栏内容。侧栏渐变只画到 `sidebar.height()`（比 dock 顶高 6px），dock 区域整条采样同一环境光，不再出现左半被不透明侧栏压暗、右半透出环境光的分裂。不得用纯色假透明或塑料渐变冒充玻璃。
+- **层次结构自下而上**：背景模糊 → 半透明染色 → 上亮下暗的双边描边 → 近身阴影 → 内容。dock 的 Miuix `GlassEffect` 参数由 `design.rs` 的 `DOCK_GLASS_*` / `DOCK_SHADOW_*` / `GLASS_TINT` token 提供：`blur.small 20`、`edge.width 118`、`edge.pow 2.2`、`edge.thickness 170`、`refract.ior 3.2`、`inner.tint` 为 `glass-tint`、`tint_strength 0.38`、`color_mix 0.75`、`alpha 0.94`；描边用 `EdgeStroke::middle(true)`；胶囊小控件（`glass::capsule`）的描边是 1px 白 alpha 78/255。dock 阴影：黑 alpha 88、偏移 (0, 16)、模糊 96、dispersion 1.8。采样失败时回退填充为 `dock_glass_fill()`（`rgba(30, 34, 45, 232)`）。软件采样以 `DOCK_GLASS_DENSITY 0.5` 半分辨率栅格化后上传，染色大面积混合用 8px 网格 `TintMap` 插值；上传纹理按节流复用：距上次采样不足 `DOCK_GLASS_INTERVAL 0.12s`、正在滚动（`DOCK_GLASS_SCROLL_HOLD 0.14s`）或刚从沉浸页返回（`DOCK_GLASS_RETURN_HOLD 0.45s`）时先复用旧纹理并安排到期重绘，页面停稳后再刷新一次。
+- **画布源与全应用真实玻璃（`glass::surface` / `glass::overlay`）**：`desktop()` 开头把「画布」录成 `LayerBackdrop`（有自定义背景时是背景图 + `background_scrim()`，否则是不透明 `BASE` 矩形）并 `publish_canvas`。开启自定义背景（`textured`）时，曲库搜索框、QQ 搜索框、设置分组卡片用 `glass::surface(ui, key, …)` 从画布采样真实 Miuix 软件玻璃：面板参数由 `PANEL_GLASS_*` token 提供（`blur 20`、`edge.width 52`、`edge.pow 2.6`、`edge.thickness 64`、`ior 2.4`、`tint_strength 0.55`、`color_mix 0.85`、`alpha 1.0`、`saturation 1.25`、clear 表面 `2.0`、`brightness 0.06`、`density 0.3`、`interval 0.25s`；clear 表面取 `GLASS_TINT` 并降 tint/alpha）。队列浮层用 `glass::overlay` 同样采画布（`QUEUE_GLASS_DENSITY 0.35` / `QUEUE_GLASS_INTERVAL 0.15s`）——不采页面录制，因为首页 hero 的旋转唱片 mesh 超过缓存预算且逐帧变化、hero 视觉本身是 GPU paint callback，软件栅格无法读取，采样页面会让纹理缓存每 0.12s 失效（每次约 55–65ms）。每个玻璃面按 key 缓存纹理：`now < hold` 或未到 interval 时用 `backdrop_texture` 重绘缓存纹理（`paint_cached`，屏幕空间 UV，要求 rect 未变）；本帧已有别的面渲染过则用旧纹理/轻量 mesh 并 `request_repaint`；缓存 miss 且录制不可采样时退回轻量 mesh。滚动、退出沉浸的 hold 由 `pace_dock_glass` 写入 `glass::set_hold` 共享。未开启自定义背景时（`textured=false`）全部退回原轻量 mesh 外观，保持不变。
+- **轻量前景玻璃（`glass::surface` 退路 / `glass::plane`）**：导航选中、沉浸页按钮、场景选择弹层（这些位置无软件画布可采）以及无自定义背景时的搜索框、设置分组用轻量 mesh：7 层斜面、左上主光 + 右下冷反光、112px 指针光晕，外阴影 `(24 + 12×normal.y)×(0.8 + 0.4×highlight)`。`highlight`（0–1）只影响受光，不改透明度；搜索框 0.28、设置分组 0.24、导航选中 0.28，减少动态时全部为 0。
+- **透明窗口里的浮岛**用 `glass::floating`：不画外阴影，否则圆角外的黑色投影会读成矩形边框。
+- **自定义背景（`BACKGROUND_*` token）**：`settings.background` 指向的本地图片按 cover 居中裁剪铺满窗口（长边上限 2048）。图片之上先盖 `background_scrim()`（`ink` alpha 214，即 84%），再画侧栏渐变（有图时用 `translucent`：`BACKGROUND_SIDEBAR_TOP 0.72` / `BACKGROUND_SIDEBAR_BOTTOM 0.68`）、顶栏与页面；纯白图片经遮罩后 `DIM` 对比度仍约 5.2:1。QQ 页在有背景时不再铺 `BASE` 遮住图片。有背景时 dock 跳过合成的专辑色环境光（由图片本身供光），玻璃仍采样真实录制层。沉浸页保留封面驱动场景，不叠背景图。
+- **玻璃内不得叠不透明灰块。** 面板里的小面板不再单独模糊，只提亮约 5% 并加 1px 细线和上沿高光；选中态用半透明强调色，不用灰色选中块。玻璃叠玻璃时用半透明层（队列 `queue-surface` + `surface` 光），不挖洞、不直接露出最底层。
+- **淡入淡出**：让玻璃元素自己淡；外层保持不透明，祖先的透明度/滤镜会切断背景采样。
+- **退路**：拿不到背景、关闭玻璃、省电、减少动态或截图渲染时，整体换成实色且几何不变：dock 用 `dock-fallback`（圆角 29 + 1px 白 alpha 19 内描边），队列/面板用 `panel`（圆角 18 + 1px 白 alpha 20 内描边），设置分组用 `panel`。
+- **玻璃上的文字**：把标题和正文所在角落的色场压暗，光靠模糊不够；按背景可能出现的最暗和最亮各算一次，取能达到 4.5:1 的最小染色；玻璃内最弱的文字颜色也要达标。正文背后不放点阵、斜纹等重复图案（透过玻璃看到的模糊景物可以）。
+
+### Shadow Vocabulary
+- **封面（首页）**：黑 alpha 105、偏移 y 6、模糊 21、扩散 1，外加 1px 白 alpha 44 描边。
+- **封面（沉浸页）**：多层同心阴影 + 每物理像素 1px 白 alpha 37 描边。
+- **Dock 玻璃**：黑 alpha 88、偏移 y 16、模糊 96、dispersion 1.8（`DOCK_SHADOW_*` token）。
+- **前景玻璃**：`glass::surface` 自带柔影，强度随 `highlight` 与表面法线变化，偏移约 y 6。
+
+### Named Rules
+**The Glass-is-a-Material Rule.** 玻璃必须同时具备"真实背景采样 + 模糊 + 双边高光 + 描边"；拿不到背景就整体切换为实色退路，不允许同一块界面一半玻璃一半灰板。
+
+**The No-Grey-Inside Rule.** 玻璃内部只用半透明表面；任何不透明灰底或灰色选中块都算缺陷，换成白色或强调色的 alpha 叠加。
+
+**The Lit-Not-Raised Rule.** 静止表面不靠膨胀阴影表达层级，层级由基色与亮度差区分；阴影只出现在封面和玻璃边缘。
+
+## Shapes
+
+- 圆角语言是"柔和的硬件"而不是大圆角泡泡：键帽与缩略图 6，控件默认 10，导航底 11，行 12，分组/输入/浮层 18，dock 29，胶囊 999（品牌条圆角 2，窗口按钮悬停 7）。
+- 封面使用独立圆角：主页 `clamp(边长×0.065, 7, 14)`，dock 内 11，沉浸页最大到 27；不要用统一的 18 圆角。
+- 描边：表面内沿用 1px 白 alpha 20–44；玻璃边为 1px 白 alpha 78；行分隔为 1 物理像素白 alpha 23；封面描边 1px 白 alpha 44（首页）或 37（沉浸页）。
+- 品牌图案只能出现三处形态：侧栏 5 根竖条（宽 3.8、高 10–27、间距 5.4、圆角 2）、应用图标、加载/过渡中的少量点。不要把条状图案放大成装饰。
+- 圆角与内容裁剪：封面按 `image_rect` 的 UV 焦点裁切保持比例；列表缩略图 6；所有裁切保持内沿描边不被切掉。
+
+### Named Rules
+**The Corner-Not-Bubble Rule.** 只有 dock（29）与胶囊（999）使用大圆角；内容块最多 18，不要给每张卡片都套 24px 以上的圆角。
+
+## Components
+
+### Buttons（胶囊）
+- **Shape：** 胶囊，圆角 = 高/2；文字 14 Medium，图标 17；高 36（页面主操作 102×36、进入沉浸 124×36、头部工具按钮 136–148×36）。
+- **Bright primary：** `button-primary` → hover/focus `button-primary-hover`；文字 `on-bright`。用于页面唯一主操作（播放、登录确认等），一屏最多一个。
+- **Translucent secondary：** `button-secondary` → hover/focus `button-secondary-hover`；文字 `starlight`。用于进入沉浸、批量匹配歌词等工具操作。
+- **状态：** 按下时表面向内收缩 1px；禁用用更淡的文字与填充（不用整体 opacity），仍能辨认；焦点用星蓝环（见 States & Accessibility）。
+- **不要** 给普通按钮加阴影或渐变；层级来自亮度和位置。
+
+### Icon buttons
+- 最小点击区 28×28（`max(图标+12, 28)`）；悬停画圆形白 alpha 22；按下图标缩到 0.91；悬停时 `mist` 图标升到 `starlight`；始终带 tooltip。
+- 窗口按钮 36×30、圆角 7、悬停白 alpha 24（关闭为 `close-red` 底 + 白图标），图标描边约 1.35px。
+- 图标一律用 Miuix 符号字形，权重 410；不要用 emoji 或位图图标。
+
+### Navigation（侧栏）
+- 行圆角 11；激活行：星蓝 14% 玻璃底（`nav-item-active`）+ 左侧 3×16 星蓝竖条（圆角 1.5）+ 星蓝图标与文字；悬停白 alpha 15，动画 0.12s（减少动态时直接切换）；按下白 alpha 25。
+- 未激活文字：普通项 `starlight` ×0.86，当前路径 `starlight`，歌单 `mist`；激活项用星蓝。激活项的图标与文字用 Medium，未激活 Normal。
+- 图标 19 位于 `x+22`；文字 15（歌单 14）位于 `x+44`；分区标签 12 Medium `slate`，在首行上方 18px。
+
+### Search field
+- 高 36、圆角 18；默认填充白 alpha 13/255（frontmatter 记为 5%），悬停白 alpha 19/255；玻璃开启时由 `glass::surface`（有自定义背景时走画布真实玻璃，否则轻量 mesh）提供底与高光，形状不变。
+- 占位文案"搜索曲库，按回车搜 QQ 音乐"用 `mist`；左图标 18 在 `left+20`；右端 `Ctrl K` 键帽 44×22、圆角 6、11 Medium `mist`；清除图标 18 在 `right−20`；尾部预留 40–62px。
+- 焦点：外圈星蓝描边 + 图标转星蓝；文本 14、`starlight`。
+
+### Queue panel（播放队列）
+- 圆角 18，底色 `queue-surface`（半透明）或 `panel` 实色退路；玻璃开启时由 `glass::overlay` 提供（有自定义背景时采画布真实玻璃，否则轻量 mesh 高光 0.5，减少动态 0）；内缩 15；标题 20 Bold。
+- 队列条目沿用曲库列表的标题/副标题层级；封面圆角 11；右侧时长用 `clock`。
+- 打开时浮在 dock 上方、右对齐；点击侧栏底以上的外部区域关闭；不拦截 dock 操作。
+
+### Settings groups
+- 分组圆角 18：玻璃开启时底色由 `panel` 混入 5% 星蓝后整体压到 85%，高光 0.24（减少动态 0）；有自定义背景时同一 geometry 改由 `glass::surface` 从画布采样真实玻璃；否则 `panel`。
+- 每行：标题 15.5 Medium `starlight`、说明 13 `mist`；控件列宽 `clamp(行宽×0.62, 386, 432)`；行高 58–68；行间 1 物理像素白 alpha 23；内缩 16/20。
+- 「外观与动态」六行：液态玻璃、音频响应强度、沉浸帧率、减少动态效果、稳定刷新、背景图片。背景图片行有图时显示「已设置：<文件名>」并排 `清除`（72×32）与 `选择图片`（112×32）两个胶囊，空态只留 `选择图片` 与说明「选一张本地图片铺满应用；不选则使用纯色」；选择走系统文件对话框（PNG/JPEG/WebP/BMP/GIF），写入 `settings.background`。
+- 分组标题：图标 18 星蓝、标题 15 Medium `starlight`，标题区 32 高。
+- 页面滚动启用 overscroll 与动画时长（减少动态时关闭）；设置行内可点区域扩展到 `(8, −3)` 以覆盖整行，但键盘焦点只留在原生控件上。
+
+### Dock（签名组件）
+- **几何：** 见 Layout；`margin = clamp(窗口宽×0.028, 24, 46)`，岛宽上限 1320，高 82，底距 16，圆角 29。
+- **材质：** 有背景采样时走 Miuix 玻璃（参数见 Elevation & Depth），采样失败时的回退填充为 `dock_glass_fill()`（`rgba(30, 34, 45, 232)`）；无背景采样时实色 `dock-fallback` + 1px 白 alpha 19 内描边，几何不变。所有数值来自 `design.rs` 的 `DOCK_*` / `RADIUS_DOCK` / `GLASS_TINT` token。
+- **内容：** 左侧封面（圆角 11）+ 曲名/艺术家；播放键点击区 46×46；歌词按钮在 `right−67`（图标 19，激活时 32 直径圆底、星蓝 14%）；沉浸播放入口在 `right−29`（图标 20）；音质与音量控件在右侧；进度与音量共用一条 `rail_input`。
+- **滑轨：** 轨道高 `基准 + 3×手柄高`、圆角 6、底白 alpha 51、已播部分填充、手柄纯白、圆角 6；悬停/拖动动画 0.14s。指针移动只预览目标值，松开时提交；键盘方向键提交进度 ±1%、音量 ±5%，Home/End 到 0/1，每次键盘调整立即生效并读出控件信息。
+- **环境光：** dock 附近的环境光只由专辑色场驱动，不承载文字；dock 玻璃阴影跟随窗口位置计算。
+
+### Window chrome
+- 自绘标题栏（无系统标题栏）：左侧返回按钮 82×36（x−6，悬停白 alpha 16，圆角 18），中部拖拽区，右侧窗口按钮。
+- 窗口按钮 36×30、圆角 7、悬停白 alpha 24，关闭悬停 `close-red`；键盘焦点用 2px 星蓝焦点环（`design::focus_ring`）。
+- 模态层（账户、选项）打开时禁用标题栏拖拽；Esc 关闭，焦点回到打开它的控件。
+
+### States & Accessibility
+- **键盘焦点：** 每一步都看得见焦点；基线为 2px 星蓝环、距离控件 2px，并在环外垫 1px 深色衬底（`ink×0.9`），保证在同色强调背景上也可见。实现集中在 `design::focus_ring` / `focus_ring_circle`：导航、胶囊、图标按钮、滑块、列表行、曲目行、dock 控件、搜索框与对话框输入共用；MiUix 上游控件自带 1.5px 焦点环，保持上游实现。
+- **点击区：** 不小于 24×24；桌面主控件高 32–40；图标最小 28×28；窗口按钮 36×30；胶囊按钮高 36。
+- **状态不只靠颜色：** 激活导航同时有左侧竖条；收藏心改变填充；错误与成功带文字或图标；进度用位置 + 数值。
+- **不可见不可交互：** 隐藏/退场中的元素不可点、不可 Tab 到；操作后控件消失或禁用时预先指定焦点去向。
+- **减少动态：** 关闭背景场景动画、悬停补间、玻璃指针高光与设置页 overscroll，动画时间置 0；去掉位移和缩放，保留短淡变与结果。
+- **输入法：** 组字期间 Enter 不触发搜索或提交；焦点回到打开它的控件。
+- **对比度：** 按最终合成像素计算；悬停、按下、选中都重新测；封面环境光下玻璃文字按最暗/最亮各测一次。
+- **缩放：** 150% 缩放 + 最小窗口不得溢出（见 Layout 的受限说明）。
+- **加载/空/错：** 150ms 内不显示加载态，150ms–1s 用骨架或按钮状态，>1s 说明正在做什么，>5s 提供取消；空状态区分首次为空、无匹配、全部完成、加载失败并给出下一步；错误说清没完成什么 + 已知原因 + 现在能做什么，保留输入，错误码放可展开/可复制的详情里。
+
+### Motion
+- **时长：** 状态反馈 100–140ms（导航悬停 0.12s、滑轨 0.14s）；表面/面板出现与消失 150–250ms；页面切换与加载到内容优先做好，不做逐段入场编排。
+- **曲线：** 快起慢收的非线性缓动（ease-out 系），不做弹跳；弹性只允许用于按压和拖拽反馈。
+- **连续性：** 从屏幕上当前的值开始，随时能反向、被打断也不跳；比一个控件更大的变化要有离场、入场和连续尺寸。
+- **减少动态：** 见 States & Accessibility。
+
+## Do's and Don'ts
+
+### Do:
+- **Do** 用 frontmatter 里的 token 名字（`sky-accent`、`panel`、`rounded.panel`、`typography.body`）描述设计，组件只用语义 token，不写新的硬编码色。
+- **Do** 保持"夜海灯岛"的层次：墨黑声场 → 面板 → 玻璃/封面，层级靠亮度差和 1px 高光，不靠堆阴影。
+- **Do** 让同步歌词与听歌统计在版面上有明确位置和最高可读性；界面外壳（侧栏、标题栏、按钮）保持安静。
+- **Do** 在滚动页底部预留 104px，让最后一行能滚到 dock 上方；在 884×600、150% 缩放和最长语言下逐页验证。
+- **Do** 玻璃只用真实背景采样 + 模糊 + 双边高光 + 描边；拿不到背景就整块切换为实色退路，位置与尺寸不变。
+- **Do** 文字对比度按最终像素算：正文/标签/占位 ≥4.5:1，大字/有含义图标/焦点环 ≥3:1；悬停、按下、选中和玻璃上都重量一遍。
+- **Do** 键盘每一步都有可见焦点（2px 环 + 深色衬底），点击区 ≥24×24；输入法组字时 Enter 不提交。
+- **Do** 尊重减少动态：去掉位移和缩放，保留短淡变和结果；所有动画从当前值开始、可反向、可打断。
+- **Do** 用图标的形状/填充和文字共同表达状态；焦点/选中/收藏不能只靠颜色。
+- **Do** 用 MiSans 三档字重和 11–28 的实际字号刻度；单行超长用省略号 + tooltip。
+
+### Don't:
+- **Don't** 在玻璃里叠不透明灰板或灰色选中块；面板内的小面板不单独模糊，只做约 5% 提亮 + 细线 + 上沿高光。
+- **Don't** 用没有背景采样的假透明、渐变塑料或只有模糊没有边缘高光的"滤镜片"冒充玻璃；不要让同一材质在一处透背景、另一处变灰板。
+- **Don't** 把星蓝或心红大面积铺开；星蓝只给交互与进度，心红只给收藏；不要用红色系表示错误/删除。
+- **Don't** 自造第四档文字灰，或用 `slate` 放在 `control-hover`/`control-active` 上、用 `mist` 放在选中的 `control-active` 上（对比度不达标）。
+- **Don't** 用 `opacity` 做禁用态把底板一起变淡；不要用颜色单独区分状态。
+- **Don't** 在文字背后放点阵、斜纹等重复图案；不要新增紫蓝渐变块、渐变文字或发光色块（封面环境色除外）。
+- **Don't** 给内容块加 24px 以上大圆角或给每张卡片加悬停上浮阴影；只有 dock 和胶囊用大圆角。
+- **Don't** 新增 40px 级标题或第四种字重；字号/字重只用已定义的层级，否则先补系统再使用。
+- **Don't** 在页面切换和加载切换上硬切，或给每段内容加入场动画；不要用弹跳做页面过渡。
+- **Don't** 让不可见元素仍可点击/可 Tab，不要移除交互元素的键盘可达性，不要在操作后丢失焦点。
+- **Don't** 让最后一行永久藏在 dock 后面，也不要在 dock 之外再叠第二个自由悬浮的玻璃岛。
+- **Don't** 让布局依赖大于 884×600 的窗口，或假设系统会自己收缩：窗口启动已按主屏工作区钳制（见 Layout），但新布局仍要在 911×512 逻辑窗口下验证不溢出。
+
+> 说明：本文档记录现有设计系统并补齐可执行的底线要求。焦点环基线与工作区钳制已按上表实现并实测；列出的低对比度组合（`mist`/`slate`/`heart-rose` 在 `control-active`、`control-hover` 上）仍是必须避开的已知限制。

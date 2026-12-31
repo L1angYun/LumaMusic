@@ -9,7 +9,121 @@ pub const ACC: Color32 = Color32::from_rgb(143, 186, 255);
 pub const HEART: Color32 = Color32::from_rgb(255, 100, 125);
 pub const BASE: Color32 = Color32::from_rgb(21, 23, 28);
 pub const PANEL: Color32 = Color32::from_rgb(29, 32, 39);
+pub const WINDOW: Color32 = Color32::from_rgb(36, 40, 49);
+pub const CONTROL: Color32 = Color32::from_rgb(43, 47, 56);
+pub const CONTROL_HOVER: Color32 = Color32::from_rgb(55, 61, 75);
+pub const CONTROL_ACTIVE: Color32 = Color32::from_rgb(61, 73, 94);
+pub const DOCK_FALLBACK: Color32 = Color32::from_rgb(33, 36, 44);
+pub const GLASS_TINT: Color32 = Color32::from_rgb(18, 22, 31);
+pub const OPTION_SELECTED: Color32 = Color32::from_rgb(44, 64, 84);
+pub const GLASS_HIGHLIGHT: Color32 = Color32::from_rgb(189, 222, 255);
+pub const SERVICE_MINT: Color32 = Color32::from_rgb(76, 217, 153);
+pub const CLOSE_RED: Color32 = Color32::from_rgb(213, 60, 76);
+pub const WARNING: Color32 = Color32::from_rgb(255, 180, 150);
+pub const ON_BRIGHT: Color32 = Color32::from_rgb(23, 26, 32);
+pub const ON_ACCENT: Color32 = Color32::from_rgb(13, 32, 59);
+pub const NOTICE: Color32 = Color32::from_rgb(49, 55, 67);
+pub const ARTWORK_FALLBACK: Color32 = Color32::from_rgb(54, 62, 80);
+pub const BRAND_BLUE: Color32 = Color32::from_rgb(156, 179, 255);
+pub const BRAND_VIOLET: Color32 = Color32::from_rgb(179, 169, 254);
+pub const BRAND_PINK: Color32 = Color32::from_rgb(229, 165, 211);
+pub const BRAND_WARM: Color32 = Color32::from_rgb(255, 180, 157);
 pub const WHITE: Color32 = Color32::WHITE;
+/// Shared elevation / control radii from DESIGN.md (`rounded`).
+pub const RADIUS_WIDGET: u8 = 10;
+pub const RADIUS_PANEL: f32 = 18.;
+pub const RADIUS_DOCK: f32 = 29.;
+/// Dock geometry and glass material tokens (see DESIGN.md glass baseline).
+pub const DOCK_HEIGHT: f32 = 82.;
+pub const DOCK_BOTTOM_GAP: f32 = 16.;
+pub const DOCK_MAX_WIDTH: f32 = 1320.;
+pub const DOCK_MARGIN_RATIO: f32 = 0.028;
+pub const DOCK_MARGIN_MIN: f32 = 24.;
+pub const DOCK_MARGIN_MAX: f32 = 46.;
+pub const DOCK_SHADOW_ALPHA: u8 = 88;
+pub const DOCK_SHADOW_OFFSET_Y: f32 = 16.;
+pub const DOCK_SHADOW_RADIUS: f32 = 96.;
+pub const DOCK_SHADOW_DISPERSION: f32 = 1.8;
+pub const DOCK_GLASS_BLUR: f32 = 20.;
+pub const DOCK_GLASS_EDGE_WIDTH: f32 = 118.;
+pub const DOCK_GLASS_EDGE_POW: f32 = 2.2;
+pub const DOCK_GLASS_EDGE_THICKNESS: f32 = 170.;
+pub const DOCK_GLASS_IOR: f32 = 3.2;
+pub const DOCK_GLASS_TINT_STRENGTH: f32 = 0.38;
+pub const DOCK_GLASS_COLOR_MIX: f32 = 0.75;
+pub const DOCK_GLASS_ALPHA: f32 = 0.94;
+/// Software backdrop density for the dock, relative to the display. The
+/// frosted result is magnification tolerant, so shading at half density is
+/// visually equivalent while the CPU cost drops to a quarter.
+pub const DOCK_GLASS_DENSITY: f32 = 0.5;
+/// Seconds the dock keeps its cached glass capture between samples. The
+/// blurred result changes slowly, so refreshing more often only burns CPU.
+pub const DOCK_GLASS_INTERVAL: f64 = 0.12;
+/// Seconds the dock holds its last glass capture after the page stops
+/// scrolling. A fresh capture runs once the scroll has settled.
+pub const DOCK_GLASS_SCROLL_HOLD: f64 = 0.14;
+/// Seconds the dock holds its last capture after leaving the immersive page,
+/// so the desktop's return animation never waits on the software renderer.
+pub const DOCK_GLASS_RETURN_HOLD: f64 = 0.45;
+/// Height of the recorded page band behind the dock.
+pub const DOCK_GLASS_FIELD: f32 = 190.;
+pub const DOCK_FALLBACK_EDGE_ALPHA: u8 = 19;
+/// Panel glass over the scrimmed canvas (settings cards, search fields). The
+/// backdrop behind these surfaces is only the dimmed picture, so a coarse
+/// raster and a short reuse window keep real refraction cheap.
+pub const PANEL_GLASS_BLUR: f32 = 20.;
+pub const PANEL_GLASS_EDGE_WIDTH: f32 = 52.;
+pub const PANEL_GLASS_EDGE_POW: f32 = 2.6;
+pub const PANEL_GLASS_EDGE_THICKNESS: f32 = 64.;
+pub const PANEL_GLASS_IOR: f32 = 2.4;
+pub const PANEL_GLASS_TINT_STRENGTH: f32 = 0.55;
+pub const PANEL_GLASS_COLOR_MIX: f32 = 0.85;
+pub const PANEL_GLASS_ALPHA: f32 = 1.;
+/// Backdrop colour boost for translucent panels. Kept low so pictures and
+/// page text behind a card show through as a soft wash, not readable noise.
+pub const PANEL_GLASS_SATURATION: f32 = 1.25;
+/// Saturation boost for clear surfaces (search fields) that have no body.
+pub const PANEL_GLASS_CLEAR_SATURATION: f32 = 2.;
+pub const PANEL_GLASS_BRIGHTNESS: f32 = 0.06;
+pub const PANEL_GLASS_DENSITY: f32 = 0.3;
+pub const PANEL_GLASS_INTERVAL: f64 = 0.25;
+/// Queue overlay glass samples the live page behind it, so it keeps a finer
+/// raster than panels while still refreshing less often than the display.
+pub const QUEUE_GLASS_DENSITY: f32 = 0.35;
+pub const QUEUE_GLASS_INTERVAL: f64 = 0.15;
+pub const QUEUE_PADDING: f32 = 15.;
+pub const WINDOW_EDGE_ALPHA: u8 = 24;
+pub const TYPE_UI: f32 = 14.;
+pub const TYPE_BODY: f32 = 15.;
+/// Space pages keep clear at the bottom so their last row can scroll above
+/// the floating dock instead of living permanently behind the glass.
+pub(crate) const DOCK_CLEARANCE: f32 = 104.;
+/// Opacity of the dark scrim over a custom background image. Even pure white
+/// pixels end up dark enough for `DIM` and `FG` text to stay readable, while
+/// the picture still shows through at roughly one sixth of its light.
+pub const BACKGROUND_SCRIM_ALPHA: u8 = 214;
+/// Opacity of the sidebar gradient over a custom background image (top and
+/// bottom stops). The sidebar reads as a tinted pane instead of a solid wall.
+pub const BACKGROUND_SIDEBAR_TOP: f32 = 0.72;
+pub const BACKGROUND_SIDEBAR_BOTTOM: f32 = 0.68;
+/// Queue overlay's translucent `queue-surface` tone.
+pub fn queue_surface() -> Color32 {
+    Color32::from_rgba_unmultiplied(27, 31, 41, 253)
+}
+/// Miuix GlassEffect fallback fill; the live surface uses the sampled backdrop.
+pub fn dock_glass_fill() -> Color32 {
+    Color32::from_rgba_unmultiplied(30, 34, 45, 232)
+}
+/// Scrim laid over custom background images to keep text contrast intact.
+pub fn background_scrim() -> Color32 {
+    let [r, g, b, _] = BASE.to_array();
+    Color32::from_rgba_unmultiplied(r, g, b, BACKGROUND_SCRIM_ALPHA)
+}
+/// Same colour with a different opacity; RGB channels stay untouched.
+pub fn translucent(color: Color32, opacity: f32) -> Color32 {
+    let [r, g, b, _] = color.to_array();
+    Color32::from_rgba_unmultiplied(r, g, b, (opacity.clamp(0., 1.) * 255.).round() as u8)
+}
 pub fn pale(a: u8) -> Color32 {
     Color32::from_white_alpha(a)
 }
@@ -89,10 +203,10 @@ pub fn setup(ctx: &Context) {
     ctx.set_fonts(player_fonts(&font_dirs));
     ctx.style_mut(|s| {
         s.visuals.hyperlink_color = ACC;
-        s.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(43, 47, 56);
-        s.visuals.widgets.inactive.bg_fill = Color32::from_rgb(43, 47, 56);
-        s.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(55, 61, 75);
-        s.visuals.widgets.active.weak_bg_fill = Color32::from_rgb(61, 73, 94);
+        s.visuals.widgets.inactive.weak_bg_fill = CONTROL;
+        s.visuals.widgets.inactive.bg_fill = CONTROL;
+        s.visuals.widgets.hovered.weak_bg_fill = CONTROL_HOVER;
+        s.visuals.widgets.active.weak_bg_fill = CONTROL_ACTIVE;
         s.visuals.widgets.noninteractive.fg_stroke.color = FG;
         s.visuals.widgets.inactive.fg_stroke.color = FG;
         s.visuals.widgets.hovered.fg_stroke.color = FG;
@@ -103,14 +217,14 @@ pub fn setup(ctx: &Context) {
             &mut s.visuals.widgets.hovered,
             &mut s.visuals.widgets.open,
         ] {
-            widget.corner_radius = 10.into();
+            widget.corner_radius = RADIUS_WIDGET.into();
         }
-        s.visuals.window_fill = Color32::from_rgb(36, 40, 49);
-        s.visuals.window_stroke = Stroke::new(1_f32, pale(24));
+        s.visuals.window_fill = WINDOW;
+        s.visuals.window_stroke = Stroke::new(1_f32, pale(WINDOW_EDGE_ALPHA));
         s.text_styles
-            .insert(TextStyle::Body, FontId::proportional(15.));
+            .insert(TextStyle::Body, FontId::proportional(TYPE_BODY));
         s.text_styles
-            .insert(TextStyle::Button, FontId::proportional(14.));
+            .insert(TextStyle::Button, FontId::proportional(TYPE_UI));
         s.spacing.interact_size = vec2(36., 30.);
         s.interaction.selectable_labels = false;
     });
@@ -124,6 +238,28 @@ pub fn font(size: f32, w: u8) -> FontId {
             _ => FontFamily::Proportional,
         },
     )
+}
+
+/// Layout the dock clock alphabet once so its per-second updates reuse
+/// existing text atlas glyphs instead of invalidating backdrop caches.
+pub(crate) fn warm_clock_glyphs(ctx: &Context) {
+    let first = ctx.data_mut(|data| {
+        let warmed = data.get_temp_mut_or_default::<bool>(egui::Id::new("luma-clock-glyphs"));
+        let first = !*warmed;
+        *warmed = true;
+        first
+    });
+    if first {
+        ctx.fonts(|fonts| {
+            for weight in [0, 1] {
+                let _ = fonts.layout_no_wrap(
+                    "0123456789:".to_owned(),
+                    font(12.5, weight),
+                    Color32::WHITE,
+                );
+            }
+        });
+    }
 }
 
 /// Keep measurement, ellipsis placement and painting on the same shaped text.
@@ -336,17 +472,56 @@ pub fn hit(ui: &mut Ui, r: Rect, id: impl std::hash::Hash) -> Response {
     ui.interact(r, ui.make_persistent_id(id), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand)
 }
+/// Keyboard focus baseline (DESIGN.md): a 2px accent ring set 2px outside the
+/// control, backed by a 1px dark ring so it stays legible on accent fills.
+pub const FOCUS_RING_WIDTH: f32 = 2.;
+pub const FOCUS_RING_OFFSET: f32 = 2.;
+pub const FOCUS_RING_BACKING: f32 = 1.;
+fn focus_backing() -> Color32 {
+    BASE.gamma_multiply(0.9)
+}
+pub fn focus_ring(ui: &Ui, bounds: Rect, radius: f32) {
+    let ring = bounds.expand(FOCUS_RING_OFFSET);
+    let radius = radius + FOCUS_RING_OFFSET;
+    ui.painter().rect_stroke(
+        ring.expand(FOCUS_RING_WIDTH),
+        radius + FOCUS_RING_WIDTH,
+        Stroke::new(FOCUS_RING_BACKING, focus_backing()),
+        StrokeKind::Outside,
+    );
+    ui.painter().rect_stroke(
+        ring,
+        radius,
+        Stroke::new(FOCUS_RING_WIDTH, ACC),
+        StrokeKind::Outside,
+    );
+}
+pub fn focus_ring_circle(ui: &Ui, center: Pos2, radius: f32) {
+    ui.painter().circle_stroke(
+        center,
+        radius + FOCUS_RING_OFFSET + FOCUS_RING_WIDTH + FOCUS_RING_BACKING * 0.5,
+        Stroke::new(FOCUS_RING_BACKING, focus_backing()),
+    );
+    ui.painter().circle_stroke(
+        center,
+        radius + FOCUS_RING_OFFSET + FOCUS_RING_WIDTH * 0.5,
+        Stroke::new(FOCUS_RING_WIDTH, ACC),
+    );
+}
 pub fn icon(ui: &mut Ui, x: f32, y: f32, sz: f32, ico: S, tint: Color32, tip: &str) -> bool {
     let side = (sz + 12.).max(28.);
     let r = center(x, y, side, side);
     let resp = hit(ui, r, (tip, x.round() as i32, y.round() as i32));
     let hover = resp.hovered() || resp.has_focus();
     if hover {
-        ui.painter().rect_filled(r, side / 2., pale(22));
+        // A circular hover target is drawn with the circle primitive. Using
+        // a rounded rectangle with radius == half its height left a one-pixel
+        // seam through the centre where its two halves meet; it showed up as
+        // a horizontal bar whenever this icon sat on an active background.
+        ui.painter().circle_filled(r.center(), side / 2., pale(22));
     }
     if resp.has_focus() {
-        ui.painter()
-            .rect_stroke(r, side / 2., Stroke::new(1.5_f32, ACC), StrokeKind::Inside);
+        focus_ring_circle(ui, r.center(), side / 2.);
     }
     draw(
         ui,
@@ -367,11 +542,7 @@ pub fn pill(ui: &mut Ui, r: Rect, ico: Option<S>, s: &str, bright: bool) -> bool
 }
 pub fn pill_response(ui: &mut Ui, r: Rect, ico: Option<S>, s: &str, bright: bool) -> Response {
     let resp = hit(ui, r, ("pill", s, r.left() as i32));
-    let tint = if bright {
-        Color32::from_rgb(23, 26, 32)
-    } else {
-        FG
-    };
+    let tint = if bright { ON_BRIGHT } else { FG };
     let bg = match (bright, resp.hovered() || resp.has_focus()) {
         (true, true) => WHITE,
         (true, false) => FG,
@@ -385,12 +556,7 @@ pub fn pill_response(ui: &mut Ui, r: Rect, ico: Option<S>, s: &str, bright: bool
     };
     ui.painter().rect_filled(surface, surface.height() / 2., bg);
     if resp.has_focus() {
-        ui.painter().rect_stroke(
-            r.expand(2.),
-            r.height() / 2. + 2.,
-            Stroke::new(1.5_f32, ACC),
-            StrokeKind::Outside,
-        );
+        focus_ring(ui, r, r.height() / 2.);
     }
     let mut c = r.center();
     let max = r.width() - if ico.is_some() { 33. } else { 8. };
@@ -434,8 +600,19 @@ pub fn clock_text(t: f32) -> String {
     let s = t.max(0.) as u32;
     format!("{}:{:02}", s / 60, s % 60)
 }
+pub fn texture_image(
+    ctx: &Context,
+    name: &str,
+    image: ColorImage,
+    options: TextureOptions,
+) -> TextureHandle {
+    let handle = ctx.load_texture(name, image.clone(), options);
+    crate::glass::remember_image(handle.id(), image);
+    handle
+}
 pub fn texture(ctx: &Context, img: &image::RgbaImage) -> TextureHandle {
-    ctx.load_texture(
+    texture_image(
+        ctx,
         "cover",
         ColorImage::from_rgba_unmultiplied(
             [img.width() as usize, img.height() as usize],
@@ -447,13 +624,7 @@ pub fn texture(ctx: &Context, img: &image::RgbaImage) -> TextureHandle {
 pub fn brand(ui: &Ui, c: Pos2) {
     for (i, height) in [10., 19., 27., 17., 9.].into_iter().enumerate() {
         let x = c.x + (i as f32 - 2.) * 5.4;
-        let col = [
-            ACC,
-            Color32::from_rgb(156, 179, 255),
-            Color32::from_rgb(179, 169, 254),
-            Color32::from_rgb(229, 165, 211),
-            Color32::from_rgb(255, 180, 157),
-        ][i];
+        let col = [ACC, BRAND_BLUE, BRAND_VIOLET, BRAND_PINK, BRAND_WARM][i];
         ui.painter()
             .rect_filled(center(x, c.y, 3.8, height), 2., col);
     }
@@ -536,6 +707,9 @@ pub fn slider(
     if h > 0.05 {
         ui.painter()
             .circle_filled(pos2(end, bar.center().y), 5. * h, WHITE);
+    }
+    if resp.has_focus() {
+        focus_ring(ui, bar, 6.);
     }
     update.filter(|_| !commit || !resp.dragged() || resp.drag_stopped())
 }

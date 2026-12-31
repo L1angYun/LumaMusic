@@ -840,6 +840,9 @@ fn open_file(path: &Path) -> Result<Decoder<File>, String> {
 const TRANSFER_ERROR: &str = "音频传输中断，请检查网络后重试";
 
 fn open_stream(reader: &Reader, extension: Option<&str>) -> Result<Decoder<Reader>, String> {
+    if extension == Some("nac") {
+        return Err("NAC 音频使用 AICodec 编码，当前内置播放器暂不支持解码；可下载后用支持该格式的播放器打开".into());
+    }
     let build = |length: Option<u64>| {
         let mut builder = Decoder::builder()
             .with_data(reader.clone())
@@ -869,6 +872,8 @@ fn open_stream(reader: &Reader, extension: Option<&str>) -> Result<Decoder<Reade
     result.map_err(|_| {
         if reader.error().is_some() {
             TRANSFER_ERROR.into()
+        } else if matches!(extension, Some("m4a" | "mp4")) {
+            "音频编码不受支持（DTS:X、AC-4、E-AC-3 等需外置解码），或文件已损坏".into()
         } else {
             "曲库返回的音频已损坏或编码不受支持".into()
         }

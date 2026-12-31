@@ -3,6 +3,12 @@
 //! Public field mappings follow YAQMC/qm-api-rs at
 //! 0245f09606b559005835724e3af0a83b0afe5cb1 (see docs/qm-api-notices.md).
 
+// The old public recommendations page is retired; its anonymous discovery
+// feed is retained for the catalog-protocol tests, and `Collection` is still
+// shared with the mobile recommendations and rankings. Allow the non-test
+// dead-code lint for the retired helpers.
+#![cfg_attr(not(test), allow(dead_code))]
+
 use std::time::Duration;
 
 use serde_json::{Value, json};

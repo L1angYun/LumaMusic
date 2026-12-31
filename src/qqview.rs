@@ -359,7 +359,7 @@ impl QqView {
     pub fn select_section(&mut self, n: usize) {
         self.detail = None;
         self.section = match n {
-            0 | 1 | 3 | 5 => n,
+            0 | 1 | 3 | 4 => n,
             _ => 4,
         };
     }
@@ -600,6 +600,7 @@ impl QqView {
         lists: &[QqList],
         glass: bool,
         reduced: bool,
+        background: bool,
     ) -> Option<Action> {
         self.poll(ui.ctx());
         self.more.poll(&mut self.hits[0]);
@@ -611,7 +612,11 @@ impl QqView {
                 .layout(Layout::top_down(Align::Min)),
             |ui| {
                 ui.set_clip_rect(ui.clip_rect().intersect(r));
-                ui.painter().rect_filled(r, 0, BASE);
+                // A custom background image already supplies the page surface;
+                // painting BASE here would hide it behind the QQ view.
+                if !background {
+                    ui.painter().rect_filled(r, 0, BASE);
+                }
                 let x = r.left();
                 let y = r.top();
                 let right = r.right();
@@ -680,33 +685,13 @@ impl QqView {
                 {
                     return Some(Action::Quality);
                 }
-                let sections = [
-                    (4, "推荐"),
-                    (
-                        5,
-                        if compact_width {
-                            "手机"
-                        } else {
-                            "手机推荐"
-                        },
-                    ),
-                    (0, "搜索"),
-                    (3, "排行榜"),
-                    (1, "本机歌单"),
-                ];
+                let sections = [(4, "推荐"), (0, "搜索"), (3, "排行榜"), (1, "本机歌单")];
                 let mut left = x;
                 let mut underline = None;
                 for (i, name) in sections {
                     let w = match i {
                         0 | 4 => 44.,
                         3 => 58.,
-                        5 => {
-                            if compact_width {
-                                44.
-                            } else {
-                                78.
-                            }
-                        }
                         _ => 74.,
                     };
                     let area = rect(left, tabs_y, w, tabs_height);
@@ -784,11 +769,6 @@ impl QqView {
                     };
                 }
                 if self.section == 4 {
-                    self.feed.begin(ui.ctx(), false);
-                    self.feed.poll(ui.ctx());
-                    return home::show(ui, content, &mut self.feed, self.playing);
-                }
-                if self.section == 5 {
                     return phone::show(ui, content, &mut self.phone, self.playing);
                 }
                 if self.section == 3 {
@@ -833,15 +813,8 @@ impl QqView {
             }
             let on = self.category == index;
             if on || resp.hovered() || resp.has_focus() {
-                ui.painter().rect_filled(
-                    tab,
-                    12.,
-                    if on {
-                        Color32::from_rgb(43, 59, 85)
-                    } else {
-                        pale(13)
-                    },
-                );
+                ui.painter()
+                    .rect_filled(tab, 12., if on { OPTION_SELECTED } else { pale(13) });
             }
             txt(
                 ui,
@@ -867,7 +840,7 @@ impl QqView {
                 .count();
             let mut summary_right = save.left() - 9.;
             if summary_right - start >= 132.
-                && let Some(slot) = hits.iter().position(|row| !row.mid.is_empty())
+                && let Some(slot) = hits.iter().position(|row| valid_mid(&row.mid))
             {
                 let play = rect(summary_right - 111., r.top(), 111., 33.);
                 if pill(ui, play, Some(S::PlayFill), "播放全部", true) {
@@ -990,7 +963,14 @@ impl QqView {
         }
         let cy = field.center().y;
         if glass {
-            crate::glass::surface(ui, field, 23., PANEL, if reduced { 0. } else { 0.38 });
+            crate::glass::surface(
+                ui,
+                "qq-search",
+                field,
+                23.,
+                PANEL,
+                if reduced { 0. } else { 0.38 },
+            );
         } else {
             ui.painter().rect_filled(field, 23., PANEL);
         }
@@ -1025,6 +1005,9 @@ impl QqView {
         let border = if input.has_focus() { ACC } else { pale(20) };
         ui.painter()
             .rect_stroke(field, 23., Stroke::new(1_f32, border), StrokeKind::Inside);
+        if input.has_focus() {
+            crate::design::focus_ring(ui, field, 23.);
+        }
         if input.changed() {
             self.discard_results();
             if contains_key(&self.query) {
@@ -1058,11 +1041,11 @@ impl QqView {
             .as_ref()
             .is_some_and(|r| r.hovered() || r.has_focus());
         let fill = if hover {
-            Color32::from_rgb(170, 202, 255)
+            ACC.lerp_to_gamma(FG, 0.3)
         } else if enabled {
             ACC
         } else {
-            Color32::from_rgb(44, 58, 80)
+            OPTION_SELECTED
         };
         if glass {
             crate::glass::capsule(ui, button, fill);
@@ -1159,7 +1142,7 @@ impl QqView {
                 for radius in [24., 29., 34.] {
                     p.circle_stroke(c, radius, Stroke::new(1_f32, pale(18)));
                 }
-                p.circle_filled(c, 18., Color32::from_rgb(48, 68, 100));
+                p.circle_filled(c, 18., OPTION_SELECTED);
                 draw(ui, c.x, c.y, 21., S::MusicNote, ACC);
             }
             let lens = c + vec2(25., 22.);
@@ -1319,6 +1302,17 @@ fn search_songs(hits: &[Hit]) -> Vec<QqSong> {
     hits.iter().map(search_song).collect()
 }
 
+// A QQ MID is playable only when the queue can accept it (see qq_lineup).
+pub(super) fn valid_mid(mid: &str) -> bool {
+    (1..=64).contains(&mid.len()) && mid.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+// Slot indices address the unfiltered list the caller plays, so the first
+// playable song is not necessarily slot zero.
+pub(super) fn first_playable_slot(songs: &[QqSong]) -> Option<usize> {
+    songs.iter().position(|song| valid_mid(&song.mid))
+}
+
 // Only an identical ordered snapshot is a duplicate. A changed version,
 // different track order or new search result is allowed its own list.
 fn existing_list(lists: &[QqList], name: &str, hits: &[Hit]) -> Option<usize> {
@@ -1360,10 +1354,17 @@ fn rows<T>(
             if reset {
                 scroll = scroll.vertical_scroll_offset(0.);
             }
-            scroll.show_rows(ui, 64., n, |ui, visible| {
+            let pad = (crate::design::DOCK_CLEARANCE / 64.).ceil() as usize;
+            scroll.show_rows(ui, 64., n + pad, |ui, visible| {
                 for i in visible {
                     let (_, slot) = ui.allocate_space(vec2(ui.available_width(), 64.));
-                    if let Some(a) = paint(ui, slot, i) {
+                    if i >= n {
+                        continue;
+                    }
+                    if let Some(a) = ui
+                        .push_id(("qq-result-row", i), |ui| paint(ui, slot, i))
+                        .inner
+                    {
                         selected = Some(a)
                     }
                 }
@@ -1612,8 +1613,7 @@ fn result_row(
     }
     if let Some(i) = local {
         if play_hover {
-            ui.painter()
-                .rect_filled(play, 18., Color32::from_rgb(43, 59, 85));
+            ui.painter().rect_filled(play, 18., OPTION_SELECTED);
         }
         draw(ui, play.left() + 16., y, 16., S::PlayFill, ACC);
         label(ui, play.left() + 30., y, "本地播放", 14., 1, ACC, 64.);
@@ -1982,7 +1982,7 @@ mod tests {
             },
             |ctx| {
                 CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
-                    if let Some(value) = page.show(ui, area, tracks, lists, true, false) {
+                    if let Some(value) = page.show(ui, area, tracks, lists, true, false, false) {
                         action = Some(value);
                     }
                 });
@@ -2096,6 +2096,38 @@ mod tests {
     }
 
     #[test]
+    fn play_all_skips_invalid_mids_and_reports_the_unfiltered_slot() {
+        let hits = vec![
+            Hit {
+                mid: "bad mid".into(),
+                title: "坏标识".into(),
+                ..sample()
+            },
+            Hit {
+                mid: "M02".into(),
+                title: "有效".into(),
+                ..sample()
+            },
+            sample(),
+        ];
+        let expected = search_songs(&hits);
+        let mut page = QqView {
+            hits: [hits, vec![sample()], vec![sample()]],
+            local: vec![LocalMatch::Missing; 3],
+            ..Default::default()
+        };
+        let action = click_label("播放全部", 0, |ui, r| page.results(ui, r, &[]));
+        let Action::OnlineSong { songs, slot } = action else {
+            panic!("expected the online queue")
+        };
+        assert_eq!(songs, expected);
+        assert_eq!(slot, 1);
+        assert_eq!(songs[slot].mid, "M02");
+        let mut lineup = crate::qq_lineup::Lineup::default();
+        assert!(lineup.replace(songs, slot));
+    }
+
+    #[test]
     fn first_use_shortcuts_and_rejected_paste_are_local_actions() {
         let ctx = Context::default();
         crate::design::setup(&ctx);
@@ -2166,6 +2198,67 @@ mod tests {
         let (action, _) = frame(&ctx, &mut page, click(labels["示例昵称"]), &[], &[]);
         assert!(matches!(action, Some(Action::Account)));
         assert!(page.active.is_none() && !labels.contains_key("登录 QQ 音乐"));
+    }
+
+    #[test]
+    fn recommend_tab_is_the_mobile_page_and_retires_the_old_feed() {
+        let ctx = Context::default();
+        crate::design::setup(&ctx);
+        let home = crate::qq_catalog_port::PhoneHome {
+            modules: vec![crate::qq_catalog_port::PhoneModule::Songs {
+                key: "daily".into(),
+                title: "手机模块".into(),
+                subtitle: "副标题".into(),
+                songs: vec![QqSong {
+                    mid: "M01".into(),
+                    title: "手机歌曲".into(),
+                    artist: "歌手".into(),
+                    ..Default::default()
+                }],
+            }],
+        };
+        // Both startup and the shell re-selecting section 4 land on 推荐.
+        let mut page = QqView::landing();
+        page.phone = phone::Phone::loaded(home);
+        assert_eq!(page.section, 4);
+        let (_, labels) = frame(&ctx, &mut page, vec![], &[], &[]);
+        for tab in ["推荐", "搜索", "排行榜", "本机歌单"] {
+            assert!(labels.contains_key(tab), "missing tab {tab}: {labels:?}");
+        }
+        assert!(
+            labels["推荐"].x < labels["搜索"].x
+                && labels["搜索"].x < labels["排行榜"].x
+                && labels["排行榜"].x < labels["本机歌单"].x,
+            "tab order changed: {labels:?}"
+        );
+        for retired in ["手机推荐", "手机"] {
+            assert!(!labels.contains_key(retired), "retired tab {retired}");
+        }
+        for shown in ["为你推荐", "手机模块", "手机歌曲", "播放全部"] {
+            assert!(labels.contains_key(shown), "missing {shown}: {labels:?}");
+        }
+        for retired in ["推荐歌单", "新歌首发", "随心听", "正在加载 QQ 音乐推荐…"]
+        {
+            assert!(
+                !labels.contains_key(retired),
+                "retired home content {retired}"
+            );
+        }
+
+        // Search stays reachable and the renamed tab returns to 推荐.
+        page.select_section(0);
+        let (_, labels) = frame(&ctx, &mut page, vec![], &[], &[]);
+        assert!(!labels.contains_key("为你推荐"));
+        let (_, labels) = frame(&ctx, &mut page, click(labels["推荐"]), &[], &[]);
+        assert_eq!(page.section, 4);
+        assert!(labels.contains_key("为你推荐") && labels.contains_key("手机模块"));
+
+        // The retired mobile-tab id and unknown ids fold back into 推荐.
+        for legacy in [5, 4, 2, 99] {
+            page.select_section(0);
+            page.select_section(legacy);
+            assert_eq!(page.section, 4, "legacy section {legacy}");
+        }
     }
 
     #[test]

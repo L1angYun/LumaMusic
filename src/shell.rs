@@ -6,10 +6,17 @@ const NAV_TEXT: f32 = 44.;
 
 fn desktop_regions(r: Rect) -> (Rect, Rect) {
     let side = (r.width() * 0.174).clamp(174., 228.);
-    let h = r.height() - 96.;
     let pad = (r.width() * 0.029).clamp(24., 52.);
-    let body = rect(side + pad, 78., r.width() - side - pad * 2., h - 90.);
-    (rect(0., 0., side, h), body)
+    // The page runs to the bottom edge so the floating dock has real content
+    // behind it. The sidebar stops above the dock so its settings row stays
+    // reachable.
+    let body = rect(
+        side + pad,
+        78.,
+        r.width() - side - pad * 2.,
+        r.height() - 86.,
+    );
+    (rect(0., 0., side, r.height() - 104.), body)
 }
 
 struct SidebarLayout {
@@ -24,10 +31,14 @@ impl SidebarLayout {
     fn new(r: Rect) -> Self {
         // Tighten section gaps before taking space from the scrollable lists.
         let room = ((r.height() - 504.) / 160.).clamp(0., 1.);
-        let stride = (38. + 4. * room).round();
+        // Below the 600pt design floor (small work areas such as 1366x768 at
+        // 150%) rows and the brand offset compress further, so the playlist
+        // entry still fits between navigation and Settings without overlap.
+        let tight = ((456. - r.height()) / 48.).clamp(0., 1.);
+        let stride = (38. + 4. * room - 6. * tight).round();
         let gap = (34. + 8. * room).round();
         let row = |y| rect(r.left() + 12., y, r.width() - 24., stride - 2.);
-        let services = row(r.top() + (96. + 8. * room).round());
+        let services = row(r.top() + (96. + 8. * room - 12. * tight).round());
         let library = row(services.top() + 2. * stride + gap);
         let settings = row(r.bottom() - stride - 12.);
         let playlists = Rect::from_min_max(
@@ -111,12 +122,7 @@ fn hero_label(
 }
 
 fn focus_outline(ui: &Ui, r: Rect, radius: f32) {
-    ui.painter().rect_stroke(
-        r,
-        radius,
-        Stroke::new(1.35_f32, ACC.gamma_multiply(0.9)),
-        StrokeKind::Inside,
-    );
+    crate::design::focus_ring(ui, r, radius);
 }
 
 // Give the dialog's own title a second drag handle. Leave the close
@@ -141,122 +147,185 @@ impl App {
     pub(super) fn desktop(&mut self, ui: &mut Ui, r: Rect) {
         let (sidebar, body) = desktop_regions(r);
         let h = sidebar.bottom();
-        self.sidebar(ui, sidebar);
-        self.topbar(ui, body, r);
-        let x = body.left();
-        let y = body.top();
-        let w = body.width();
-        match self.page {
-            Page::Qq => {
-                self.qq
-                    .set_playback(self.deck.current_mid(), self.engine.is_playing());
-                self.qq.server_ready(self.sources.ready_versions());
-                if let Some(a) = self.qq.show(
-                    ui,
-                    body,
-                    &self.lib.tracks,
-                    &self.lib.qq_lists,
-                    self.glass,
-                    self.reduced,
-                ) {
-                    match a {
-                        qqview::Action::Play(i) => {
-                            self.start_at(i, (0..self.lib.tracks.len()).collect())
-                        }
-                        qqview::Action::Lyrics(item, index) => {
-                            let track = index.and_then(|i| self.lib.tracks.get(i));
-                            self.finder = Some(lyric_finder::Finder::new(item, track, false));
-                        }
-                        qqview::Action::Import => self.import(),
-                        qqview::Action::Export(index) => self.export_qq(index),
-                        qqview::Action::ChooseServer { list, row } => {
-                            self.choose_version(list, row)
-                        }
-                        qqview::Action::RestoreServers(list) => self.restore_versions(list),
-                        qqview::Action::MixedQueue {
-                            list,
-                            row,
-                            playable,
-                        } => self.start_mixed(list, row, playable),
-                        qqview::Action::Bind { list, row, choice } => {
-                            if self
-                                .lib
-                                .qq_lists
-                                .get_mut(list)
-                                .is_some_and(|p| p.set_binding(row, choice))
-                            {
-                                self.dirty = true;
-                                self.qq.library_changed();
-                            }
-                        }
-                        qqview::Action::Queue { slot, tracks } => self.start_at(slot, tracks),
-                        qqview::Action::Search(q) => self.qq.submit(ui.ctx(), q),
-                        qqview::Action::Server(title, artist) => {
-                            self.sources.search_from_qq(ui.ctx(), &title, &artist);
-                            self.page = Page::Server;
-                        }
-                        qqview::Action::Save(list) => self.stage_playlist(list),
-                        qqview::Action::Refresh(id) => self.qq.open_personal(id, String::new()),
-                        qqview::Action::Remove(i) => {
-                            if i < self.lib.qq_lists.len() {
-                                self.lib.qq_lists.remove(i);
-                                self.qq_refresh_favorite();
-                                self.dirty = true;
-                                self.say("已移除歌单，音乐文件保留");
-                            }
-                        }
-                        qqview::Action::Local(list) => {
-                            self.page = Page::List(self.lib.playlists.len());
-                            self.lib.playlists.push(list);
-                            self.catalog_cache.invalidate();
-                            self.query.clear();
-                            self.dirty = true;
-                        }
-                        qqview::Action::OnlineList(id) => self.qq.open_list(id),
-                        qqview::Action::OnlineSong { songs, slot } => self.start_qq(songs, slot),
-                        qqview::Action::Account => self.account.open(),
-                        qqview::Action::AddToQueue { song, next } => self.queue_qq_song(song, next),
-                        qqview::Action::Favorite(song) => self.save_qq_like(song, false),
-                        qqview::Action::MyPlaylists => self.account.show_playlists(ui.ctx()),
-                        qqview::Action::Daily => self.account.show_daily(ui.ctx()),
-                        qqview::Action::Browse(target, title) => self.qq.open_works(target, title),
-                        qqview::Action::Quality => self.deck.options = true,
-                    }
-                }
-            }
-            Page::Server => {
-                label(ui, x, y + 20., "个人服务器", 28., 2, FG, w);
-                self.version_return(ui, body);
-                if let Some(selection) = self
-                    .sources
-                    .show(ui, rect(x, y + 64., w, body.height() - 68.))
-                {
-                    self.accept_remote(selection);
-                }
-                if let Some((id, song)) = self.sources.take_next() {
-                    self.enqueue_remote(id, song);
-                }
-            }
-            Page::Settings => self.settings(ui, body),
-            _ => {
-                let mut list = body;
-                if self.page == Page::Home
-                    && self.query.trim().is_empty()
-                    && !self.lib.tracks.is_empty()
-                {
-                    let (banner, tracks) = home_regions(body);
-                    self.hero(ui, banner);
-                    list = tracks;
-                }
-                self.catalog(ui, list);
-            }
-        }
-        self.dock(ui, rect(0., h, r.width(), 96.));
-        if self.queue_open && ui.is_enabled() {
+        let field = Rect::from_min_max(
+            pos2(r.left(), r.bottom() - DOCK_GLASS_FIELD),
+            r.right_bottom(),
+        );
+        let has_background = self.background.is_some();
+        // The queue overlay samples the background canvas, so its rectangle
+        // does not widen this recording.
+        let queue_rect = (self.queue_open && ui.is_enabled()).then(|| {
             // A compact window still needs room above the queue for the
             // title-bar actions, including Close and Maximize.
             let height = (h - 86.).min(470.);
-            let q = rect(r.right() - 380., h - height - 10., 366., height);
+            rect(r.right() - 380., h - height - 10., 366., height)
+        });
+        let canvas = std::sync::Arc::new(miuix::backdrop::LayerBackdrop::new(Id::new(
+            "luma-glass-canvas",
+        )));
+        let source = std::sync::Arc::new(miuix::backdrop::LayerBackdrop::new(Id::new(
+            "luma-dock-glass",
+        )));
+        // A soft album-coloured underlay gives the glass a single ambient wash
+        // across the full width. A chosen background image already supplies
+        // that light, so the synthetic wash is only used without one.
+        let mut underlay: Vec<Shape> = Vec::new();
+        if !has_background {
+            underlay.push(Shape::Mesh(std::sync::Arc::new(
+                super::player::dock_ambient(field, super::player::dock_island(r), &self.palette),
+            )));
+        }
+        source.record_with_underlay(ui, field, underlay, |ui| {
+            // Record the opaque canvas behind every panel: the picture plus
+            // its scrim, or the flat ink surface. The shapes are drawn here,
+            // so the dock's own recording captures them as well.
+            canvas.record(ui, r, |ui| {
+                if let Some(background) = self.background.as_ref() {
+                    background.paint(ui, r);
+                    ui.painter().rect_filled(r, 0., background_scrim());
+                } else {
+                    ui.painter().rect_filled(r, 0., BASE);
+                }
+            });
+            crate::glass::publish_canvas(ui.ctx(), canvas.clone(), has_background);
+            let (top, bottom) = if has_background {
+                (
+                    translucent(
+                        PANEL.blend(ACC.gamma_multiply(0.025)),
+                        BACKGROUND_SIDEBAR_TOP,
+                    ),
+                    translucent(BASE.blend(pale(5)), BACKGROUND_SIDEBAR_BOTTOM),
+                )
+            } else {
+                (PANEL.blend(ACC.gamma_multiply(0.025)), BASE.blend(pale(5)))
+            };
+            gradient(
+                ui,
+                rect(0., 0., sidebar.width(), sidebar.height()),
+                top,
+                bottom,
+                true,
+            );
+            self.sidebar(ui, sidebar);
+            self.topbar(ui, body, r);
+            let x = body.left();
+            let y = body.top();
+            let w = body.width();
+            match self.page {
+                Page::Qq => {
+                    self.qq
+                        .set_playback(self.deck.current_mid(), self.engine.is_playing());
+                    self.qq.server_ready(self.sources.ready_versions());
+                    if let Some(a) = self.qq.show(
+                        ui,
+                        body,
+                        &self.lib.tracks,
+                        &self.lib.qq_lists,
+                        self.glass,
+                        self.reduced,
+                        has_background,
+                    ) {
+                        match a {
+                            qqview::Action::Play(i) => {
+                                self.start_at(i, (0..self.lib.tracks.len()).collect())
+                            }
+                            qqview::Action::Lyrics(item, index) => {
+                                let track = index.and_then(|i| self.lib.tracks.get(i));
+                                self.finder = Some(lyric_finder::Finder::new(item, track, false));
+                            }
+                            qqview::Action::Import => self.import(),
+                            qqview::Action::Export(index) => self.export_qq(index),
+                            qqview::Action::ChooseServer { list, row } => {
+                                self.choose_version(list, row)
+                            }
+                            qqview::Action::RestoreServers(list) => self.restore_versions(list),
+                            qqview::Action::MixedQueue {
+                                list,
+                                row,
+                                playable,
+                            } => self.start_mixed(list, row, playable),
+                            qqview::Action::Bind { list, row, choice } => {
+                                if self
+                                    .lib
+                                    .qq_lists
+                                    .get_mut(list)
+                                    .is_some_and(|p| p.set_binding(row, choice))
+                                {
+                                    self.dirty = true;
+                                    self.qq.library_changed();
+                                }
+                            }
+                            qqview::Action::Queue { slot, tracks } => self.start_at(slot, tracks),
+                            qqview::Action::Search(q) => self.qq.submit(ui.ctx(), q),
+                            qqview::Action::Server(title, artist) => {
+                                self.sources.search_from_qq(ui.ctx(), &title, &artist);
+                                self.page = Page::Server;
+                            }
+                            qqview::Action::Save(list) => self.stage_playlist(list),
+                            qqview::Action::Refresh(id) => self.qq.open_personal(id, String::new()),
+                            qqview::Action::Remove(i) => {
+                                if i < self.lib.qq_lists.len() {
+                                    self.lib.qq_lists.remove(i);
+                                    self.qq_refresh_favorite();
+                                    self.dirty = true;
+                                    self.say("已移除歌单，音乐文件保留");
+                                }
+                            }
+                            qqview::Action::Local(list) => {
+                                self.page = Page::List(self.lib.playlists.len());
+                                self.lib.playlists.push(list);
+                                self.catalog_cache.invalidate();
+                                self.query.clear();
+                                self.dirty = true;
+                            }
+                            qqview::Action::OnlineList(id) => self.qq.open_list(id),
+                            qqview::Action::OnlineSong { songs, slot } => {
+                                self.start_qq(songs, slot)
+                            }
+                            qqview::Action::Account => self.account.open(),
+                            qqview::Action::AddToQueue { song, next } => {
+                                self.queue_qq_song(song, next)
+                            }
+                            qqview::Action::Favorite(song) => self.save_qq_like(song, false),
+                            qqview::Action::MyPlaylists => self.account.show_playlists(ui.ctx()),
+                            qqview::Action::Daily => self.account.show_daily(ui.ctx()),
+                            qqview::Action::Browse(target, title) => {
+                                self.qq.open_works(target, title)
+                            }
+                            qqview::Action::Quality => self.deck.options = true,
+                        }
+                    }
+                }
+                Page::Server => {
+                    label(ui, x, y + 20., "个人服务器", 28., 2, FG, w);
+                    self.version_return(ui, body);
+                    if let Some(selection) = self
+                        .sources
+                        .show(ui, rect(x, y + 64., w, body.height() - 68.))
+                    {
+                        self.accept_remote(selection);
+                    }
+                    if let Some((id, song)) = self.sources.take_next() {
+                        self.enqueue_remote(id, song);
+                    }
+                }
+                Page::Settings => self.settings(ui, body),
+                _ => {
+                    let mut list = body;
+                    if self.page == Page::Home
+                        && self.query.trim().is_empty()
+                        && !self.lib.tracks.is_empty()
+                    {
+                        let (banner, tracks) = home_regions(body);
+                        self.hero(ui, banner);
+                        list = tracks;
+                    }
+                    self.catalog(ui, list);
+                }
+            }
+        });
+        self.dock(ui, r, Some(source.as_ref()));
+        if let (true, Some(q)) = (self.queue_open && ui.is_enabled(), queue_rect) {
             Area::new(Id::new("queue-overlay"))
                 .order(Order::Foreground)
                 .fixed_pos(q.min)
@@ -265,23 +334,24 @@ impl App {
                     ui.set_min_size(q.size());
                     let frame = Rect::from_min_size(ui.min_rect().min, q.size());
                     if self.glass {
-                        crate::glass::surface(
+                        crate::glass::overlay(
                             ui,
+                            "queue",
                             frame,
-                            19.,
-                            Color32::from_rgba_unmultiplied(27, 31, 41, 253),
+                            RADIUS_PANEL,
+                            queue_surface(),
                             if self.reduced { 0. } else { 0.5 },
                         );
                     } else {
                         ui.painter().rect(
                             frame,
-                            18.,
+                            RADIUS_PANEL,
                             PANEL,
                             Stroke::new(1_f32, pale(20)),
                             StrokeKind::Inside,
                         );
                     }
-                    self.queue_view(ui, frame.shrink(15.));
+                    self.queue_view(ui, frame.shrink(QUEUE_PADDING));
                 });
             if ui.input(|i| {
                 i.pointer.any_pressed()
@@ -299,7 +369,7 @@ impl App {
         if active {
             let fill = ACC.gamma_multiply(0.14);
             if self.glass {
-                crate::glass::surface(ui, r, radius, fill, if self.reduced { 0. } else { 0.28 });
+                crate::glass::plane(ui, r, radius, fill, if self.reduced { 0. } else { 0.28 });
             } else {
                 ui.painter().rect_filled(r, radius, fill);
             }
@@ -348,7 +418,7 @@ impl App {
             FG.gamma_multiply(0.86)
         };
         let icon_color = if page == Page::Qq {
-            Color32::from_rgb(76, 217, 153)
+            SERVICE_MINT
         } else if active || hot {
             col
         } else {
@@ -383,13 +453,6 @@ impl App {
 
     fn sidebar(&mut self, ui: &mut Ui, r: Rect) {
         let layout = SidebarLayout::new(r);
-        gradient(
-            ui,
-            r,
-            PANEL.blend(ACC.gamma_multiply(0.025)),
-            BASE.blend(pale(5)),
-            true,
-        );
         let left = layout.services.left();
         brand(ui, pos2(left + NAV_ICON, TITLE_Y));
         label(
@@ -538,7 +601,14 @@ impl App {
         let hot = ui.rect_contains_pointer(field);
         let fill = pale(if hot { 19 } else { 13 });
         if self.glass {
-            crate::glass::surface(ui, field, 18., fill, if self.reduced { 0. } else { 0.28 });
+            crate::glass::surface(
+                ui,
+                "library-search",
+                field,
+                18.,
+                fill,
+                if self.reduced { 0. } else { 0.28 },
+            );
         } else {
             ui.painter().rect_filled(field, 18., fill);
         }
@@ -686,15 +756,8 @@ impl App {
             let res = hit(ui, center(c.x, c.y, 36., 30.), ("window-control", n));
             res.widget_info(|| WidgetInfo::labeled(WidgetType::Button, res.enabled(), tip));
             if res.hovered() {
-                ui.painter().rect_filled(
-                    res.rect,
-                    7.,
-                    if n == 2 {
-                        Color32::from_rgb(213, 60, 76)
-                    } else {
-                        pale(24)
-                    },
-                );
+                ui.painter()
+                    .rect_filled(res.rect, 7., if n == 2 { CLOSE_RED } else { pale(24) });
             }
             if res.has_focus() {
                 focus_outline(ui, res.rect, 7.);
@@ -828,7 +891,7 @@ impl App {
                 StrokeKind::Inside,
             );
             if response.has_focus() {
-                focus_outline(ui, art.expand(3.), radius + 3.);
+                focus_outline(ui, art, radius);
             }
         }
         if response.on_hover_text("打开沉浸播放").clicked() {
@@ -1062,7 +1125,7 @@ impl App {
             ui.painter().rect(
                 t,
                 18.,
-                Color32::from_rgb(49, 55, 67),
+                NOTICE,
                 Stroke::new(1_f32, pale(30)),
                 StrokeKind::Inside,
             );
@@ -1251,11 +1314,11 @@ mod tests {
 
     #[test]
     fn compact_sidebar_keeps_playlists_between_navigation_and_settings() {
-        for h in [600., 620., 700., 760., 790., 1080.] {
+        for h in [512., 540., 600., 620., 700., 760., 790., 1080.] {
             let (sidebar, _) = desktop_regions(rect(0., 0., 884., h));
             let nav = SidebarLayout::new(sidebar);
             assert!(nav.services.top() > 67.);
-            assert!(nav.services.height() >= 36.);
+            assert!(nav.services.height() >= 30.);
             assert!(nav.library.top() - 18. > nav.services.bottom() + nav.stride + 14.);
             let create = center(
                 nav.playlists.right() - 18.,
@@ -1265,7 +1328,10 @@ mod tests {
             );
             let recent = nav.library.translate(vec2(0., 2. * nav.stride));
             assert!(!recent.intersects(create) && !create.intersects(nav.playlists));
-            assert!(nav.playlists.height() >= 2. * 36.);
+            assert!(nav.playlists.height() >= 34.);
+            if h >= 600. {
+                assert!(nav.playlists.height() >= 2. * 36.);
+            }
             assert!(nav.playlists.bottom() < nav.settings.top());
             assert!(sidebar.contains_rect(nav.settings));
         }

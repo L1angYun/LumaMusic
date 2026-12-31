@@ -4,45 +4,193 @@ use super::*;
 use crate::scenes::{Frame as SceneFrame, Lenses, NAMES};
 
 /// Links the cover actually clicked on the desktop to the full player.
-/// Geometry is read from layout on every pass so resizing stays continuous.
+/// The desktop offers its cover geometry on the frame it paints; the motion
+/// itself is an interruptible tween, so the desktop never has to be laid out
+/// again while the cover is travelling.
 #[derive(Default)]
 pub(super) struct Reveal {
-    progress: Option<f32>,
+    value: f32,
+    tween: Option<Tween>,
+    open: bool,
+    armed: bool,
     pub from_banner: bool,
+    /// Where the cover took off; kept while open so the exit returns there.
     source: Option<(Rect, f32)>,
+    source_banner: bool,
+    /// Cover geometry offered by the desktop on the frame it was painted.
+    candidate_banner: Option<(u64, Rect, f32)>,
+    candidate_dock: Option<(u64, Rect, f32)>,
+    frame: u64,
     pub lifted_banner: Option<bool>,
     // Keep the departing panel visible until the transport changes sides.
     last_queue: bool,
 }
 
+#[derive(Clone, Copy)]
+struct Tween {
+    from: f32,
+    to: f32,
+    elapsed: f32,
+    duration: f32,
+}
+
+/// Enter and exit budgets. A reversed tween scales its duration down to the
+/// distance it still has to cover, so an interrupted entrance never replays
+/// the full trip back.
+const OPEN_SECONDS: f32 = 0.34;
+const CLOSE_SECONDS: f32 = 0.26;
+
+/// Solves a CSS-style cubic Bézier timing curve for `x` in 0..=1.
+fn cubic_bezier(x: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+    let x = f64::from(x);
+    if x <= 0. {
+        return 0.;
+    }
+    if x >= 1. {
+        return 1.;
+    }
+    let [x1, y1, x2, y2] = [x1, y1, x2, y2].map(f64::from);
+    let axis = |t: f64, a: f64, b: f64| {
+        3. * (1. - t) * (1. - t) * t * a + 3. * (1. - t) * t * t * b + t * t * t
+    };
+    // x(t) is monotonic for handles inside 0..=1, so bisection inverts it.
+    // Solve in f64 so the f32 result stays monotonic at every input sample.
+    let (mut low, mut high) = (0.0f64, 1.0f64);
+    for _ in 0..40 {
+        let mid = 0.5 * (low + high);
+        if axis(mid, x1, x2) < x {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    axis(0.5 * (low + high), y1, y2).clamp(0., 1.) as f32
+}
+
+/// Fast-out, soft-landing curve: most of the travel happens early and the
+/// final stretch eases into the target without overshooting it.
+fn decelerate(x: f32) -> f32 {
+    cubic_bezier(x, 0.16, 1., 0.3, 1.)
+}
+
 impl Reveal {
     pub fn advance(&mut self, open: bool, instant: bool, dt: f32) -> f32 {
-        self.source = None;
-        self.lifted_banner = None;
+        self.frame = self.frame.wrapping_add(1);
         let goal = f32::from(open);
-        let phase = self.progress.get_or_insert(goal);
-        // Clamp a late update after a window has been in the background.
-        let step = dt.clamp(0., 1. / 30.) / 0.38;
         if instant {
-            *phase = goal;
-        } else if open {
-            *phase = (*phase + step).min(1.);
-        } else {
-            *phase = (*phase - step).max(0.);
+            // Reduced motion: swap the two pages outright, no travel or lift.
+            self.armed = true;
+            self.open = open;
+            self.value = goal;
+            self.tween = None;
+            self.source = None;
+            self.source_banner = false;
+            self.lifted_banner = None;
+            return goal;
         }
-        smooth(*phase)
+        if !self.armed {
+            // The first frame adopts the caller's state without animating in.
+            self.armed = true;
+            self.open = open;
+            self.value = goal;
+            self.tween = None;
+            return goal;
+        }
+        if open != self.open {
+            self.open = open;
+            self.retarget(goal);
+        }
+        if let Some(tween) = self.tween.as_mut() {
+            // Clamp a late update after the window has been in the background.
+            tween.elapsed += dt.clamp(0., 1. / 30.);
+            let done = tween.elapsed >= tween.duration;
+            let progress = if tween.duration > 0. {
+                (tween.elapsed / tween.duration).min(1.)
+            } else {
+                1.
+            };
+            self.value = if done {
+                tween.to
+            } else {
+                tween.from + (tween.to - tween.from) * decelerate(progress)
+            };
+            if done {
+                self.tween = None;
+                if !self.open {
+                    // Back on the desktop: the next entrance reads fresh geometry.
+                    self.source = None;
+                    self.source_banner = false;
+                }
+            }
+        }
+        self.lifted_banner = if self.lifting() {
+            self.source.map(|_| self.source_banner)
+        } else {
+            None
+        };
+        self.value
+    }
+
+    fn retarget(&mut self, goal: f32) {
+        let remaining = (goal - self.value).abs();
+        if remaining <= f32::EPSILON {
+            self.tween = None;
+            return;
+        }
+        // Entering: the cover comes from the sleeve the desktop offered on the
+        // frame before this one. Reopening mid-exit keeps that same origin.
+        if goal > self.value
+            && self.source.is_none()
+            && let Some((rect, radius, banner)) = self.fresh_source()
+        {
+            self.source = Some((rect, radius));
+            self.source_banner = banner;
+        }
+        let base = if goal > self.value {
+            OPEN_SECONDS
+        } else {
+            CLOSE_SECONDS
+        };
+        self.tween = Some(Tween {
+            from: self.value,
+            to: goal,
+            elapsed: 0.,
+            duration: base * remaining,
+        });
+    }
+
+    fn fresh_source(&self) -> Option<(Rect, f32, bool)> {
+        let fresh = self.frame.wrapping_sub(1);
+        let banner = self
+            .candidate_banner
+            .filter(|(frame, _, _)| *frame == fresh);
+        let dock = self.candidate_dock.filter(|(frame, _, _)| *frame == fresh);
+        // The banner is offered first. Fall back to the dock if it no longer
+        // exists (search, another page, or the last local track was removed).
+        if self.from_banner
+            && let Some((_, rect, radius)) = banner
+        {
+            return Some((rect, radius, true));
+        }
+        dock.map(|(_, rect, radius)| (rect, radius, false))
     }
 
     pub fn lifting(&self) -> bool {
-        self.progress.is_some_and(|p| p > 0. && p < 1.)
+        self.tween.is_some()
     }
 
     pub fn lift(&mut self, banner: bool, r: Rect, radius: f32) -> bool {
-        // The banner is laid out first. Fall back to the dock if it no longer
-        // exists (search, another page, or the last local track was removed).
+        let stamp = (self.frame, r, radius);
+        if banner {
+            self.candidate_banner = Some(stamp);
+        } else {
+            self.candidate_dock = Some(stamp);
+        }
+        // Fallback for callers that keep painting the desktop while the scene
+        // is in flight: only the clicked sleeve may take over the motion.
         if self.lifting() && self.source.is_none() && (!banner || self.from_banner) {
             self.source = Some((r, radius));
-            self.lifted_banner = Some(banner);
+            self.source_banner = banner;
             return true;
         }
         false
@@ -331,7 +479,10 @@ impl App {
                 },
             )
         };
-        let (back, front) = scene_weights(reveal, layers.opacity);
+        // While the cover is travelling the desktop is not laid out underneath,
+        // so the scene has to cover the frame on its own from the first pass.
+        let coverage = if self.reveal.lifting() { 1. } else { reveal };
+        let (back, front) = scene_weights(coverage, layers.opacity);
         if let Some(previous) = layers.previous {
             paint(previous, back);
             ui.ctx().request_repaint();
@@ -710,7 +861,7 @@ impl App {
                 0
             };
         if self.glass && base > 0 {
-            crate::glass::surface(
+            crate::glass::plane(
                 ui,
                 r,
                 radius,
@@ -1400,30 +1551,191 @@ mod tests {
     }
 
     #[test]
-    fn reveal_reverses_and_lifts_only_the_clicked_sleeve() {
+    fn reveal_easing_is_nonlinear_monotonic_and_hits_both_ends() {
+        assert_eq!(decelerate(0.), 0.);
+        assert_eq!(decelerate(1.), 1.);
+        let mut last = 0.;
+        for i in 1..=1000 {
+            let x = i as f32 / 1000.;
+            let y = decelerate(x);
+            assert!(y >= last);
+            assert!((0. ..=1.).contains(&y));
+            last = y;
+        }
+        // Front-loaded: well ahead of linear early on, never overshooting.
+        assert!(decelerate(0.25) > 0.5);
+        assert!(decelerate(0.5) > 0.75);
+        assert!(decelerate(0.75) > 0.9);
+        // Deceleration: each later tenth covers less distance than the first.
+        let first = decelerate(0.1) - decelerate(0.);
+        let middle = decelerate(0.6) - decelerate(0.5);
+        let end = decelerate(1.) - decelerate(0.9);
+        assert!(first > middle && middle > end && end > 0.);
+    }
+
+    #[test]
+    fn reveal_glides_the_clicked_cover_and_lands_without_overshoot() {
         let mut fx = Reveal::default();
         let big = rect(830., 80., 145., 145.);
         let dock = rect(25., 700., 54., 54.);
         assert_eq!(fx.advance(false, false, 1.), 0.);
         assert!(!fx.lift(false, dock, 9.));
+        assert!(!fx.lifting() && fx.source.is_none());
+        // The desktop offers its covers on the last frame before the click.
         fx.from_banner = true;
-        let t = fx.advance(true, false, 0.02);
-        assert!(t > 0. && t < 0.05);
+        assert!(!fx.lift(true, big, 12.));
+        let mut last = 0.;
+        let mut frames = 0;
+        loop {
+            let v = fx.advance(true, false, 1. / 60.);
+            frames += 1;
+            assert!(v >= last && v <= 1.);
+            last = v;
+            if !fx.lifting() {
+                break;
+            }
+            assert_eq!(fx.source, Some((big, 12.)));
+            assert_eq!(fx.lifted_banner, Some(true));
+            assert!(frames < 40);
+        }
+        assert_eq!(last, 1.);
+        // The 0.34 s entrance budget lands within 20-22 frames at 60 Hz.
+        assert!((20..=22).contains(&frames), "frames = {frames}");
+        assert_eq!(fx.source, Some((big, 12.)));
+        assert_eq!(fx.lifted_banner, None);
+        // The exit returns along the same origin and lands within 15-17 frames.
+        let mut last = 1.;
+        let mut frames = 0;
+        loop {
+            let v = fx.advance(false, false, 1. / 60.);
+            frames += 1;
+            assert!(v <= last && v >= 0.);
+            last = v;
+            if !fx.lifting() {
+                break;
+            }
+            assert_eq!(fx.source, Some((big, 12.)));
+            assert_eq!(fx.lifted_banner, Some(true));
+            assert!(frames < 40);
+        }
+        assert_eq!(last, 0.);
+        assert_eq!(fx.source, None);
+        assert_eq!(fx.lifted_banner, None);
+        assert!((15..=17).contains(&frames), "frames = {frames}");
+    }
+
+    #[test]
+    fn reveal_reverses_mid_flight_and_resumes_from_the_current_value() {
+        let mut fx = Reveal::default();
+        let big = rect(830., 80., 145., 145.);
+        fx.from_banner = true;
+        assert_eq!(fx.advance(false, false, 1.), 0.);
+        assert!(!fx.lift(true, big, 12.));
+        let opened = fx.advance(true, false, 1. / 60.);
+        assert!(opened > 0.);
+        let mid = fx.advance(true, false, 0.05);
+        assert!(mid > opened);
+        // Reversing on the same frame picks up from the value on screen.
+        fx.from_banner = false;
+        assert_eq!(fx.advance(false, false, 0.), mid);
+        let back = fx.advance(false, false, 0.05);
+        assert!(back < mid);
+        assert_eq!(fx.source, Some((big, 12.)));
+        assert_eq!(fx.lifted_banner, Some(true));
+        // Opening again mid-exit keeps the original sleeve and speeds up.
+        let reopened = fx.advance(true, false, 0.05);
+        assert!(reopened > back);
+        assert_eq!(fx.source, Some((big, 12.)));
+        let mut last = reopened;
+        let mut frames = 0;
+        loop {
+            let v = fx.advance(true, false, 1. / 60.);
+            assert!(v >= last && v <= 1.);
+            last = v;
+            if !fx.lifting() {
+                break;
+            }
+            frames += 1;
+            assert!(frames < 40);
+        }
+        assert_eq!(last, 1.);
+        assert_eq!(fx.source, Some((big, 12.)));
+        assert_eq!(fx.lifted_banner, None);
+    }
+
+    #[test]
+    fn reveal_swaps_pages_instantly_for_reduced_motion() {
+        let mut fx = Reveal::default();
+        assert_eq!(fx.advance(true, true, 0.016), 1.);
+        assert!(!fx.lifting() && fx.source.is_none());
+        assert_eq!(fx.advance(false, true, 0.016), 0.);
+        assert!(!fx.lifting() && fx.source.is_none());
+        // Turning reduced motion on mid-flight lands at once and drops the lift.
+        let big = rect(1., 2., 30., 30.);
+        fx.from_banner = true;
+        fx.advance(false, false, 1.);
+        fx.lift(true, big, 12.);
+        assert!(fx.advance(true, false, 0.02) > 0.);
+        assert_eq!(fx.advance(true, true, 0.), 1.);
+        assert!(!fx.lifting() && fx.source.is_none());
+        // A long frame after backgrounding only advances by the clamp.
+        let mut fx = Reveal::default();
+        fx.advance(false, false, 1.);
+        fx.from_banner = true;
+        fx.lift(true, big, 12.);
+        assert_eq!(fx.advance(true, false, 0.), 0.);
+        let stepped = fx.advance(true, false, 5.);
+        let expected = decelerate((1. / 30.) / OPEN_SECONDS);
+        assert!((stepped - expected).abs() < 1e-6);
+        assert!(stepped < 1.);
+    }
+
+    #[test]
+    fn reveal_starts_from_the_sleeve_offered_on_the_previous_frame() {
+        let big = rect(830., 80., 145., 145.);
+        let dock = rect(25., 700., 54., 54.);
+        // A banner click falls back to the dock when no banner was offered.
+        let mut fx = Reveal::default();
+        fx.advance(false, false, 1.);
+        assert!(!fx.lift(false, dock, 9.));
+        fx.from_banner = true;
+        assert!(fx.advance(true, false, 0.02) > 0.);
+        assert_eq!(fx.source, Some((dock, 9.)));
+        assert_eq!(fx.lifted_banner, Some(false));
+        // A dock click ignores a freshly offered banner.
+        let mut fx = Reveal::default();
+        fx.advance(false, false, 1.);
+        assert!(!fx.lift(true, big, 12.));
+        assert!(!fx.lift(false, dock, 9.));
+        fx.from_banner = false;
+        assert!(fx.advance(true, false, 0.02) > 0.);
+        assert_eq!(fx.source, Some((dock, 9.)));
+        assert_eq!(fx.lifted_banner, Some(false));
+        // Offers go stale once a frame has passed, so an unrelated entrance
+        // never drags an old layout across the screen.
+        let mut fx = Reveal::default();
+        fx.advance(false, false, 1.);
+        fx.from_banner = true;
+        assert!(!fx.lift(true, big, 12.));
+        fx.advance(false, false, 0.);
+        assert!(fx.advance(true, false, 0.02) > 0.);
+        assert_eq!(fx.source, None);
+        // Same-frame offers still work for callers that keep painting the desktop.
+        let mut fx = Reveal::default();
+        fx.advance(false, false, 1.);
+        fx.from_banner = true;
+        assert!(fx.advance(true, false, 0.01) > 0.);
         assert!(fx.lift(true, big, 12.));
         assert!(!fx.lift(false, dock, 9.));
         assert_eq!(fx.source, Some((big, 12.)));
-        assert!(fx.advance(true, false, 0.02) > t);
-        assert!(fx.lift(false, dock, 9.));
-        assert_eq!(fx.source, Some((dock, 9.)));
-        assert!((fx.advance(false, false, 0.02) - t).abs() < 1e-5);
-        assert_eq!(fx.advance(false, false, 0.02), 0.);
-        assert_eq!(fx.advance(true, true, 0.), 1.);
-        assert!(!fx.lifting() && fx.source.is_none());
-        assert_eq!(Reveal::default().advance(true, false, 0.), 1.);
         fx.from_banner = false;
-        fx.advance(false, false, 0.01);
+        let mut fx = Reveal::default();
+        fx.advance(false, false, 1.);
+        assert!(fx.advance(true, false, 0.01) > 0.);
         assert!(!fx.lift(true, big, 12.));
         assert!(fx.lift(false, dock, 9.));
+        assert_eq!(fx.source, Some((dock, 9.)));
+        assert_eq!(Reveal::default().advance(true, false, 0.), 1.);
     }
 
     #[test]

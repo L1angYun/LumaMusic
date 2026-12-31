@@ -891,12 +891,8 @@ fn quality_body(
             if selected || (enabled && (resp.hovered() || resp.has_focus())) {
                 ui.painter().rect_filled(
                     r,
-                    10.,
-                    if selected {
-                        Color32::from_rgb(44, 64, 84)
-                    } else {
-                        pale(12)
-                    },
+                    RADIUS_WIDGET,
+                    if selected { OPTION_SELECTED } else { pale(12) },
                 );
             }
             let color = if !enabled {
@@ -949,11 +945,7 @@ fn quality_body(
         }
     }
     if let Some(e) = &d.failed {
-        ui.label(
-            RichText::new(e)
-                .font(font(13., 0))
-                .color(Color32::from_rgb(255, 188, 162)),
-        );
+        ui.label(RichText::new(e).font(font(13., 0)).color(WARNING));
     }
     if d.active() {
         ui.add_space(4.);

@@ -131,11 +131,7 @@ impl Ranks {
                                 ui.painter().rect_filled(
                                     r,
                                     12.,
-                                    if on {
-                                        Color32::from_rgb(43, 59, 85)
-                                    } else {
-                                        pale(13)
-                                    },
+                                    if on { OPTION_SELECTED } else { pale(13) },
                                 );
                             }
                             txt(

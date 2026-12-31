@@ -223,7 +223,8 @@ impl Detail {
         if let Some(images) = &self.image_rx {
             match images.try_recv() {
                 Ok(img) => {
-                    self.image = Some(ui.ctx().load_texture(
+                    self.image = Some(crate::design::texture_image(
+                        ui.ctx(),
                         "qq-detail",
                         img,
                         TextureOptions::LINEAR,
@@ -256,10 +257,12 @@ impl Detail {
         if let Some(list) = list.filter(|list| !list.songs.is_empty()) {
             let save = rect(end - 128., top, 128., 34.);
             let play = rect(save.left() - 126., top, 116., 34.);
-            if pill(ui, play, Some(S::PlayFill), "播放全部", true) {
+            if let Some(slot) = crate::qqview::first_playable_slot(&list.songs)
+                && pill(ui, play, Some(S::PlayFill), "播放全部", true)
+            {
                 header_event = Some(Event::Send(Action::OnlineSong {
                     songs: list.songs.clone(),
-                    slot: 0,
+                    slot,
                 }));
             }
             let caption = if list.partial {
@@ -423,9 +426,13 @@ fn song_rows(
                 scroll = scroll.vertical_scroll_offset(0.);
             }
             let height = if r.width() < 750. { 43. } else { 50. };
-            scroll.show_rows(ui, height, list.songs.len(), |ui, visible| {
+            let pad = (crate::design::DOCK_CLEARANCE / height).ceil() as usize;
+            scroll.show_rows(ui, height, list.songs.len() + pad, |ui, visible| {
                 for i in visible {
                     let (_, row) = ui.allocate_space(vec2(ui.available_width() - 10., height));
+                    if i >= list.songs.len() {
+                        continue;
+                    }
                     if let Some(action) = home::new_song(ui, row, i, &list.songs, now) {
                         slot = Some(action);
                     }
@@ -551,6 +558,33 @@ mod tests {
         let detail = page.detail.as_mut().unwrap();
         detail.poll(0);
         assert!(matches!(detail.state, State::Failed(_)));
+    }
+
+    #[test]
+    fn play_all_uses_the_first_playable_slot_in_the_unfiltered_list() {
+        let ctx = Context::default();
+        crate::design::setup(&ctx);
+        let mut list = playlist();
+        list.songs.insert(
+            0,
+            QqSong {
+                mid: "bad mid".into(),
+                title: "坏标识".into(),
+                ..Default::default()
+            },
+        );
+        let mut page = QqView::default();
+        page.open_daily(list.clone());
+        let (_, controls) = frame(&ctx, &mut page, vec![], &[], &[]);
+        let (action, _) = frame(&ctx, &mut page, click(controls["播放全部"]), &[], &[]);
+        let Some(Action::OnlineSong { songs, slot }) = action else {
+            panic!("expected the online queue")
+        };
+        assert_eq!(songs, list.songs);
+        assert_eq!(slot, 1);
+        assert_eq!(songs[slot].mid, "A9");
+        let mut lineup = crate::qq_lineup::Lineup::default();
+        assert!(lineup.replace(songs, slot));
     }
 
     #[test]

@@ -186,6 +186,9 @@ impl Dialog {
         let border = if input.has_focus() { ACC } else { pale(20) };
         ui.painter()
             .rect_stroke(r, 20., Stroke::new(1_f32, border), StrokeKind::Inside);
+        if input.has_focus() {
+            crate::design::focus_ring(ui, r, 20.);
+        }
         if !self.query.is_empty()
             && icon(
                 ui,
@@ -421,15 +424,8 @@ fn candidate(
         t.path.display()
     ));
     if selected || button.hovered() || button.has_focus() {
-        ui.painter().rect_filled(
-            r,
-            12.,
-            if selected {
-                Color32::from_rgb(43, 59, 85)
-            } else {
-                pale(12)
-            },
-        );
+        ui.painter()
+            .rect_filled(r, 12., if selected { OPTION_SELECTED } else { pale(12) });
     }
     let y = r.center().y;
     let mark = pos2(r.left() + 19., y);

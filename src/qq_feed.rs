@@ -1,4 +1,9 @@
 //! Anonymous recommendations and a separate in-memory cache for search rows.
+// The old public recommendations page (the only caller of `Feed::begin`) is
+// retired; the feed cache now only serves cached rows and artwork, while the
+// refresh entry points remain covered by tests. Allow the non-test dead-code
+// lint for those retired entry points.
+#![cfg_attr(not(test), allow(dead_code))]
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
@@ -11,11 +16,7 @@ use std::{
 
 use egui::{ColorImage, Context, TextureHandle, TextureId, TextureOptions};
 
-use crate::{
-    library::QqSong,
-    qq_cover::AlbumMid,
-    qq_discovery::{self, Collection},
-};
+use crate::{library::QqSong, qq_cover::AlbumMid, qq_discovery::Collection};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const COVER_LIMIT: usize = 12;
@@ -82,24 +83,6 @@ impl<T> Section<T> {
             }
         }
     }
-}
-
-fn request<T: Send + 'static>(ctx: &Context, fetch: fn() -> Reply<T>) -> Receiver<Reply<T>> {
-    let (tx, rx) = mpsc::channel();
-    let wake = ctx.clone();
-    if thread::Builder::new()
-        .name("QQ discovery".into())
-        .spawn(move || {
-            if tx.send(fetch()).is_ok() {
-                wake.request_repaint();
-            }
-        })
-        .is_err()
-    {
-        // The disconnected receiver becomes a retryable error on the next poll.
-        ctx.request_repaint();
-    }
-    rx
 }
 
 type Image = (String, ColorImage);
@@ -224,7 +207,8 @@ impl Covers {
             self.uploaded = 0;
         }
         for (url, image) in ready.try_iter().take(UPLOADS_PER_FRAME - self.uploaded) {
-            let texture = ctx.load_texture("QQ playlist", image, TextureOptions::LINEAR);
+            let texture =
+                crate::design::texture_image(ctx, "QQ playlist", image, TextureOptions::LINEAR);
             self.textures.insert(url, texture);
             self.uploaded += 1;
             if self.uploaded == UPLOADS_PER_FRAME {
@@ -251,20 +235,6 @@ pub(crate) struct Feed {
 }
 
 impl Feed {
-    pub(crate) fn begin(&mut self, ctx: &Context, refresh: bool) {
-        let now = Instant::now();
-        self.lists
-            .begin(now, refresh, || request(ctx, qq_discovery::playlists));
-        match self.source {
-            SongSource::Releases => self
-                .songs
-                .begin(now, refresh, || request(ctx, qq_discovery::new_songs)),
-            SongSource::Radio => self
-                .radio
-                .begin(now, refresh, || request(ctx, crate::qq_catalog_port::radio)),
-        }
-    }
-
     pub(crate) fn poll(&mut self, ctx: &Context) {
         self.songs.poll();
         self.radio.poll();
@@ -458,7 +428,12 @@ impl Albums {
                     {
                         self.textures.remove(&old);
                     }
-                    let texture = ctx.load_texture("QQ album", image, TextureOptions::LINEAR);
+                    let texture = crate::design::texture_image(
+                        ctx,
+                        "QQ album",
+                        image,
+                        TextureOptions::LINEAR,
+                    );
                     self.textures.insert(mid, (texture, frame));
                     if self.queued_frame == frame {
                         ctx.request_repaint();

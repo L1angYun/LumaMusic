@@ -15,7 +15,7 @@ fn settings_scroll(reduced: bool) -> miuix::OverscrollArea<false> {
 
 fn row_height(viewport: f32) -> f32 {
     // Leave room for the bottom bevel when the first two groups fit.
-    ((viewport - 2. * HEADING - GROUP_GAP - 10.) / 7.)
+    ((viewport - 2. * HEADING - GROUP_GAP - 10.) / 8.)
         .floor()
         .clamp(58., 68.)
 }
@@ -37,6 +37,7 @@ fn section<const N: usize>(
     if glass {
         crate::glass::surface(
             ui,
+            ("settings", title),
             area,
             18.,
             PANEL.blend(ACC.gamma_multiply(0.05)).gamma_multiply(0.85),
@@ -168,7 +169,7 @@ fn intensity(ui: &mut Ui, row: Rect, value: &mut f32, reduced: bool) -> bool {
 
 fn scene_rate(ui: &mut Ui, row: Rect, fps: &mut u16, reduced: bool, glass: bool) -> bool {
     const RATES: [u16; 4] = [30, 60, 120, 0];
-    let mut selected = RATES.into_iter().position(|rate| rate == *fps).unwrap_or(1);
+    let mut selected = RATES.into_iter().position(|rate| rate == *fps).unwrap_or(3);
     let description = if reduced {
         "动态已暂停，恢复后生效"
     } else {
@@ -260,8 +261,8 @@ impl App {
             self.output_rows(ui, device, offset);
 
             ui.add_space(GROUP_GAP);
-            let [glass, response, rate, motion, refresh] =
-                section::<5>(ui, S::Theme, "外观与动态", height, self.glass, self.reduced);
+            let [glass, response, rate, motion, refresh, backdrop] =
+                section::<6>(ui, S::Theme, "外观与动态", height, self.glass, self.reduced);
             self.dirty |= toggle(
                 ui,
                 glass,
@@ -289,6 +290,7 @@ impl App {
                 self.steady = steady;
                 self.dirty = true;
             }
+            self.dirty |= self.background_row(ui, backdrop);
 
             ui.add_space(GROUP_GAP);
             let [history, clear] =
@@ -364,6 +366,42 @@ impl App {
             );
             ui.add_space(16.);
         });
+    }
+
+    /// Settings row for the custom full-window background. Returns `true`
+    /// when the picture changed so the caller can persist preferences.
+    fn background_row(&mut self, ui: &mut Ui, row: Rect) -> bool {
+        let has = self.background.is_some();
+        let description = match &self.background {
+            Some(background) => format!("已设置：{}", background.name()),
+            None => "选一张本地图片铺满应用；不选则使用纯色".to_owned(),
+        };
+        let controls = 112. + if has { 8. + 72. } else { 0. };
+        caption(ui, row, "背景图片", &description, controls);
+        let y = row.center().y;
+        let choose = center(row.right() - 56., y, 112., 32.);
+        let mut changed = false;
+        if pill(ui, choose, Some(S::Wallpaper), "选择图片", false)
+            && let Some(path) = rfd::FileDialog::new()
+                .add_filter("图片", &["png", "jpg", "jpeg", "webp", "bmp", "gif"])
+                .pick_file()
+        {
+            match super::background::Background::load(ui.ctx(), &path) {
+                Ok(background) => {
+                    self.background = Some(background);
+                    changed = true;
+                }
+                Err(err) => self.say(err),
+            }
+        }
+        if has {
+            let clear = center(choose.left() - 8. - 36., y, 72., 32.);
+            if pill(ui, clear, None, "清除", false) {
+                self.background = None;
+                changed = true;
+            }
+        }
+        changed
     }
 }
 

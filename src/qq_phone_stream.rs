@@ -58,6 +58,7 @@ fn spec(
         48 => ("C200", ".m4a", None),
         96 => ("C400", ".m4a", None),
         128 => ("M500", ".mp3", None),
+        160 => ("TL01", ".nac", Some(("TLM1", ".mnac"))),
         192 => ("C600", ".m4a", None),
         320 => ("M800", ".mp3", None),
         640 => ("O801", ".ogg", Some(("O8M1", ".mgg"))),
@@ -65,6 +66,7 @@ fn spec(
         1000 => ("O601", ".ogg", Some(("O6M1", ".mgg"))),
         2400 => ("RS01", ".flac", Some(("RSM1", ".mflac"))),
         2500 => ("V0M0", ".flac", Some(("V0M0", ".mflac"))),
+        3000 => ("DT03", ".mp4", Some(("DTM3", ".mmp4"))),
         4000 => ("D008", ".mp4", Some(("D0M8", ".mmp4"))),
         4100 => ("D009", ".mp4", Some(("D0M9", ".mmp4"))),
         4200 => ("D101", ".mp4", Some(("D1M1", ".mmp4"))),
@@ -121,17 +123,23 @@ fn filename(ft: &NativeFileType, media_mid: &str) -> String {
     format!("{}{}{}", ft.s, media_mid, ft.e)
 }
 
-/// `vs` slots used by the phone client for specific qualities.
-fn media_mid(song: &Song, mid: &str, code: u16) -> String {
-    let index = match code {
+/// `vs` slot index for qualities that carry a dedicated media mid.
+fn media_slot(code: u16) -> usize {
+    match code {
         640 => 9,
         5500 => 3,
         5200 => 24,
+        3000 => 30,
         4500 => 29,
         5000 => 4,
         4000 | 4100 | 4200 | 4300 => 35,
         _ => 0,
-    };
+    }
+}
+
+/// `vs` slots used by the phone client for specific qualities.
+fn media_mid(song: &Song, mid: &str, code: u16) -> String {
+    let index = media_slot(code);
     if index > 0
         && let Some(value) = song.vs.get(index)
         && !value.trim().is_empty()
@@ -173,22 +181,45 @@ const VS_CODES: &[(usize, u16)] = &[
     (4, 5000),
     (35, 4000),
     (35, 4300),
+    (30, 3000),
 ];
 
 /// Raw upstream bitrates the provider actually reports for this song.
-fn available_codes(api: &Client, song: &Song) -> Vec<u16> {
+fn merge_available(
+    sdk: impl IntoIterator<Item = SongQuality>,
+    vs: &[String],
+    size_dts: i64,
+    size_new: &[i64],
+) -> Vec<u16> {
     let mut set = BTreeSet::new();
-    for quality in api.song.available_qualities(song) {
+    for quality in sdk {
         if let Some(code) = song_quality_code(quality) {
             set.insert(code);
         }
     }
     for &(index, code) in VS_CODES {
-        if song.vs.get(index).is_some_and(|s| !s.trim().is_empty()) {
+        if vs.get(index).is_some_and(|s| !s.trim().is_empty()) {
             set.insert(code);
         }
     }
+    // The SDK only reports DTS:X when the legacy `size_dts` field is set,
+    // which is 0 for many tracks that still ship a DTS:X variant. The full
+    // 5.1 stream size lives in `size_new[9]` and its media mid in `vs[30]`
+    // (already handled by VS_CODES above).
+    if size_dts > 0 || size_new.get(9).is_some_and(|size| *size > 0) {
+        set.insert(3000);
+    }
     set.into_iter().collect()
+}
+
+/// Raw upstream bitrates the provider actually reports for this song.
+pub(crate) fn available_codes(api: &Client, song: &Song) -> Vec<u16> {
+    merge_available(
+        api.song.available_qualities(song),
+        &song.vs,
+        song.file.size_dts,
+        &song.file.size_new,
+    )
 }
 
 /// Requested tier's raw codes, in upstream preference order.
@@ -317,7 +348,7 @@ fn candidate_codes(requested: Quality, available: &[u16]) -> Vec<u16> {
         .collect();
     rest.sort_by_key(|code| std::cmp::Reverse(rank(*code)));
     candidates.extend(rest);
-    if candidates.is_empty() {
+    if candidates.is_empty() && (requested == Quality::Auto || available.is_empty()) {
         candidates.extend([320, 192, 128, 96, 48, 24]);
     }
     candidates
@@ -583,7 +614,7 @@ fn playing_code(code: u16) -> Option<PlayingQuality> {
         192 => (Quality::High, "AAC · 192 kbps", &["m4a"]),
         320 => (Quality::High, "MP3 · 320 kbps", &["mp3"]),
         640 => (Quality::High, "Ogg · 640 kbps", &["ogg"]),
-        32 | 160 => (Quality::Nac, "AICodec", &["m4a"]),
+        32 | 160 => (Quality::Nac, "AICodec", &["nac"]),
         700 => (Quality::Lossless, "FLAC", &["flac"]),
         1000 => (Quality::High, "Ogg · 1000 kbps", &["ogg"]),
         2400 => (Quality::HiRes, "FLAC · Hi-Res", &["flac"]),
@@ -598,7 +629,7 @@ fn playing_code(code: u16) -> Option<PlayingQuality> {
         5200 => (Quality::Galaxy, "Vorbis · 714", &["ogg"]),
         5300 => (Quality::Galaxy, "Vorbis · 916", &["ogg"]),
         5500 => (Quality::Master, "FLAC", &["flac"]),
-        3000 => (Quality::Dts, "DTS", &["m4a"]),
+        3000 => (Quality::Dts, "DTS:X", &["m4a"]),
         3500 => (Quality::Spatial360, "360RA", &["ogg", "m4a"]),
         _ => return None,
     };
@@ -705,6 +736,120 @@ mod tests {
         let fallback = build_url(Some("https://evil.invalid/"), "C400abc.m4a").unwrap();
         assert!(fallback.starts_with("https://isure.stream.qqmusic.qq.com/"));
         assert!(!fallback.contains("evil.invalid"));
+    }
+
+    #[test]
+    fn dtsx_is_detected_from_raw_fields_when_sdk_size_is_missing() {
+        // Mirrors the live Dua Lipa "Break My Heart" detail: `size_dts` is 0
+        // but `size_new[9]` and `vs[30]` carry the DTS:X 5.1 stream.
+        let mut size_new = vec![0i64; 16];
+        size_new[9] = 6_249_726;
+        let mut vs = vec![String::new(); 36];
+        vs[9] = "002qFkSk3B1YG9".into();
+        vs[30] = "004dbaIB1XtmrL".into();
+        let codes = merge_available(
+            [SongQuality::Ogg640, SongQuality::Mp3_128],
+            &vs,
+            0,
+            &size_new,
+        );
+        assert!(codes.contains(&3000));
+        assert!(codes.contains(&640));
+        assert!(codes.contains(&128));
+        assert!(Quality::available_from_codes(&codes).contains(&Quality::Dts));
+
+        // Either the media-mid slot or the legacy size field is sufficient.
+        let mut only_vs = vec![String::new(); 36];
+        only_vs[30] = "004dbaIB1XtmrL".into();
+        assert!(merge_available([], &only_vs, 0, &[]).contains(&3000));
+        assert!(merge_available([], &[], 6_249_726, &[]).contains(&3000));
+
+        // A plain FLAC-only track never reports DTS:X.
+        let codes = merge_available([SongQuality::Flac], &[], 0, &[0; 16]);
+        assert!(!codes.contains(&3000));
+        assert!(!Quality::available_from_codes(&codes).contains(&Quality::Dts));
+    }
+
+    #[test]
+    fn dtsx_candidates_slots_and_filenames_never_fall_back_silently() {
+        // Requested DTS:X only tries the DTS:X code; when no link exists
+        // nothing lower is silently substituted.
+        assert_eq!(candidate_codes(Quality::Dts, &[3000, 700, 320]), vec![3000]);
+        assert!(candidate_codes(Quality::Dts, &[700, 320]).is_empty());
+        assert_eq!(candidate_codes(Quality::Auto, &[3000]), vec![3000]);
+        // vs[30] slot and the DT03/DTM3 container names.
+        assert_eq!(media_slot(3000), 30);
+        let dt = variants(3000);
+        assert_eq!(dt.len(), 2);
+        assert!(dt[0].is_encrypted());
+        assert_eq!(
+            filename(&dt[0], "004dbaIB1XtmrL"),
+            "DTM3004dbaIB1XtmrL.mmp4"
+        );
+        assert_eq!(filename(&dt[1], "004dbaIB1XtmrL"), "DT03004dbaIB1XtmrL.mp4");
+        let playing = playing_code(3000).unwrap();
+        assert_eq!(playing.tier, Quality::Dts);
+        assert_eq!(playing.codec, "DTS:X");
+        assert_eq!(playing.containers, ["m4a"]);
+        let url = build_url(None, "DTM3004dbaIB1XtmrL.mmp4?vkey=abc").unwrap();
+        assert_eq!(
+            url,
+            "https://isure.stream.qqmusic.qq.com/DTM3004dbaIB1XtmrL.mmp4?vkey=abc"
+        );
+    }
+
+    #[test]
+    fn nac_uses_its_own_container_and_qmc_variant() {
+        let nac = variants(160);
+        assert_eq!(nac.len(), 2);
+        assert!(nac[0].is_encrypted());
+        assert_eq!(filename(&nac[0], "abc"), "TLM1abc.mnac");
+        assert_eq!(filename(&nac[1], "abc"), "TL01abc.nac");
+        let playing = playing_code(160).unwrap();
+        assert_eq!(playing.tier, Quality::Nac);
+        assert_eq!(playing.containers, ["nac"]);
+        // NAC availability comes from the SDK (size_new[7]); the raw-field
+        // DTS:X fallback must not invent a NAC entry on its own.
+        assert!(merge_available([], &[], 0, &[0, 0, 0, 0, 0, 0, 0, 2_108_087]).is_empty());
+        assert!(merge_available([SongQuality::Nac], &[], 0, &[]).contains(&160));
+    }
+
+    /// Live, read-only diagnostic against the account configured in
+    /// `~/.qqmusic-core/credential.json`. Not run by default; it imports the
+    /// legacy grant into the test executable's data directory (DPAPI
+    /// protected), validates the session, and resolves DTS:X for Dua Lipa's
+    /// "Break My Heart". Never prints the URL, ekey, or credentials.
+    #[test]
+    #[ignore = "live network/account probe; run manually with --ignored --nocapture"]
+    fn live_dtsx_resolve_for_break_my_heart() {
+        let mut store = crate::qq_grant::LoginStore::default();
+        store
+            .import_legacy_core()
+            .expect("import legacy credential");
+        let stop = CancellationToken::new();
+        let session = crate::qq_native::restore_login(&stop).expect("restore login");
+        session.connect().expect("connect session");
+        let audio = resolve("00224WVY05GSqJ", Quality::Dts, &stop).expect("resolve DTS:X");
+        let host = audio.source.url.split('/').nth(2).unwrap_or("");
+        println!(
+            "available={:?} tier={:?} codec={} encrypted={} ekey={} host={} fallback={:?}",
+            audio
+                .available
+                .iter()
+                .map(|q| q.label())
+                .collect::<Vec<_>>(),
+            audio.source.quality.tier,
+            audio.source.quality.codec,
+            audio.source.encrypted,
+            audio.source.ekey.is_some(),
+            host,
+            audio.fallback_reason,
+        );
+        assert!(audio.available.contains(&Quality::Dts));
+        assert_eq!(audio.source.quality.tier, Quality::Dts);
+        assert_eq!(audio.source.quality.codec, "DTS:X");
+        assert!(audio.source.encrypted);
+        assert!(audio.source.ekey.is_some());
     }
 
     #[test]

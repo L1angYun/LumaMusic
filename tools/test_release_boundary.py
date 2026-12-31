@@ -1,8 +1,11 @@
 """Offline checks for release inputs. Run python -B tools/test_release_boundary.py."""
 import json
+from hashlib import sha256
 from pathlib import Path
+import struct
 import unittest
 from unittest.mock import patch
+import zlib
 
 import notices
 import package
@@ -11,8 +14,13 @@ import package
 class ReleaseBoundaryTests(unittest.TestCase):
     def test_public_sources(self):
         for path in (*package.PUBLIC_FILES, *package.VISUAL_SOURCES, *package.QQ_SOURCES,
-                     "src/session.rs", "crates/luma-core/src/lib.rs", "docs/verification-05.md"):
+                     *package.INSTALLER_SOURCES,
+                     "src/session.rs", "crates/luma-core/src/lib.rs", "docs/verification-05.md",
+                     "src/background.rs", "src/lyric_layer.rs", "docs/verification-08.md",
+                     "build.rs", "DESIGN.md", "resources/luma.ico", "resources/luma-1024.png"):
             package.check_source_path(package.ROOT, path)
+        for path in package.INSTALLER_SOURCES:
+            self.assertTrue((package.ROOT / path).is_file(), path)
         for path in ("tools/benchmark.py", "tools/compose-reference/test_compare.py",
                      "docs/home.png", "desktop/tauri.conf.json", "licenses/Apache-2.0.txt"):
             package.check_source_path(package.VENDOR, path)
@@ -31,7 +39,11 @@ class ReleaseBoundaryTests(unittest.TestCase):
     def test_reject_unapproved_sources(self):
         for path in ("other/src/lib.rs", "src/extra/README.md", "tools/unlisted.py",
                      "tools/subdir/package.py", "docs/other/README.md", "src/data.json",
-                     "src/../tools/package.py", "tools/Package.py", "vendor/extra/Cargo.toml"):
+                     "src/../tools/package.py", "tools/Package.py", "vendor/extra/Cargo.toml",
+                     "crates/luma-installer/resources/luma.ico", "crates/luma-installer/notes.txt",
+                     "crates/luma-installer/src/data.json", "crates/luma-installer/tools/build.rs",
+                     "crates/luma-installer/uninstaller/build.log",
+                     "resources/luma-icon.py", "resources/other.png", "resources/notes.txt"):
             with self.subTest(path=path), self.assertRaises(ValueError):
                 package.check_source_path(package.ROOT, path)
 
@@ -82,6 +94,54 @@ class ReleaseBoundaryTests(unittest.TestCase):
             del files["vendor/miuix/LICENSE"]
             with self.assertRaisesRegex(ValueError, "Missing source notice"):
                 notices.generate(source_files=files)
+
+    @staticmethod
+    def installer_payload(version="0.8.0", manifest=None):
+        files = {"LumaMusic.exe": b"MZapp", "Uninstall.exe": b"MZuninstall",
+                 "README.md": b"readme", "LICENSE": b"license",
+                 "THIRD_PARTY_NOTICES.txt": b"notices"}
+        if manifest is None:
+            manifest = {"schema": 1, "name": "Luma Music", "version": version,
+                        "files": [{"name": name, "size": len(data),
+                                   "sha256": sha256(data).hexdigest()} for name, data in files.items()]}
+        files[package.PAYLOAD_MANIFEST] = json.dumps(manifest, indent=2).encode()
+        archive = bytearray(package.PAYLOAD_MAGIC + struct.pack("<II", 1, len(files)))
+        for name, data in files.items():
+            name = name.encode()
+            compressed = zlib.compress(data, 9)
+            archive += struct.pack("<H", len(name)) + name
+            archive += struct.pack("<QQ", len(data), len(compressed)) + sha256(data).digest()
+            archive += compressed
+        return bytes(archive), files
+
+    def test_installer_payload_parsing(self):
+        archive, files = self.installer_payload()
+        image = b"MZ" + b"LUMAINST\x01\x00\x00" + b"\0" * 64 + archive + b"trailer"
+        self.assertEqual(package.read_installer_payload(image), files)
+        corrupt = bytearray(image)
+        corrupt[len(b"MZ") + len(b"LUMAINST") + 3 + 64 + len(archive) - 1] ^= 0xFF
+        with self.assertRaisesRegex(ValueError, "Expected one embedded installer payload, found 0"):
+            package.read_installer_payload(bytes(corrupt))
+        with self.assertRaisesRegex(ValueError, "found 2"):
+            package.read_installer_payload(image + archive)
+
+    def test_installer_payload_manifest_checks(self):
+        _, files = self.installer_payload()
+        manifest = json.loads(files[package.PAYLOAD_MANIFEST])
+        manifest["files"][0]["size"] += 1
+        archive, _ = self.installer_payload(manifest=manifest)
+        with self.assertRaisesRegex(ValueError, "does not match LumaMusic.exe"):
+            package.read_installer_payload(b"MZ" + archive)
+        manifest["schema"] = 2
+        manifest["files"][0]["size"] -= 1
+        archive, _ = self.installer_payload(manifest=manifest)
+        with self.assertRaisesRegex(ValueError, "Unexpected installer payload manifest"):
+            package.read_installer_payload(b"MZ" + archive)
+        manifest["schema"] = 1
+        manifest["files"].pop()
+        archive, _ = self.installer_payload(manifest=manifest)
+        with self.assertRaisesRegex(ValueError, "Unexpected installer payload manifest"):
+            package.read_installer_payload(b"MZ" + archive)
 
 
 if __name__ == "__main__":

@@ -1,8 +1,247 @@
-//! Lightweight foreground glass. One mesh covers the face, bevel and soft shadow.
-use egui::{Color32, Mesh, Pos2, Rect, Ui, Vec2, vec2};
+//! Lightweight foreground glass. One mesh covers the face, bevel and optional
+//! soft shadow.
+use crate::design::GLASS_HIGHLIGHT;
+use egui::{
+    Color32, ColorImage, Context, Id, Mesh, Pos2, Rect, TextureHandle, TextureId, Ui, Vec2, vec2,
+};
+use miuix::backdrop::{BackdropEffects, LayerBackdrop};
+use miuix::glass_effect::{EdgeStroke, GlassEffect, GlassMaterial, GlassShape};
+use miuix::glass_style::{GlassDefaults, GlassStyle};
+use std::hash::Hash;
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, LazyLock, Mutex},
+    time::Duration,
+};
 
 const BANDS: usize = 7;
 const REACH: f32 = 112.;
+
+/// Real backdrop sources recorded during the desktop pass. The canvas holds
+/// only the opaque application surface (custom background plus scrim, or the
+/// solid ink colour); the queue source holds the page content behind the
+/// queue overlay. Both live in egui's temporary data for the current frame.
+#[derive(Clone)]
+struct Source {
+    backdrop: Arc<LayerBackdrop>,
+}
+
+/// Cached software glass for one surface key. `at` is the egui time of the
+/// last sample, used to spread expensive re-renders across frames.
+#[derive(Clone)]
+struct Slot {
+    texture: Option<TextureHandle>,
+    at: f64,
+    rect: Rect,
+    radius: f32,
+    base: Color32,
+}
+
+fn canvas(ctx: &Context) -> Option<Source> {
+    ctx.data(|data| data.get_temp::<Source>(Id::new("luma.glass.canvas")))
+}
+
+/// Publish the opaque canvas recorded in this pass as the backdrop for panel
+/// glass. `textured` is true when a background picture is active.
+pub(crate) fn publish_canvas(ctx: &Context, backdrop: Arc<LayerBackdrop>, textured: bool) {
+    ctx.data_mut(|data| {
+        data.insert_temp(Id::new("luma.glass.canvas"), Source { backdrop });
+        data.insert_temp(Id::new("luma.glass.canvas.textured"), textured);
+    });
+}
+
+/// Hold every real glass surface on its current capture until `until` (egui
+/// time) while the page scrolls or transitions. Surfaces without a usable
+/// capture fall back to the lightweight mesh for the duration.
+pub(crate) fn set_hold(ctx: &Context, until: f64) {
+    ctx.data_mut(|data| data.insert_temp(Id::new("luma.glass.hold"), until));
+}
+
+fn hold(ctx: &Context) -> f64 {
+    ctx.data(|data| data.get_temp::<f64>(Id::new("luma.glass.hold")))
+        .unwrap_or(0.)
+}
+
+fn style_for(base: Color32) -> GlassStyle {
+    let mut style = GlassDefaults::style(true);
+    let [r, g, b, a] = base.to_srgba_unmultiplied();
+    let clear = a < 96;
+    style.inner.tint = if clear {
+        crate::design::GLASS_TINT
+    } else {
+        Color32::from_rgb(r, g, b)
+    };
+    style.inner.tint_strength = if clear {
+        crate::design::PANEL_GLASS_TINT_STRENGTH * 0.55
+    } else {
+        crate::design::PANEL_GLASS_TINT_STRENGTH
+    };
+    style.inner.color_mix = crate::design::PANEL_GLASS_COLOR_MIX;
+    style.inner.alpha = if clear {
+        crate::design::PANEL_GLASS_ALPHA - 0.05
+    } else {
+        crate::design::PANEL_GLASS_ALPHA
+    };
+    style.blur.small = crate::design::PANEL_GLASS_BLUR;
+    style.blend.saturation = if clear {
+        crate::design::PANEL_GLASS_CLEAR_SATURATION
+    } else {
+        crate::design::PANEL_GLASS_SATURATION
+    };
+    style.blend.brightness = crate::design::PANEL_GLASS_BRIGHTNESS;
+    style.edge.pow = crate::design::PANEL_GLASS_EDGE_POW;
+    style.edge.width = crate::design::PANEL_GLASS_EDGE_WIDTH;
+    style.edge.thickness = crate::design::PANEL_GLASS_EDGE_THICKNESS;
+    style.refract.ior = crate::design::PANEL_GLASS_IOR;
+    style
+}
+
+fn cached(slot: Option<&Slot>, rect: Rect, radius: f32, base: Color32) -> Option<TextureId> {
+    slot.filter(|slot| slot.rect == rect && slot.radius == radius && slot.base == base)
+        .and_then(|slot| slot.texture.as_ref().map(TextureHandle::id))
+}
+
+fn paint_cached(ui: &Ui, r: Rect, radius: f32, base: Color32, texture: TextureId) {
+    GlassEffect::new()
+        .shape(GlassShape::new(radius))
+        .style(style_for(base))
+        .stroke(EdgeStroke::middle(true))
+        .backdrop_texture(texture)
+        .fill(base)
+        .paint(ui, r);
+}
+
+/// Sample the recorded backdrop behind `r` into a real glass surface. Returns
+/// false when the caller should paint the lightweight mesh instead: nothing
+/// recorded in this pass, or the surface is still waiting for its turn.
+fn glass_over(
+    ui: &Ui,
+    source: &LayerBackdrop,
+    key: impl Hash,
+    r: Rect,
+    radius: f32,
+    base: Color32,
+    density: f32,
+    interval: f64,
+) -> bool {
+    let ctx = ui.ctx();
+    let painter = ui.painter();
+    if !r.is_finite()
+        || !r.is_positive()
+        || !painter.is_visible()
+        || !ui.is_rect_visible(r.expand(14.))
+    {
+        return false;
+    }
+    let short = r.width().min(r.height());
+    let radius = radius.max(0.).min(short * 0.5);
+    let id = Id::new(("luma.glass.surface", key));
+    let now = ctx.input(|i| i.time);
+    let hold_until = hold(ctx);
+    let slot = ctx.data(|data| data.get_temp::<Slot>(Id::new(("luma.glass.slot", id))));
+    let frame = ctx.cumulative_frame_nr();
+    let cached = cached(slot.as_ref(), r, radius, base);
+    if let Some(texture) = cached {
+        let next = slot.as_ref().map_or(now, |slot| slot.at + interval);
+        if now < hold_until.max(next) {
+            let wait = hold_until.max(next) - now;
+            ctx.request_repaint_after(Duration::from_secs_f64(wait.max(0.001)));
+            paint_cached(ui, r, radius, base, texture);
+            return true;
+        }
+    } else if now < hold_until {
+        // Moving content: keep the lightweight mesh until the page settles.
+        ctx.request_repaint_after(Duration::from_secs_f64((hold_until - now).max(0.001)));
+        return false;
+    }
+    // Only one fresh software capture per frame keeps single-frame hitches
+    // short when a whole page of panels appears at once.
+    if ctx.data(|data| data.get_temp::<u64>(Id::new("luma.glass.gate"))) == Some(frame) {
+        ctx.request_repaint();
+        if let Some(texture) = cached {
+            paint_cached(ui, r, radius, base, texture);
+            return true;
+        }
+        return false;
+    }
+    // A source without a visible recording in this pass will fail sampling;
+    // check first so the effect never paints its flat fallback over the mesh.
+    if source
+        .sample(ui, r, &BackdropEffects::new(), |_| Some(()))
+        .is_none()
+    {
+        return false;
+    }
+    ctx.data_mut(|data| data.insert_temp(Id::new("luma.glass.gate"), frame));
+    let mut handle = slot
+        .as_ref()
+        .filter(|slot| slot.rect == r && slot.radius == radius && slot.base == base)
+        .and_then(|slot| slot.texture.clone());
+    let images = backdrop_images();
+    let style = style_for(base);
+    let mut rendered = None;
+    GlassEffect::new()
+        .shape(GlassShape::new(radius))
+        .style(style)
+        .stroke(EdgeStroke::middle(true))
+        .fill(base)
+        .styled_material_with(None::<GlassMaterial>, |ui, request| {
+            let id = request.texture_with_at_density(
+                ui,
+                source,
+                &mut handle,
+                |id| images.get(&id).map(|image| image.as_ref()),
+                density,
+            );
+            rendered = id;
+            id
+        })
+        .paint(ui, r);
+    if rendered.is_some() {
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                Id::new(("luma.glass.slot", id)),
+                Slot {
+                    texture: handle,
+                    at: now,
+                    rect: r,
+                    radius,
+                    base,
+                },
+            );
+        });
+        return true;
+    }
+    false
+}
+
+/// CPU copies of the cover textures layered behind our glass. egui's GPU
+/// textures are not readable by the software backdrop rasterizer, so the
+/// renderer needs the original pixels to sample non-atlas images.
+const BACKDROP_IMAGES: usize = 48;
+static IMAGES: LazyLock<Mutex<VecDeque<(TextureId, Arc<ColorImage>)>>> =
+    LazyLock::new(|| Mutex::new(VecDeque::new()));
+
+pub(crate) fn remember_image(id: TextureId, image: ColorImage) {
+    let mut images = IMAGES.lock().unwrap_or_else(|err| err.into_inner());
+    images.retain(|(known, _)| *known != id);
+    images.push_back((id, Arc::new(image)));
+    while images.len() > BACKDROP_IMAGES {
+        images.pop_front();
+    }
+}
+
+pub(crate) fn backdrop_images() -> HashMap<TextureId, Arc<ColorImage>> {
+    let mut images: HashMap<TextureId, Arc<ColorImage>> = miuix::generated_texture_images();
+    images.extend(
+        IMAGES
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .iter()
+            .cloned(),
+    );
+    images
+}
 
 /// Use the upstream Miuix capsule contour and two-sided edge lighting for
 /// small control surfaces. No desktop capture or extra input layer is needed.
@@ -18,7 +257,75 @@ pub fn capsule(ui: &Ui, r: Rect, color: Color32) {
 
 /// Paint a stationary surface without allocating an interaction or requesting frames.
 /// The caller supplies the face color and opacity. Emphasis changes only the lighting.
-pub fn surface(ui: &Ui, r: Rect, radius: f32, base: Color32, highlight: f32) {
+///
+/// With a custom background picture the face samples the opaque canvas and
+/// refracts it; otherwise (or while the capture is not ready) it uses the
+/// lightweight mesh, which reads the same over the flat ink surface.
+pub fn surface(ui: &Ui, key: impl Hash, r: Rect, radius: f32, base: Color32, highlight: f32) {
+    let textured = ui
+        .ctx()
+        .data(|data| data.get_temp::<bool>(Id::new("luma.glass.canvas.textured")))
+        .unwrap_or(false);
+    if textured
+        && let Some(source) = canvas(ui.ctx())
+        && glass_over(
+            ui,
+            &source.backdrop,
+            key,
+            r,
+            radius,
+            base,
+            crate::design::PANEL_GLASS_DENSITY,
+            crate::design::PANEL_GLASS_INTERVAL,
+        )
+    {
+        return;
+    }
+    surface_with_shadow(ui, r, radius, base, highlight, true);
+}
+
+/// Queue overlay: real refraction over the background canvas when a
+/// background picture is active. Sampling the page itself is avoided because
+/// the animated vinyl and GPU-painted hero behind the queue would invalidate
+/// the capture cache every frame. Falls back to the lightweight mesh when no
+/// recording is available.
+pub fn overlay(ui: &Ui, key: impl Hash, r: Rect, radius: f32, base: Color32, highlight: f32) {
+    let textured = ui
+        .ctx()
+        .data(|data| data.get_temp::<bool>(Id::new("luma.glass.canvas.textured")))
+        .unwrap_or(false);
+    if textured
+        && let Some(source) = canvas(ui.ctx())
+        && glass_over(
+            ui,
+            &source.backdrop,
+            key,
+            r,
+            radius,
+            base,
+            crate::design::QUEUE_GLASS_DENSITY,
+            crate::design::QUEUE_GLASS_INTERVAL,
+        )
+    {
+        return;
+    }
+    surface_with_shadow(ui, r, radius, base, highlight, true);
+}
+
+/// Lightweight mesh only: surfaces over flat or moving areas, and floating
+/// windows where no backdrop recording exists.
+pub fn plane(ui: &Ui, r: Rect, radius: f32, base: Color32, highlight: f32) {
+    surface_with_shadow(ui, r, radius, base, highlight, true);
+}
+
+/// A floating surface in its own transparent window. The window's outside is
+/// already composited by the desktop, so an opaque black shadow would read as
+/// a rectangular border around the rounded face.
+pub fn floating(ui: &Ui, r: Rect, radius: f32, base: Color32, highlight: f32) {
+    surface_with_shadow(ui, r, radius, base, highlight, false);
+}
+
+fn surface_with_shadow(ui: &Ui, r: Rect, radius: f32, base: Color32, highlight: f32, shadow: bool) {
     let painter = ui.painter();
     if !r.is_finite()
         || !r.is_positive()
@@ -44,7 +351,7 @@ pub fn surface(ui: &Ui, r: Rect, radius: f32, base: Color32, highlight: f32) {
     } else {
         None
     };
-    painter.add(mesh(r, radius, base, strength, px, pointer));
+    painter.add(mesh(r, radius, base, strength, px, pointer, shadow));
 }
 
 // Combine two light sources in premultiplied sRGBA before compositing onto the face.
@@ -65,6 +372,7 @@ fn mesh(
     strength: f32,
     px: f32,
     pointer: Option<Pos2>,
+    shadow: bool,
 ) -> Mesh {
     let size = r.size();
     let short = size.x.min(size.y);
@@ -102,16 +410,25 @@ fn mesh(
         });
 
         // The shadow is outside the glass. Its tail falls further below the card.
-        let shadow = (24. + 12. * normal.y) * (0.8 + 0.4 * strength);
-        mesh.colored_vertex(p + normal * spread + lift, Color32::TRANSPARENT);
-        mesh.colored_vertex(
-            p + (normal * spread + lift) * 0.37,
-            Color32::from_black_alpha((shadow * 0.34) as u8),
-        );
-        mesh.colored_vertex(
-            p + normal * feather,
-            Color32::from_black_alpha(shadow as u8),
-        );
+        // Transparent stand-in vertices keep the strip topology unchanged, but
+        // let a floating window leave its rounded corners clear.
+        if shadow {
+            let shadow = (24. + 12. * normal.y) * (0.8 + 0.4 * strength);
+            mesh.colored_vertex(p + normal * spread + lift, Color32::TRANSPARENT);
+            mesh.colored_vertex(
+                p + (normal * spread + lift) * 0.37,
+                Color32::from_black_alpha((shadow * 0.34) as u8),
+            );
+            mesh.colored_vertex(
+                p + normal * feather,
+                Color32::from_black_alpha(shadow as u8),
+            );
+        } else {
+            let edge = p + normal * feather;
+            for _ in 0..3 {
+                mesh.colored_vertex(edge, Color32::TRANSPARENT);
+            }
+        }
 
         // The silhouette spans one physical pixel. The narrow key light fades
         // completely at grazing angles, leaving a separate cool return below.
@@ -179,10 +496,7 @@ fn mesh(
         if width > 2. {
             let alpha = (strength * (width / 32.).min(1.) * 6.).round() as u8;
             let start = mesh.vertices.len() as u32;
-            mesh.colored_vertex(
-                cursor,
-                Color32::from_rgb(189, 222, 255).gamma_multiply_u8(alpha),
-            );
+            mesh.colored_vertex(cursor, GLASS_HIGHLIGHT.gamma_multiply_u8(alpha));
             for i in 0..12 {
                 let (s, c) = (i as f32 * std::f32::consts::TAU / 12.).sin_cos();
                 mesh.colored_vertex(cursor + vec2(c, s * 0.7) * width, Color32::TRANSPARENT);
@@ -210,7 +524,7 @@ mod tests {
         ] {
             let r = Rect::from_min_size(pos2(12.25, 7.5), size);
             for px in [1., 0.8, 0.5] {
-                let m = mesh(r, radius, Color32::BLACK, 0.75, px, Some(r.center()));
+                let m = mesh(r, radius, Color32::BLACK, 0.75, px, Some(r.center()), true);
                 assert!(m.is_valid() && m.vertices.len() < 720);
                 assert!(m.vertices.iter().all(|v| r.expand(14.).contains(v.pos)));
                 for tri in m.indices.as_chunks::<3>().0 {
@@ -228,8 +542,8 @@ mod tests {
         let r = Rect::from_min_size(Pos2::ZERO, vec2(580., 240.));
         let base = Color32::from_rgba_unmultiplied(23, 28, 36, 210);
         let cursor = pos2(162., 1.);
-        let resting = mesh(r, 22., base, 1., 0.5, None);
-        let lit = mesh(r, 22., base, 1., 0.5, Some(cursor));
+        let resting = mesh(r, 22., base, 1., 0.5, None, true);
+        let lit = mesh(r, 22., base, 1., 0.5, Some(cursor), true);
         assert_eq!(resting.vertices[0].color, base);
         assert_eq!(resting.indices, lit.indices);
         let mut changed = false;
@@ -255,5 +569,27 @@ mod tests {
             minimum = minimum.min(rim.color.b());
         }
         assert!(key > bounce && bounce > minimum && minimum <= base.b() + 1);
+    }
+
+    #[test]
+    fn floating_surfaces_leave_their_outer_shadow_transparent() {
+        let r = Rect::from_min_size(Pos2::ZERO, vec2(632., 124.));
+        let base = Color32::from_rgba_unmultiplied(24, 28, 37, 237);
+        let floating = mesh(r, 25., base, 0.48, 0.5, None, false);
+        let shadowed = mesh(r, 25., base, 0.48, 0.5, None, true);
+        assert!(floating.is_valid());
+        assert!(
+            floating
+                .vertices
+                .iter()
+                .filter(|v| !r.contains(v.pos))
+                .all(|v| v.color == Color32::TRANSPARENT)
+        );
+        assert!(
+            shadowed
+                .vertices
+                .iter()
+                .any(|v| v.color.a() > 0 && v.color.b() == 0)
+        );
     }
 }

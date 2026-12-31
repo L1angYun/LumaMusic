@@ -214,12 +214,7 @@ fn sort_picker(ui: &mut Ui, r: Rect, sort: &mut u8) {
 }
 
 fn focus_ring(ui: &Ui, bounds: Rect, radius: u8) {
-    ui.painter().rect_stroke(
-        bounds,
-        radius,
-        Stroke::new(1.25_f32, ACC.gamma_multiply(0.85)),
-        StrokeKind::Inside,
-    );
+    crate::design::focus_ring(ui, bounds, radius as f32);
 }
 
 const STILL_BARS: [f32; 3] = [8., 14., 10.];
@@ -818,13 +813,14 @@ impl App {
         } else {
             None
         };
-        let mut area = scroll.show_rows(&mut list, row_height, rows.len(), |ui, range| {
+        let pad = (crate::design::DOCK_CLEARANCE / row_height).ceil() as usize;
+        let mut area = scroll.show_rows(&mut list, row_height, rows.len() + pad, |ui, range| {
             for pos in range {
-                let index = rows[pos];
                 let (_, slot) = ui.allocate_space(vec2(ui.available_width(), row_height));
-                if !ui.is_rect_visible(slot) {
+                if pos >= rows.len() || !ui.is_rect_visible(slot) {
                     continue;
                 }
+                let index = rows[pos];
                 let y = slot.center().y;
                 let row = rect(r.left(), slot.top() + 2., r.width() - 16., row_height - 4.);
                 let hitbox = Rect::from_min_max(row.min, pos2(cols.heart - 18., row.bottom()));
@@ -867,9 +863,16 @@ impl App {
                     self.menu = Some(index);
                 }
                 let bars = (active && self.engine.is_playing()).then(|| {
-                    *meter.get_or_insert_with(|| {
-                        meter_heights(self.reduced, self.intensity, || self.engine.analysis())
-                    })
+                    if self.glass {
+                        // The floating dock records this list in its backdrop.
+                        // Animating these bars would invalidate the software
+                        // glass cache on every frame and stall playback.
+                        STILL_BARS
+                    } else {
+                        *meter.get_or_insert_with(|| {
+                            meter_heights(self.reduced, self.intensity, || self.engine.analysis())
+                        })
+                    }
                 });
                 position_marker(ui, pos2(cols.number, y), pos + 1, hover, active, bars);
                 let cover = center(cols.cover, y, cols.cover_size, cols.cover_size);

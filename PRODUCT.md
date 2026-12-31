@@ -4,11 +4,13 @@
 
 ## Platform
 
-Windows 桌面原生应用。
+adaptive
 
 ## Stack
 
-Rust、egui、miuix-rs、MiSans。可执行文件不依赖安卓模拟器或常连手机。
+Windows 桌面原生应用（仅发行 Windows 版本，不发行 iOS、Android 或 Web 版）。Rust、egui、miuix-rs、MiSans。可执行文件不依赖安卓模拟器或常连手机。
+
+`impeccable` 的 Platform 字段只接受 `web`、`ios`、`android`、`adaptive`，没有 Windows 桌面这个取值。这里填 `adaptive` 是为了让工具走原生应用分支、关闭只适用于 Web 的浏览器检查；iOS、Android 平台规范不适用于本项目，视觉规范以 `DESIGN.md` 为准。
 
 ## Users
 

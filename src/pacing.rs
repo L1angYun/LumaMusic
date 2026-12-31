@@ -2,11 +2,12 @@
 //! autosave and sleep timers can still wake an otherwise idle window.
 use std::time::Duration;
 
-/// A zero value follows display sync. Old preferences default to 60 fps.
+/// A zero value follows display sync, which is also the default when no
+/// preference was stored or the stored value is not one of the fixed steps.
 pub(crate) fn scene_rate(value: Option<u64>) -> u16 {
     match value {
         Some(rate @ (0 | 30 | 60 | 120)) => rate as u16,
-        _ => 60,
+        _ => 0,
     }
 }
 
@@ -78,7 +79,7 @@ mod tests {
         minimized: false,
         playing: false,
         immersive: false,
-        scene_fps: 60,
+        scene_fps: 0,
         reduced: false,
         steady: true,
     };
@@ -132,11 +133,11 @@ mod tests {
             };
             assert_eq!(window.cadence(), Cadence::Idle);
             window.playing = true;
-            let expected = Cadence::After(if immersive {
-                Duration::from_secs_f64(1. / 60.)
+            let expected = if immersive {
+                Cadence::Vsync
             } else {
-                Duration::from_millis(33)
-            });
+                Cadence::After(Duration::from_millis(33))
+            };
             assert_eq!(window.cadence(), expected);
         }
     }

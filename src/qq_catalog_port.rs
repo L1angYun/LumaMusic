@@ -1,5 +1,10 @@
 //! Read-only catalog transport for explicit launchers. No dynamic loading,
 //! listening socket, account, streaming or file operations.
+// Legacy discovery operations (playlists / new songs) are kept for the
+// read-only catalog protocol and its tests now that the old home page is
+// retired; mobile recommendations use `PhoneHome`. Allow the non-test
+// dead-code lint for those retired operations.
+#![cfg_attr(not(test), allow(dead_code))]
 use crate::{library::QqSong, qq_discovery::Collection, qqmeta::Hit};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -372,9 +377,6 @@ fn tracks(query: Query<'_>) -> Option<Vec<QqSong>> {
 }
 pub(crate) fn new_songs() -> Option<Vec<QqSong>> {
     tracks(Query::NewSongs)
-}
-pub(crate) fn radio() -> Result<Vec<QqSong>, String> {
-    tracks(Query::Mix).ok_or_else(|| "随心听暂时无法加载，请稍后重试".into())
 }
 pub(crate) fn search(query: &str, page: i64) -> Option<(Vec<Hit>, bool)> {
     let query = query.trim();

@@ -1,5 +1,6 @@
 //! Session-only OpenSubsonic account and asynchronous track selection.
 use crate::{
+    design::{ACC, DIM, FG, ON_ACCENT, SERVICE_MINT, WARNING, WINDOW},
     progressive::Reader,
     provider::{Server, Song, Transfer},
 };
@@ -20,11 +21,10 @@ use zeroize::Zeroizing;
 #[path = "server_resolver.rs"]
 mod server_resolver;
 
-const TEXT: Color32 = Color32::from_rgb(241, 244, 249);
-const MUTED: Color32 = Color32::from_rgb(163, 173, 191);
-const BLUE: Color32 = Color32::from_rgb(137, 180, 255);
-const SURFACE: Color32 = Color32::from_rgb(34, 38, 47);
-const WARNING: Color32 = Color32::from_rgb(255, 164, 155);
+const TEXT: Color32 = FG;
+const MUTED: Color32 = DIM;
+const BLUE: Color32 = ACC;
+const SURFACE: Color32 = WINDOW;
 const KEY_ID: &str = "private-library-key";
 const ADDRESS_ID: &str = "private-library-address";
 const SEARCH_ID: &str = "private-library-search";
@@ -628,8 +628,7 @@ impl Sources {
         let mut clear = false;
         ui.horizontal(|ui| {
             let (dot, _) = ui.allocate_exact_size(vec2(8., 8.), egui::Sense::hover());
-            ui.painter()
-                .circle_filled(dot.center(), 4., Color32::from_rgb(115, 213, 171));
+            ui.painter().circle_filled(dot.center(), 4., SERVICE_MINT);
             clipped(ui, self.address.trim(), ui.available_width() - 100., MUTED);
             clear = ui.add(secondary("清空账号")).clicked();
         });
@@ -872,16 +871,11 @@ fn muted(text: impl Into<String>) -> RichText {
 }
 
 fn primary(text: &'static str, width: f32) -> Button<'static> {
-    Button::new(
-        RichText::new(text)
-            .size(14.)
-            .strong()
-            .color(Color32::from_rgb(13, 32, 59)),
-    )
-    .fill(BLUE)
-    .stroke(Stroke::NONE)
-    .corner_radius(10)
-    .min_size(vec2(width, 40.))
+    Button::new(RichText::new(text).size(14.).strong().color(ON_ACCENT))
+        .fill(BLUE)
+        .stroke(Stroke::NONE)
+        .corner_radius(10)
+        .min_size(vec2(width, 40.))
 }
 
 fn secondary(text: &'static str) -> Button<'static> {

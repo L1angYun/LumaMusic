@@ -31,7 +31,7 @@ fn isolated_with_args(lib: Library, args: &[String]) -> App {
 #[test]
 fn scene_rate_is_portable_and_diagnostic_choices_are_transient() {
     let mut app = isolated(Library::default());
-    assert_eq!(app.scene_fps, 60);
+    assert_eq!(app.scene_fps, 0);
     for rate in [0, 30, 60, 120, 73] {
         app.scene_fps = rate;
         app.pure = true;
@@ -40,7 +40,7 @@ fn scene_rate_is_portable_and_diagnostic_choices_are_transient() {
             settings,
             ..Default::default()
         });
-        assert_eq!(app.scene_fps, if rate == 73 { 60 } else { rate });
+        assert_eq!(app.scene_fps, if rate == 73 { 0 } else { rate });
         assert!(!app.pure);
     }
     let diag = isolated_with_args(

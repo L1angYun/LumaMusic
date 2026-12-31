@@ -4,13 +4,13 @@ Luma Music 是一个面向 QQ 音乐听众的第三方 Windows 播放器。推�
 
 界面用 Rust、[miuix-rs](https://github.com/L1angYun/miuix-rs) 和 egui 实现，默认进入曲库。播放后，点曲库唱片或底栏封面进入沉浸播放。在右上角打开[十种场景的实时预览](https://github.com/L1angYun/LumaMusic/blob/main/docs/visuals.md)，选「流光」看同步歌词，或选「琉璃」「涟漪」体验随音乐变化的光影。
 
-[下载 Windows x64 便携版](https://github.com/L1angYun/LumaMusic/releases/latest) · [多端计划](https://github.com/L1angYun/LumaMusic/blob/main/docs/platforms.md) · [问题反馈](https://github.com/L1angYun/LumaMusic/issues)
+[下载 Windows x64 安装程序或便携版](https://github.com/L1angYun/LumaMusic/releases/latest) · [多端计划](https://github.com/L1angYun/LumaMusic/blob/main/docs/platforms.md) · [问题反馈](https://github.com/L1angYun/LumaMusic/issues)
 
 首发平台是 Windows。客户端直接使用独立 Rust 库 `luma-core` 处理 QQ 歌单、歌词时间轴、队列与渐进缓冲。共享库已交叉编译到 Android、iOS/iPadOS、macOS 和 Linux。其他平台仍在开发准备阶段，尚无安装包。
 
 ## 第一次使用
 
-将便携包解压到有写入权限的文件夹，启动 `LumaMusic.exe`。升级时退出旧版，保留原目录下的 `LumaData`。界面优先读取已安装的 MiSans，缺少时回退到微软雅黑。
+从发布页下载 `LumaMusic-0.8.0-windows-x64-setup.exe` 并运行，可按向导安装到当前用户目录（`%LOCALAPPDATA%\Programs\LumaMusic`），创建开始菜单快捷方式，并选择是否从旧便携版的 `LumaData` 迁移数据；卸载默认保留 `LumaData`。也可以继续使用便携包：解压到有写入权限的文件夹，启动 `LumaMusic.exe`，升级时退出旧版并保留原目录下的 `LumaData`。界面优先读取已安装的 MiSans，缺少时回退到微软雅黑。
 
 - 点击「添加音乐」或拖入音频、目录和本地 M3U / M3U8 播放列表。支持常见 FLAC、MP3、WAV、Ogg Vorbis 和兼容的 AAC/M4A。普通 AC-3 和 E-AC-3 音轨需要在 PATH 中安装 FFmpeg 与 FFprobe，临时转换为 48 kHz 双声道 WAV，上限 256 MiB。
 - 进入「QQ 音乐 → 推荐」，点歌单和歌曲。要用自己的账号，点「登录 QQ 音乐」，首选「QQ 音乐 App 扫码」，也可用手机 QQ 或微信扫码确认。点「音质」设定首选档位。登录与在线音源为实验功能，请先了解下方的验证范围。
@@ -19,7 +19,7 @@ Luma Music 是一个面向 QQ 音乐听众的第三方 Windows 播放器。推�
 - 在「本机歌单」点「导出歌单」，将 JSON 带到另一台设备，再通过「导入歌单」读取。保留重复行和歌曲版本，不包含音频、账号授权或文件绑定。原来手动选择的行会先停用自动匹配，点击「已停用」可重新选择录音。
 - 音乐移动后，打开「设置 → 找回文件」，选择新文件夹并检查候选。只更新勾选项目的库内路径，保留收藏、歌词校时、队列和记录。
 - 点歌曲行的更多菜单，选择「在线查找歌词…」「编辑歌词与校时…」或「关联歌词文件…」。播放器也会读取内嵌歌词和同名 LRC、TTML、明文 QRC。可单独拖入一份歌词，或在设置中批量匹配。
-- 点底栏封面进入沉浸页。支持逐字高亮、翻译、音译、点击跳转和手动滚动。在「设置 → 外观与动态」切换液态玻璃、选择沉浸帧率、调节音频响应强度（0%–150%），也可以开启「减少动态效果」，停下背景与唱片并简化歌词动画。
+- 点底栏封面进入沉浸页。支持逐字高亮、翻译、音译、点击跳转和手动滚动。在「设置 → 外观与动态」切换液态玻璃、选择自定义背景图片（可选本地 PNG/JPEG/WebP/BMP/GIF，铺满桌面界面，可随时清除）、选择沉浸帧率、调节音频响应强度（0%–150%），也可以开启「减少动态效果」，停下背景与唱片并简化歌词动画。
 - 播放队列可以定时停止。退出后保留本地队列、当前行和播放位置，下次启动保持暂停。顺序播放保留重复歌曲，随机播放每轮按不同曲目抽取。
 
 ## QQ 音乐
@@ -31,13 +31,13 @@ Luma 采用 [YAQMC 的开源接口库](https://github.com/YAQMC/qm-api-rs/tree/0
 | 找新歌 | 打开「推荐」看访客歌单、新歌首发，或从「排行榜」进入具体榜单 |
 | 找录音 | 搜索歌曲、歌手、专辑，或粘贴 QQ 音乐详情链接。点歌名选择 QQ 版本，点「本地播放」选择自己的文件 |
 | 听个人推荐 | 登录后在「推荐」或账号菜单打开「每日推荐」「我的歌单」 |
-| 听手机端推荐 | 打开「QQ 音乐 → 手机推荐」，读取手机端的每日 30 首、我的歌单、专属入口、宝藏好歌、猜你喜欢、专属乐流、为你推荐、雷达推荐、相似歌曲、推荐歌单、新歌速递和热门节目。点「播放」或「播放全部」开始播放 |
+| 听手机端推荐 | 打开「QQ 音乐 → 推荐」，读取手机端的每日 30 首、我的歌单、专属入口、宝藏好歌、猜你喜欢、专属乐流、为你推荐、雷达推荐、相似歌曲、推荐歌单、新歌速递和热门节目。点「播放」或「播放全部」开始播放 |
 | 调音质 | 点 QQ 音乐页、底栏或沉浸页的音质控件。面板按当前歌曲的上游可用列表显示：自动、标准品质、HQ高品质、NAC品质、SQ无损品质、Hi-Res无损品质、5.1声道、臻品音质2.0、臻品全景声、臻品母带、杜比全景声、黑胶音质、360 Reality Audio、DTS:X。播放时显示实际格式 |
 | 排下一首 | 在推荐新歌、搜索或歌单里右键点击歌曲，或点行末「更多操作」。有 QQ 队列时，可选「下一首播放」或「加入播放队列」 |
 | 保存歌单 | 点「保存到歌单」。点心形或用歌曲菜单的「收藏到本机喜欢」，仅更新本机的喜欢列表 |
 | 下载歌曲 | 播放 QQ 音乐时，在音质面板点「下载当前歌曲」，按当前音质下载、解密并保存；下载中再次点击可取消 |
 
-**[验证范围](https://github.com/L1angYun/LumaMusic/blob/main/docs/verification-07.md)**　0.5.0 的试用者已确认扫码登录成功，打开了 30 首每日推荐，播放了高品质片段，并确认一首歌的双语歌词正确。另一首歌未显示同步歌词。桌面端没有模拟手机听歌上报，好友排行和年度总结是否计入未验证。0.6.0 已在本机验证手机推荐完整页、我的歌单，以及 SQ 无损、臻品母带和 5.1 声道的流式播放：音频在内存中边下载、边解密、边播放，单曲上限 512 MiB，不启动外部进程、Python 或本地转发服务。0.7.0 新增了「下载当前歌曲」并移除了个人助手。
+**[验证范围](https://github.com/L1angYun/LumaMusic/blob/main/docs/verification-08.md)**　0.5.0 的试用者已确认扫码登录成功，打开了 30 首每日推荐，播放了高品质片段，并确认一首歌的双语歌词正确。另一首歌未显示同步歌词。桌面端没有模拟手机听歌上报，好友排行和年度总结是否计入未验证。0.6.0 已在本机验证手机推荐完整页、我的歌单，以及 SQ 无损、臻品母带和 5.1 声道的流式播放：音频在内存中边下载、边解密、边播放，单曲上限 512 MiB，不启动外部进程、Python 或本地转发服务。0.7.0 新增了「下载当前歌曲」并移除了个人助手。0.8.0 新增桌面歌词透明浮窗、全应用真实液态玻璃、自定义背景与 Windows 安装程序，修复了「播放全部」，并让默认沉浸帧率跟随屏幕刷新；0.8.0 未逐一验证全部音质档位，DTS:X、AC-4 等编码仍需系统外置解码。
 
 可选的[只读曲库接口](https://github.com/L1angYun/LumaMusic/blob/main/docs/catalog.md)支持由受信任的本机程序补充推荐、搜索首屏和音质信息。连接后，「推荐」会多出「随心听」。登录、音频和账号授权留在 Luma。直接启动便携版使用内置目录。
 
@@ -49,7 +49,7 @@ Luma 采用 [YAQMC 的开源接口库](https://github.com/YAQMC/qm-api-rs/tree/0
 
 兼容的音频可边接收边播放。暂存在内存中的单曲音频上限为 512 MiB，跳到未到达的位置会等待缓冲。个别文件需要完整索引才能起播。断开后移除服务器队列，服务器地址和授权不写入曲库。
 
-播放 QQ 曲目时先匹配本地歌词，若只有逐行或未匹配到本地歌词，再按同一首录音请求可读的同步歌词。点底栏音质或沉浸页「…」，可以查看逐字、逐行或纯文本状态。只有逐行或没有歌词时，可主动点「查找逐字 · AMLL」，只向 GitHub 上的 AMLL 歌词库查询当前歌曲标识。也可以直接拖入带逐字时间的歌词 JSON 或明文 `.qrc.txt`。在线队列和临时歌词留在内存中。详见[歌词来源与匹配规则](https://github.com/L1angYun/LumaMusic/blob/v0.7.0/docs/qqmusic.md#歌词)。
+播放 QQ 曲目时先匹配本地歌词，若只有逐行或未匹配到本地歌词，再按同一首录音请求可读的同步歌词。点底栏音质或沉浸页「…」，可以查看逐字、逐行或纯文本状态。只有逐行或没有歌词时，可主动点「查找逐字 · AMLL」，只向 GitHub 上的 AMLL 歌词库查询当前歌曲标识。也可以直接拖入带逐字时间的歌词 JSON 或明文 `.qrc.txt`。在线队列和临时歌词留在内存中。详见[歌词来源与匹配规则](https://github.com/L1angYun/LumaMusic/blob/v0.8.0/docs/qqmusic.md#歌词)。
 
 为本地录音查词时，[AMLL](https://github.com/amll-dev/amll-ttml-db/wiki/使用歌词) 使用歌曲标识，[LRCLIB](https://lrclib.net/docs) 使用曲名和歌手。预览、确认曲目后再关联。编辑和新关联的在线歌词另存到 `LumaData/lyrics`，保留原始文件。仅处理可读文本，跳过二进制 QRC 和受保护的歌曲文件。
 
@@ -113,8 +113,8 @@ cargo test --release muted_library_playback -- --ignored --nocapture
 
 图形渲染、逐字歌词及桌面交互为本项目的 Rust、WGSL 和 GLSL 实现。界面设计参考 VoxelightLauncher 和 iPad 横屏音乐播放体验。未打包字体、专辑图或音乐。
 
-源码包 `LumaMusic-0.7.0-source.zip` 包含固定版本的 miuix-rs。GitHub 自动生成的源码压缩包不含子模块。请参阅[验证记录](https://github.com/L1angYun/LumaMusic/blob/main/docs/verification-07.md)和[构建说明](https://github.com/L1angYun/LumaMusic/blob/main/docs/build.md)。
+源码包 `LumaMusic-0.8.0-source.zip` 包含固定版本的 miuix-rs。GitHub 自动生成的源码压缩包不含子模块。请参阅[验证记录](https://github.com/L1angYun/LumaMusic/blob/main/docs/verification-08.md)和[构建说明](https://github.com/L1angYun/LumaMusic/blob/main/docs/build.md)。
 
 ## 许可
 
-[GNU GPL v3.0 only](LICENSE)。QQ 音乐目录解析改编自 [YAQMC/qm-api-rs](https://github.com/YAQMC/qm-api-rs)，见[修改与许可声明](https://github.com/L1angYun/LumaMusic/blob/main/docs/qm-api-notices.md)。miuix-rs 的来源及第三方许可见 [NOTICE](https://github.com/L1angYun/miuix-rs/blob/0a6978df9668da0f806617674bdaec746523289f/NOTICE) 和 [Apache License 2.0](https://github.com/L1angYun/miuix-rs/blob/0a6978df9668da0f806617674bdaec746523289f/licenses/Apache-2.0.txt)。
+[GNU GPL v3.0 only](LICENSE)。QQ 音乐目录解析改编自 [YAQMC/qm-api-rs](https://github.com/YAQMC/qm-api-rs)，见[修改与许可声明](https://github.com/L1angYun/LumaMusic/blob/main/docs/qm-api-notices.md)。miuix-rs 的来源及第三方许可见 [NOTICE](https://github.com/L1angYun/miuix-rs/blob/062eccf24c578f2f9cb87351b0d467b11ebfa6c7/NOTICE) 和 [Apache License 2.0](https://github.com/L1angYun/miuix-rs/blob/062eccf24c578f2f9cb87351b0d467b11ebfa6c7/licenses/Apache-2.0.txt)。

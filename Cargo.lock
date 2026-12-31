@@ -2323,8 +2323,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "luma-installer"
+version = "0.8.0"
+dependencies = [
+ "flate2",
+ "serde",
+ "serde_json",
+ "sha2",
+ "windows 0.58.0",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "luma-music"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2355,6 +2367,14 @@ dependencies = [
  "windows 0.58.0",
  "windows-sys 0.61.2",
  "zeroize",
+]
+
+[[package]]
+name = "luma-uninstaller"
+version = "0.8.0"
+dependencies = [
+ "windows 0.58.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
