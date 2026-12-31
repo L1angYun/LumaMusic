@@ -240,6 +240,7 @@ mod tests {
             artist: "甲".into(),
             album: "录音室".into(),
             duration: 180.25,
+            album_mid: String::new(),
         }
     }
 

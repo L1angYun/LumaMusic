@@ -126,6 +126,23 @@ impl Deck {
 fn is_likes(list: &QqList) -> bool {
     list.is_likes()
 }
+/// Returns the next line start when replacing `current` with `next` in the
+/// middle of a line would rewind the visible progression.
+fn lyric_hold(current: &[Line], next: &[Line], position: f32) -> Option<f32> {
+    if current.is_empty() || !song_words::has_words(next) || song_words::has_words(current) {
+        return None;
+    }
+    if current.first()?.time < 0. {
+        return None;
+    }
+    let end = current.partition_point(|line| line.time <= position);
+    let start = current.get(end.checked_sub(1)?)?.time;
+    if position <= start {
+        return None;
+    }
+    let until = current.get(end)?.time;
+    (until > position).then_some(until)
+}
 fn update(ctx: &Context, tx: &Sender<Update>, msg: Update) -> bool {
     if tx.send(msg).is_err() {
         return false;
@@ -361,6 +378,27 @@ impl App {
         }
         self.say(reason);
     }
+    fn replace_lines(&mut self, rows: Vec<Line>) {
+        let same_layout = !self.lines.is_empty() && self.lines.len() == rows.len();
+        self.lines = rows;
+        if !same_layout {
+            self.karaoke = Default::default();
+        }
+    }
+    fn adopt_automatic(&mut self, delivery: song_words::Delivery) {
+        let position = self.position();
+        // Plain rows are shown before the word-timed upgrade. Replacing them
+        // while a line is being sung would make its lit prefix jump back to
+        // the current syllable, so hold the upgrade until the next line.
+        if let Some(until) = lyric_hold(&self.lines, &delivery.rows, position) {
+            self.deck
+                .words
+                .hold(delivery.rows, delivery.source, position, until);
+            return;
+        }
+        self.deck.words.adopt(&delivery.rows, delivery.source);
+        self.replace_lines(delivery.rows);
+    }
     pub(super) fn release_qq_audio(&mut self) {
         self.cancel_qq_load();
         self.deck.actual = None;
@@ -374,16 +412,16 @@ impl App {
         if !self.deck.active() {
             return;
         }
-        if let Some(rows) = self.deck.words.take_automatic() {
-            let same_layout = !self.lines.is_empty() && self.lines.len() == rows.len();
-            self.lines = rows;
-            if !same_layout {
-                self.karaoke = Default::default();
-            }
+        if let Some(rows) = self.deck.words.take_held(self.position()) {
+            self.replace_lines(rows);
+        }
+        if let Some(delivery) = self.deck.words.take_automatic() {
+            self.adopt_automatic(delivery);
         }
         if let Some(result) = self.deck.words.poll() {
             match result {
                 Ok(rows) => {
+                    self.deck.words.clear_held();
                     self.deck.words.undo = Some(std::mem::replace(&mut self.lines, rows));
                     self.lyric_open = true;
                     self.karaoke = Default::default();
@@ -1404,6 +1442,55 @@ mod tests {
         assert!(!app.deck.words_loading() && app.deck.words.action().is_none());
         assert_eq!(app.lines[0].translation, "示例");
         assert_eq!(app.lines[0].words[1].0, 2.3);
+        assert_eq!(app.deck.words.label(), "本地 · QQ 音乐逐字");
+    }
+    #[test]
+    fn word_upgrade_waits_for_the_next_line_instead_of_rewinding_the_sung_prefix() {
+        let mut app = app();
+        let _ = app.deck.words.select("fixture");
+        let (_, tx) = app.deck.words.fixture();
+        let plain = |text: &str, time: f32| Line {
+            text: text.into(),
+            time,
+            ..Default::default()
+        };
+        let words = |text: &[(&str, f32, f32)], time: f32| Line {
+            words: text
+                .iter()
+                .map(|(part, start, _)| (*start, (*part).into()))
+                .collect(),
+            word_ends: text.iter().map(|(_, _, end)| Some(*end)).collect(),
+            ..plain(
+                &text.iter().map(|(part, _, _)| *part).collect::<String>(),
+                time,
+            )
+        };
+        tx.send(song_words::Delivery {
+            rows: vec![plain("第一句", 1.), plain("第二句", 5.)],
+            source: "本地",
+        })
+        .ok()
+        .unwrap();
+        app.poll_qq(&app.ctx.clone());
+        assert_eq!(app.lines.len(), 2);
+        assert!(app.lines[0].words.is_empty());
+        app.resume_at = 2.;
+        tx.send(song_words::Delivery {
+            rows: vec![
+                words(&[("第", 1., 1.4), ("一", 1.4, 1.8), ("句", 1.8, 2.4)], 1.),
+                words(&[("第", 5., 5.4), ("二", 5.4, 5.8), ("句", 5.8, 6.4)], 5.),
+            ],
+            source: "本地 · QQ 音乐逐字",
+        })
+        .ok()
+        .unwrap();
+        drop(tx);
+        app.poll_qq(&app.ctx.clone());
+        assert!(app.lines[0].words.is_empty());
+        assert_eq!(app.deck.words.label(), "逐行 · 本地");
+        app.resume_at = 5.;
+        app.poll_qq(&app.ctx.clone());
+        assert_eq!(app.lines[0].words.len(), 3);
         assert_eq!(app.deck.words.label(), "本地 · QQ 音乐逐字");
     }
     #[test]

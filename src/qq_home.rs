@@ -25,17 +25,7 @@ fn plays(n: u64) -> String {
 
 pub(super) fn cover_art(ui: &Ui, art: Rect, texture: Option<TextureId>) {
     if let Some(id) = texture {
-        let [w, h] = ui
-            .ctx()
-            .tex_manager()
-            .read()
-            .meta(id)
-            .map_or([1, 1], |m| m.size);
-        let side = w.min(h) as f32;
-        let uv = Rect::from_center_size(
-            pos2(0.5, 0.5),
-            vec2(side / w.max(1) as f32, side / h.max(1) as f32),
-        );
+        let uv = square_uv(ui, id);
         Image::new((id, art.size()))
             .uv(uv)
             .corner_radius(11.)
@@ -45,6 +35,29 @@ pub(super) fn cover_art(ui: &Ui, art: Rect, texture: Option<TextureId>) {
         let c = art.center();
         draw(ui, c.x, c.y, 34., S::MusicNote, QUIET);
     }
+}
+
+fn square_uv(ui: &Ui, id: TextureId) -> Rect {
+    let [w, h] = ui
+        .ctx()
+        .tex_manager()
+        .read()
+        .meta(id)
+        .map_or([1, 1], |m| m.size);
+    let side = w.min(h) as f32;
+    Rect::from_center_size(
+        pos2(0.5, 0.5),
+        vec2(side / w.max(1) as f32, side / h.max(1) as f32),
+    )
+}
+
+/// Cover image for a 38pt song row tile, square-cropped and rounded like the
+/// local library thumbnails.
+pub(super) fn row_cover(ui: &Ui, art: Rect, texture: TextureId) {
+    Image::new((texture, art.size()))
+        .uv(square_uv(ui, texture))
+        .corner_radius(RADIUS_SMALL)
+        .paint_at(ui, art);
 }
 
 pub(super) fn playlist(
@@ -139,6 +152,7 @@ pub(super) fn new_song(
     index: usize,
     songs: &[QqSong],
     now: Option<song_menu::Current>,
+    cover: Option<TextureId>,
 ) -> Option<Action> {
     let song = &songs[index];
     ui.push_id(("qq-song-row", index), |ui| {
@@ -196,28 +210,32 @@ pub(super) fn new_song(
             );
         }
         let side = metrics.cover_size;
-        let cover = metrics.cover(y);
-        let hue = index % 5;
-        ui.painter().rect_filled(
-            cover,
-            RADIUS_SMALL,
-            Color32::from_rgb(44 + hue as u8 * 6, 55, 78 + hue as u8 * 4),
-        );
-        draw(
-            ui,
-            cover.center().x,
-            cover.center().y,
-            side * 0.51,
-            S::Music,
-            pale(168),
-        );
-        if hot && active.is_some() {
-            ui.painter()
-                .rect_filled(cover, RADIUS_SMALL, Color32::from_black_alpha(106));
+        let cover_rect = metrics.cover(y);
+        if let Some(texture) = cover {
+            row_cover(ui, cover_rect, texture);
+        } else {
+            let hue = index % 5;
+            ui.painter().rect_filled(
+                cover_rect,
+                RADIUS_SMALL,
+                Color32::from_rgb(44 + hue as u8 * 6, 55, 78 + hue as u8 * 4),
+            );
             draw(
                 ui,
-                cover.center().x,
-                cover.center().y,
+                cover_rect.center().x,
+                cover_rect.center().y,
+                side * 0.51,
+                S::Music,
+                pale(168),
+            );
+        }
+        if hot && active.is_some() {
+            ui.painter()
+                .rect_filled(cover_rect, RADIUS_SMALL, Color32::from_black_alpha(106));
+            draw(
+                ui,
+                cover_rect.center().x,
+                cover_rect.center().y,
                 ICON_BUTTON,
                 S::PlayFill,
                 WHITE,
@@ -331,7 +349,7 @@ mod tests {
                 CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
                     for (index, _) in songs.iter().enumerate().take(3) {
                         let row = rect(0., index as f32 * 60., area.width(), 56.);
-                        if let Some(action) = new_song(ui, row, index, songs, None) {
+                        if let Some(action) = new_song(ui, row, index, songs, None, None) {
                             result = Some(action);
                         }
                     }
@@ -371,6 +389,7 @@ mod tests {
             album: "新专辑".into(),
             artist: "歌手".into(),
             duration: 197.,
+            album_mid: String::new(),
         };
         let songs = vec![first.clone(), QqSong::default(), first];
         let (_, labels) = frame(&ctx, &songs, None);

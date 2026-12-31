@@ -29,7 +29,7 @@ impl Item<'_> {
     }
     fn fields(&self) -> (&str, &str, &str, &str) {
         match self {
-            Self::Song(s) => (&s.mid, &s.artist, &s.album, ""),
+            Self::Song(s) => (&s.mid, &s.artist, &s.album, &s.album_mid),
             Self::Search(s) => (&s.mid, &s.artist, &s.album, &s.album_mid),
         }
     }

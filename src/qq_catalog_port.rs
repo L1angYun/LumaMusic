@@ -232,12 +232,14 @@ impl SongRow {
         .then_some(s)
     }
     fn song(self) -> QqSong {
+        let album_mid = crate::qq_cover::clean_album_mid(&self.album_mid);
         QqSong {
             mid: self.mid,
             title: self.name,
             artist: self.artist,
             album: self.album,
             duration: self.duration_ms as f32 / 1000.,
+            album_mid,
         }
     }
     fn hit(self) -> Hit {

@@ -192,6 +192,7 @@ fn long_library(root: &Path, occurrence: usize) -> Library {
             artist: "合成样本".into(),
             album: "边界测试".into(),
             duration: 180.,
+            album_mid: String::new(),
         };
         if row == recording {
             tracks.push(Track {

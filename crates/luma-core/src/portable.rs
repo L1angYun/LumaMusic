@@ -127,6 +127,7 @@ pub(super) fn parse(root: Value) -> Result<ParsedPlaylist, String> {
                 album: s.album,
                 mid: s.mid,
                 duration: s.duration,
+                album_mid: String::new(),
             })
             .collect(),
     })
@@ -148,6 +149,7 @@ mod tests {
                     album: "演出一".into(),
                     duration: 261.325,
                     mid: "Abc123".into(),
+                    album_mid: String::new(),
                 };
                 3
             ],

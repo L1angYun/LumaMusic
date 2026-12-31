@@ -105,6 +105,7 @@ pub(super) fn show(
     r: Rect,
     phone: &mut Phone,
     now: Option<song_menu::Current>,
+    albums: &mut crate::qq_feed::Albums,
 ) -> Option<Action> {
     phone.poll(ui.ctx());
     if phone.data.is_none() && phone.pending.is_none() && !phone.attempted {
@@ -182,7 +183,7 @@ pub(super) fn show(
                     .auto_shrink([false; 2])
                     .show(ui, |ui| {
                         let width = ui.available_width() - 10.;
-                        render_modules(ui, width, data, covers, now, &mut action);
+                        render_modules(ui, width, data, covers, albums, now, &mut action);
                         ui.add_space(crate::design::DOCK_CLEARANCE);
                     });
             },
@@ -236,6 +237,7 @@ fn render_modules(
     width: f32,
     data: &PhoneHome,
     covers: &Covers,
+    albums: &mut crate::qq_feed::Albums,
     now: Option<song_menu::Current>,
     action: &mut Option<Action>,
 ) {
@@ -265,7 +267,8 @@ fn render_modules(
                 let row_h = if compact { 50. } else { 54. };
                 for i in 0..songs.len().min(shown) {
                     let row = band(ui, width, row_h);
-                    if let Some(chosen) = home::new_song(ui, row, i, songs, now) {
+                    let cover = albums.show(ui.ctx(), &songs[i].album_mid);
+                    if let Some(chosen) = home::new_song(ui, row, i, songs, now, cover) {
                         *action = Some(chosen);
                     }
                 }
@@ -293,7 +296,7 @@ fn render_modules(
             } => {
                 section_header(ui, width, title, subtitle, false, compact);
                 for (i, group) in groups.iter().enumerate() {
-                    group_block(ui, width, i, group, covers, now, compact, action);
+                    group_block(ui, width, i, group, covers, albums, now, compact, action);
                     ui.add_space(SPACE_12);
                 }
             }
@@ -638,6 +641,7 @@ fn group_block(
     index: usize,
     group: &PhoneGroup,
     covers: &Covers,
+    albums: &mut crate::qq_feed::Albums,
     now: Option<song_menu::Current>,
     compact: bool,
     action: &mut Option<Action>,
@@ -678,7 +682,8 @@ fn group_block(
         let shown = group.songs.len().min(4);
         for i in 0..shown {
             let row = band(ui, width, row_h);
-            if let Some(chosen) = home::new_song(ui, row, i, &group.songs, now) {
+            let cover = albums.show(ui.ctx(), &group.songs[i].album_mid);
+            if let Some(chosen) = home::new_song(ui, row, i, &group.songs, now, cover) {
                 *action = Some(chosen);
             }
         }
@@ -842,6 +847,7 @@ mod tests {
     ) -> (Option<Action>, Vec<(String, Pos2)>) {
         let area = rect(0., 0., 658., 2400.);
         let mut action = None;
+        let mut albums = crate::qq_feed::Albums::default();
         let out = ctx.run(
             RawInput {
                 screen_rect: Some(area),
@@ -850,7 +856,7 @@ mod tests {
             },
             |ctx| {
                 CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
-                    if let Some(value) = show(ui, area, phone, now) {
+                    if let Some(value) = show(ui, area, phone, now, &mut albums) {
                         action = Some(value);
                     }
                 });

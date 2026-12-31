@@ -432,12 +432,19 @@ fn manual_song(row: &Value) -> Option<QqSong> {
     let artist = artist_from(row);
     let album = album_from(row);
     let duration = num(row.get("interval")).unwrap_or(0).clamp(0, 86_400) as f32;
+    let album_mid = row
+        .get("album")
+        .and_then(|album| album.get("mid").or_else(|| album.get("pmid")))
+        .and_then(Value::as_str)
+        .map(crate::qq_cover::clean_album_mid)
+        .unwrap_or_default();
     Some(QqSong {
         title,
         artist,
         album,
         mid,
         duration,
+        album_mid,
     })
 }
 
@@ -461,6 +468,11 @@ fn row_from_value(track: &Value) -> Option<Row> {
         .and_then(Value::as_str)
         .map(valid_mid)
         .unwrap_or_default();
+    let album_mid = crate::qq_cover::clean_album_mid(&album_mid);
+    let mut song = song;
+    if song.album_mid.is_empty() {
+        song.album_mid = album_mid.clone();
+    }
     Some(Row { song, album_mid })
 }
 
@@ -470,10 +482,12 @@ fn row_from_song(song: &Song) -> Option<Row> {
     } else {
         valid_mid(&song.album.pmid)
     };
-    Some(Row {
-        song: qq_song(song)?,
-        album_mid,
-    })
+    let album_mid = crate::qq_cover::clean_album_mid(&album_mid);
+    let mut song = qq_song(song)?;
+    if song.album_mid.is_empty() {
+        song.album_mid = album_mid.clone();
+    }
+    Some(Row { song, album_mid })
 }
 
 fn track_row(item: &Value) -> Option<Row> {
@@ -506,6 +520,7 @@ fn mini_row(item: &Value, details: &HashMap<i64, Song>) -> Option<Row> {
             album,
             mid,
             duration,
+            album_mid: String::new(),
         },
         album_mid: String::new(),
     })
@@ -2126,6 +2141,7 @@ mod tests {
             album: "B".into(),
             mid: mid.into(),
             duration: 1.0,
+            album_mid: String::new(),
         };
         let module = songs_module(
             "flow",

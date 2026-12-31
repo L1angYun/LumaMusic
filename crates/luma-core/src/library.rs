@@ -31,6 +31,10 @@ pub struct QqSong {
     pub album: String,
     pub mid: String,
     pub duration: f32,
+    /// Album cover identifier when the source exposes one. Older library data
+    /// and text imports omit it, so rows fall back to the neutral tile.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub album_mid: String,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]

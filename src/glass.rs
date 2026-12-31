@@ -16,6 +16,8 @@ use std::{
 
 const BANDS: usize = 7;
 const REACH: f32 = 112.;
+/// Retry delay after a dock motion capture could not be sampled or rendered.
+const RETRY_INTERVAL: f64 = 0.05;
 
 /// Real backdrop sources recorded during the desktop pass. The canvas holds
 /// only the opaque application surface (custom background plus scrim, or the
@@ -87,6 +89,9 @@ struct DockState {
     last_change_at: f64,
     stable_frames: u8,
     prefer_full: bool,
+    /// Earliest time a retry of the motion capture may run while the recorded
+    /// content stays unchanged and no texture exists yet.
+    retry_at: f64,
     generation: u64,
     pending: Option<u64>,
     snapshot: Option<DockSnapshot>,
@@ -171,7 +176,7 @@ pub(crate) fn render_dock_backdrop(
         return glass.as_ref().map(TextureHandle::id);
     }
 
-    let (unchanged, next_snapshot) = source.sample(
+    let sampled = source.sample(
         ui,
         request.request.rect,
         &BackdropEffects::new(),
@@ -193,7 +198,13 @@ pub(crate) fn render_dock_backdrop(
             });
             Some((unchanged, next))
         },
-    )?;
+    );
+    let Some((unchanged, next_snapshot)) = sampled else {
+        // No visible recording in this pass. Keep the last good refracting
+        // capture instead of dropping to the flat fallback.
+        ctx.data_mut(|data| data.insert_temp(state_id, state));
+        return glass.as_ref().map(TextureHandle::id);
+    };
 
     let has_texture = glass.is_some();
 
@@ -244,7 +255,11 @@ pub(crate) fn render_dock_backdrop(
         .max(state.last_change_at + crate::design::DOCK_GLASS_INTERVAL);
 
     // New or changed content keeps up with a cheap motion-density capture.
-    if !has_texture || !unchanged {
+    // After a failure the recorded snapshot moves on so unchanged frames take
+    // the settle/refine path instead of re-rendering at full speed every time;
+    // without a texture a retry is only attempted once the short delay ends.
+    let motion_due = !unchanged || (!has_texture && now >= state.retry_at);
+    if motion_due {
         let density = dock_motion_density(ui.pixels_per_point());
         let prev_id = glass.as_ref().map(TextureHandle::id);
         let images = OnceLock::new();
@@ -259,13 +274,26 @@ pub(crate) fn render_dock_backdrop(
                     .map(|image| image.as_ref())
             },
             density,
-        )?;
-        if Some(id) != prev_id {
-            *glass_at = now;
-        }
+        );
         state.full_quality = false;
         if let Some(snapshot) = next_snapshot {
             state.snapshot = Some(snapshot);
+        }
+        match id {
+            Some(id) => {
+                if Some(id) != prev_id {
+                    *glass_at = now;
+                }
+                state.retry_at = 0.;
+            }
+            None => {
+                // The old texture stays in `glass` and is returned below, so
+                // the dock keeps its last refraction instead of going flat.
+                // Retry briefly; the updated snapshot lets unchanged frames
+                // settle and recover through the background refine.
+                state.retry_at = now + RETRY_INTERVAL;
+                ctx.request_repaint_after(Duration::from_secs_f64(RETRY_INTERVAL));
+            }
         }
     }
 
@@ -316,7 +344,16 @@ pub(crate) fn render_dock_backdrop(
     } else if want_refine && state.pending.is_none() {
         // The capture declined this frame (no visible recording yet); retry
         // shortly instead of spinning.
-        ctx.request_repaint_after(Duration::from_millis(50));
+        ctx.request_repaint_after(Duration::from_secs_f64(RETRY_INTERVAL));
+    } else if !state.full_quality
+        && state.pending.is_none()
+        && glass.is_some()
+        && state.stable_frames < crate::design::DOCK_GLASS_SETTLE_FRAMES
+    {
+        // Settling needs a short run of identical frames; ask for the next
+        // one so an idle page can still refine (and recover from a failed
+        // motion capture) without waiting for unrelated input.
+        ctx.request_repaint();
     }
     if state.full_quality {
         state.prefer_full = false;
@@ -1052,5 +1089,131 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert!(refined.is_some());
+    }
+
+    #[test]
+    fn failed_dock_capture_keeps_last_texture_and_recovers_when_image_arrives() {
+        let ctx = Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(400., 240.));
+        let island = Rect::from_min_size(pos2(24., 142.), vec2(352., 82.));
+        let field = Rect::from_min_max(pos2(0., 96.), screen.right_bottom());
+        // A user texture with no CPU image: the software sampler cannot resolve
+        // it, so every capture containing this mesh fails.
+        let missing = TextureId::User(0xDEAD_BEEF);
+        let mut glass: Option<TextureHandle> = None;
+        let mut glass_at = 0.0_f64;
+
+        let mut step = |time: f64, broken: bool| {
+            let mut rendered_id = None;
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(time),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .native_pixels_per_point = Some(1.5);
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let source = LayerBackdrop::new(Id::new("test-dock-failure"));
+                        source.record(ui, field, |ui| {
+                            ui.painter().rect_filled(screen, 0., crate::design::BASE);
+                            ui.painter().rect_filled(
+                                Rect::from_min_size(pos2(40., 120.), vec2(220., 40.)),
+                                6.,
+                                Color32::from_rgb(90, 140, 210),
+                            );
+                            if broken {
+                                let mut mesh = egui::Mesh::default();
+                                mesh.colored_vertex(island.center(), Color32::WHITE);
+                                mesh.colored_vertex(island.center() + vec2(8., 0.), Color32::WHITE);
+                                mesh.colored_vertex(island.center() + vec2(0., 8.), Color32::WHITE);
+                                mesh.indices = vec![0, 1, 2];
+                                mesh.texture_id = missing;
+                                ui.painter().add(egui::Shape::mesh(mesh));
+                            }
+                        });
+                        GlassEffect::new()
+                            .shape(GlassShape::new(crate::design::RADIUS_DOCK))
+                            .style(GlassDefaults::style(true))
+                            .fill(crate::design::dock_glass_fill())
+                            .styled_material_with(None::<GlassMaterial>, |ui, request| {
+                                let id = render_dock_backdrop(
+                                    ui,
+                                    request,
+                                    &source,
+                                    &mut glass,
+                                    &mut glass_at,
+                                );
+                                rendered_id = id;
+                                id
+                            })
+                            .paint(ui, island);
+                    });
+            });
+            let size = glass.as_ref().map(|h| h.size());
+            (rendered_id, size)
+        };
+
+        let full_size = [
+            (screen.width() * 1.5 * crate::design::DOCK_GLASS_DENSITY).round() as usize,
+            (screen.height() * 1.5 * crate::design::DOCK_GLASS_DENSITY).round() as usize,
+        ];
+        let motion_size = [
+            (screen.width() * 1.5 * dock_motion_density(1.5)).round() as usize,
+            (screen.height() * 1.5 * dock_motion_density(1.5)).round() as usize,
+        ];
+
+        // 1. A clean first frame produces the motion-density capture.
+        let (id0, sz0) = step(1.000, false);
+        assert!(id0.is_some());
+        assert_eq!(sz0, Some(motion_size));
+
+        // 2. A changed frame whose capture fails keeps the previous texture on
+        // screen instead of returning None (which would flatten the dock), and
+        // records the attempted snapshot.
+        let (id1, sz1) = step(1.016, true);
+        assert_eq!(id1, id0);
+        assert_eq!(sz1, Some(motion_size));
+        let state = ctx
+            .data(|data| data.get_temp::<DockState>(dock_state_id()))
+            .expect("state should be written back after a failed capture");
+        assert!(!state.full_quality);
+        let stable_after_failure = state.stable_frames;
+
+        // 3. The identical frame takes the unchanged path: it does not retry
+        // the motion capture at full speed, and progress is counted.
+        let (id2, sz2) = step(1.032, true);
+        assert_eq!(id2, id0);
+        assert_eq!(sz2, Some(motion_size));
+        let state = ctx
+            .data(|data| data.get_temp::<DockState>(dock_state_id()))
+            .unwrap();
+        assert_eq!(state.stable_frames, stable_after_failure + 1);
+
+        // 4. Supplying the missing CPU image lets the settle/refine path
+        // recover full quality without any content change.
+        remember_image(
+            missing,
+            ColorImage::filled([2, 2], Color32::from_rgb(200, 120, 80)),
+        );
+        let mut refined = None;
+        let mut time = 1.048;
+        for _ in 0..200 {
+            let (id, size) = step(time, true);
+            if size == Some(full_size) {
+                refined = Some(id);
+                break;
+            }
+            time += 0.016;
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let refined = refined.expect("the background refine should recover full quality");
+        assert!(refined.is_some());
+        assert_ne!(refined, id0);
     }
 }

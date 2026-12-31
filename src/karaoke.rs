@@ -962,14 +962,16 @@ pub(crate) struct Emphasis {
     strength: f32,
 }
 
-// Apple Music's word-level emphasis: a syllable has to outlast a beat and
-// still be short enough to read as one word. The longer it lasts, the stronger
-// the glow, capped at the point where it no longer needs to grow.
+// Apple Music's word-level emphasis: every timed syllable glows while it is
+// being sung, and a held note glows stronger than a quick one. Requiring a
+// syllable to outlast a beat made the effect vanish for most of a song; only
+// a word without a known end stays flat, because it has no span to follow.
 fn emphasis_factor(duration: f32, chars: f32, known: bool) -> f32 {
-    if !known || chars <= 0. || chars > 7. || !duration.is_finite() {
+    if !known || chars <= 0. || !duration.is_finite() || duration <= 0. {
         return 0.;
     }
-    (duration - 1.).clamp(0., 1.)
+    let held = ((duration - 0.18) / 0.82).clamp(0., 1.);
+    EMPHASIS_FLOOR + (1. - EMPHASIS_FLOOR) * held
 }
 
 fn faded(span: Emphasis, amount: f32) -> Option<Emphasis> {
@@ -982,6 +984,7 @@ fn faded(span: Emphasis, amount: f32) -> Option<Emphasis> {
 // off-screen blur. Weights are deliberately small; overlap near the outline
 // builds the soft bloom while the center glyphs stay crisp and untouched.
 const EMPHASIS_SCALE: f32 = 0.07;
+const EMPHASIS_FLOOR: f32 = 0.55;
 const EMPHASIS_HALO_INNER: f32 = 0.06;
 const EMPHASIS_HALO_OUTER: f32 = 0.025;
 const HALO_DIRECTIONS: [(f32, f32); 8] = [
@@ -1014,10 +1017,10 @@ pub(crate) struct Sweep {
     // Independent of sung character count, so the accent can settle during
     // an explicit rest without illuminating the next word.
     lift: f32,
-    // The word being sung when it has a real, long enough duration, and the
-    // previous word while its glow fades. Neither is part of the sweep clock.
+    // The word being sung when its end is known. The glow fades to zero inside
+    // the word, so the next syllable starts from the same zero and the light
+    // never steps back to an earlier word. Not part of the sweep clock.
     emphasis: Option<Emphasis>,
-    release: Option<Emphasis>,
 }
 
 impl Sweep {
@@ -1035,7 +1038,6 @@ impl Sweep {
 pub(crate) fn sweep_at(line: &Line, position: f32, next: f32) -> Sweep {
     let mut count = 0.0;
     let mut tail = 0.;
-    let mut previous: Option<Emphasis> = None;
     let line_end = declared_line_end(line);
     // A new vocal may start before this one finishes. Keep the explicitly
     // timed tail, but never stretch an untimed syllable over another line.
@@ -1070,7 +1072,14 @@ pub(crate) fn sweep_at(line: &Line, position: f32, next: f32) -> Sweep {
             .min(boundary);
         if position < end {
             let duration = end - *start;
-            let attack = smooth((position - start) / 0.09);
+            // Merged word timing may place the first syllable up to a beat
+            // before its line's timestamp. Its glow still rises from zero when
+            // the line becomes active, so it never flashes already lit.
+            let onset = (*start).max(line.time);
+            let attack = smooth((position - onset) / 0.09);
+            // Finish the glow inside its own word so the handover to the next
+            // syllable starts from the same zero, never from a leftover.
+            let release = smooth((end - position) / 0.12);
             let sustain = smooth((duration - 0.55) / 0.65);
             let held = 0.78 + 0.22 * sustain;
             let factor = emphasis_factor(duration, len, known.is_some());
@@ -1078,7 +1087,7 @@ pub(crate) fn sweep_at(line: &Line, position: f32, next: f32) -> Sweep {
                 Emphasis {
                     start: count as usize,
                     end: (count + len) as usize,
-                    strength: factor * attack * held,
+                    strength: factor * attack * release,
                 },
                 1.,
             );
@@ -1087,17 +1096,8 @@ pub(crate) fn sweep_at(line: &Line, position: f32, next: f32) -> Sweep {
                 moving: true,
                 lift: (tail + attack * (1. - tail)) * held,
                 emphasis,
-                release: previous.and_then(|span| faded(span, tail)),
             };
         }
-        let duration = end - *start;
-        let sustain = smooth((duration - 0.55) / 0.65);
-        let factor = emphasis_factor(duration, len, known.is_some());
-        previous = (factor > 0.).then_some(Emphasis {
-            start: count as usize,
-            end: (count + len) as usize,
-            strength: factor * (0.78 + 0.22 * sustain),
-        });
         count += len;
         tail = 1. - smooth((position - end) / 0.13);
     }
@@ -1106,7 +1106,6 @@ pub(crate) fn sweep_at(line: &Line, position: f32, next: f32) -> Sweep {
         moving: false,
         lift: tail,
         emphasis: None,
-        release: previous.and_then(|span| faded(span, tail)),
     }
 }
 
@@ -1135,9 +1134,9 @@ fn draw_line(painter: &Painter, origin: Pos2, mut galley: Arc<Galley>, style: Li
     // Emphasis follows the vocal position, so a paused word keeps its static
     // highlight. Reduced motion removes both the halo and the scale.
     let active = if reduced {
-        [None, None]
+        None
     } else {
-        cursor.map_or([None, None], |s| [s.emphasis, s.release])
+        cursor.and_then(|s| s.emphasis)
     };
     let mut cursor = cursor.map(|s| s.display_chars(reduced));
     let clip = painter.clip_rect();
@@ -1220,60 +1219,48 @@ fn draw_line(painter: &Painter, origin: Pos2, mut galley: Arc<Galley>, style: Li
         // epaint emits four vertices per visible glyph. Translate the whole
         // quad together and vary only luminance across the leading edge.
         let glyphs = row.visuals.glyph_vertex_range.clone();
-        let mut mask: Vec<u8> = Vec::new();
-        if let Some(base) = row_start {
+        let mut mask: Vec<bool> = Vec::new();
+        if let (Some(base), Some(span)) = (row_start, active) {
             let row_end = base + row.glyphs.len();
-            if active
-                .iter()
-                .flatten()
-                .any(|span| span.end > base && span.start < row_end)
-            {
+            if span.end > base && span.start < row_end {
                 mask.reserve(row.glyphs.len());
                 for (index, glyph) in row.glyphs.iter().enumerate() {
                     if glyph.uv_rect.is_nothing() {
                         continue;
                     }
-                    let mut bits = 0u8;
-                    for (bit, span) in active.iter().enumerate() {
-                        if let Some(span) = span
-                            && base + index >= span.start
-                            && base + index < span.end
-                        {
-                            bits |= 1 << bit;
-                        }
-                    }
-                    mask.push(bits);
+                    mask.push(base + index >= span.start && base + index < span.end);
                 }
             }
         }
         // Measure each emphasized word before touching its vertices, then
         // grow the whole word around its center so the tracking stays intact.
-        let mut pivots: [Option<(f32, f32, f32)>; 2] = [None, None];
-        if !mask.is_empty() {
+        let mut pivot: Option<(f32, f32, f32)> = None;
+        if !mask.is_empty()
+            && let Some(span) = active
+        {
             let quads = row.visuals.mesh.vertices[glyphs.clone()].as_chunks::<4>().0;
-            for (bit, span) in active.iter().enumerate() {
-                let Some(span) = span else {
+            let mut bounds = Rect::NOTHING;
+            let mut seen = false;
+            for (index, &lit) in mask.iter().enumerate() {
+                if !lit {
+                    continue;
+                }
+                let Some(quad) = quads.get(index) else {
                     continue;
                 };
-                let mut bounds = Rect::NOTHING;
-                let mut seen = false;
-                for (index, &bits) in mask.iter().enumerate() {
-                    if bits & (1 << bit) == 0 {
-                        continue;
-                    }
-                    let Some(quad) = quads.get(index) else {
-                        continue;
-                    };
-                    for vertex in quad {
-                        bounds.extend_with(vertex.pos);
-                    }
-                    seen = true;
+                for vertex in &*quad {
+                    bounds.extend_with(vertex.pos);
                 }
-                if seen {
-                    let strength = span.strength.clamp(0., 1.);
-                    let center = bounds.center();
-                    pivots[bit] = Some((1. + EMPHASIS_SCALE * strength, center.x, center.y));
-                }
+                seen = true;
+            }
+            if seen {
+                let strength = span.strength.clamp(0., 1.);
+                let center = bounds.center();
+                // A long word is wide enough that 7% would push it into its
+                // neighbours; cap the spread at about 2.7 pt on each side.
+                let reach = (row.height() * 0.075).max(1.5);
+                let grow = (EMPHASIS_SCALE * strength).min(reach / (bounds.width() * 0.5).max(1.));
+                pivot = Some((1. + grow, center.x, center.y));
             }
         }
         for (quad_index, quad) in row.visuals.mesh.vertices[glyphs]
@@ -1282,7 +1269,7 @@ fn draw_line(painter: &Painter, origin: Pos2, mut galley: Arc<Galley>, style: Li
             .iter_mut()
             .enumerate()
         {
-            let bits = mask.get(quad_index).copied().unwrap_or(0);
+            let lit = mask.get(quad_index).copied().unwrap_or(false);
             let center = (quad[0].pos.x + quad[1].pos.x) * 0.5;
             let dy = if let Some(x) = sweep
                 && lift > 0.
@@ -1294,16 +1281,9 @@ fn draw_line(painter: &Painter, origin: Pos2, mut galley: Arc<Galley>, style: Li
                 0.
             };
             for vertex in quad {
-                if bits != 0 {
-                    for (bit, pivot) in pivots.iter().enumerate() {
-                        if bits & (1 << bit) == 0 {
-                            continue;
-                        }
-                        if let Some((grow, cx, cy)) = pivot {
-                            vertex.pos.x = cx + (vertex.pos.x - cx) * grow;
-                            vertex.pos.y = cy + (vertex.pos.y - cy) * grow;
-                        }
-                    }
+                if lit && let Some((grow, cx, cy)) = pivot {
+                    vertex.pos.x = cx + (vertex.pos.x - cx) * grow;
+                    vertex.pos.y = cy + (vertex.pos.y - cy) * grow;
                 }
                 vertex.pos.y -= dy;
                 let screen_y = y + vertex.pos.y;
@@ -1329,22 +1309,19 @@ fn draw_line(painter: &Painter, origin: Pos2, mut galley: Arc<Galley>, style: Li
     // emphasized word's quads are copied, never the whole phrase.
     if !reduced
         && alpha > 0.001
-        && let Some(base) = glyph_base
+        && let (Some(base), Some(span)) = (glyph_base, active)
+        && let Some(halo) = emphasis_halo(
+            &galley,
+            base,
+            span,
+            glow_radius,
+            alpha,
+            snapped.y,
+            clip,
+            fade,
+        )
     {
-        for span in active.iter().flatten() {
-            if let Some(halo) = emphasis_halo(
-                &galley,
-                base,
-                *span,
-                glow_radius,
-                alpha,
-                snapped.y,
-                clip,
-                fade,
-            ) {
-                painter.galley(snapped.to_pos2(), halo, Color32::WHITE);
-            }
-        }
+        painter.galley(snapped.to_pos2(), halo, Color32::WHITE);
     }
 
     // A 3×3 binomial kernel. Pack equal-weight samples into three shapes
@@ -1724,14 +1701,14 @@ mod tests {
     }
 
     #[test]
-    fn emphasis_scales_with_a_long_syllable_and_ignores_short_or_large_ones() {
-        assert_eq!(emphasis_factor(0.9, 4., true), 0.);
-        assert_eq!(emphasis_factor(1.0, 4., true), 0.);
-        assert!((emphasis_factor(1.3, 4., true) - 0.3).abs() < 1e-6);
+    fn emphasis_glows_for_every_known_syllable_and_stronger_when_held() {
+        assert_eq!(emphasis_factor(0.9, 4., false), 0.);
+        assert_eq!(emphasis_factor(0., 4., true), 0.);
+        assert_eq!(emphasis_factor(0.9, 0., true), 0.);
+        assert!((emphasis_factor(0.1, 4., true) - EMPHASIS_FLOOR).abs() < 1e-6);
+        assert!((emphasis_factor(1.0, 4., true) - 1.).abs() < 1e-6);
         assert_eq!(emphasis_factor(2.5, 4., true), 1.);
-        assert_eq!(emphasis_factor(2.5, 7., true), 1.);
-        assert_eq!(emphasis_factor(2.5, 8., true), 0.);
-        assert_eq!(emphasis_factor(2.5, 4., false), 0.);
+        assert_eq!(emphasis_factor(2.5, 8., true), 1.);
 
         let strength = |duration: f32| {
             let phrase = timed(&[("Hold", 1., 1. + duration)]);
@@ -1740,36 +1717,23 @@ mod tests {
             assert!(sweep.moving);
             sweep.emphasis.map(|span| span.strength)
         };
-        assert_eq!(strength(0.8), None);
-        assert_eq!(strength(1.0), None);
+        // A quick syllable still lights up, just softer than a long note.
         let (a, b, c) = (
-            strength(1.2).unwrap(),
-            strength(1.5).unwrap(),
+            strength(0.3).unwrap(),
+            strength(0.8).unwrap(),
             strength(2.2).unwrap(),
         );
         assert!(0. < a && a < b && b < c);
-        assert!((a - 0.2).abs() < 1e-3);
-        assert!((b - 0.5).abs() < 1e-3);
+        assert!(a > EMPHASIS_FLOOR && b > a);
         assert!((c - 1.).abs() < 1e-3);
         assert!((strength(3.5).unwrap() - 1.).abs() < 1e-3);
-    }
 
-    #[test]
-    fn emphasis_requires_a_known_duration_one_second_and_at_most_seven_characters() {
-        let short = timed(&[("Slow", 1., 1.9)]);
-        let sweep = sweep_at(&short, 1.4, 99.);
-        assert!(sweep.moving && sweep.lift > 0.);
-        assert!(sweep.emphasis.is_none() && sweep.release.is_none());
-
-        let cjk = timed(&[("星", 1., 1.9)]);
-        assert!(sweep_at(&cjk, 1.4, 99.).emphasis.is_none());
-
-        let wide = timed(&[("Wonderfu", 1., 3.)]);
-        assert!(sweep_at(&wide, 2., 99.).emphasis.is_none());
-        let seven = timed(&[("Sevens!", 1., 3.)]);
-        let span = sweep_at(&seven, 2., 99.).emphasis.unwrap();
-        assert_eq!((span.start, span.end), (0, 7));
-        assert!((span.strength - 1.).abs() < 1e-3);
+        let cjk = timed(&[("星", 1., 1.4)]);
+        let span = sweep_at(&cjk, 1.2, 99.).emphasis.unwrap();
+        assert_eq!((span.start, span.end), (0, 1));
+        let wide = timed(&[("Wonderful", 1., 3.)]);
+        let span = sweep_at(&wide, 2., 99.).emphasis.unwrap();
+        assert_eq!((span.start, span.end), (0, 9));
 
         let mut untimed = line(1., "Hold");
         untimed.words = vec![(1., "Hold".into())];
@@ -1782,7 +1746,7 @@ mod tests {
     fn emphasis_halo_only_covers_the_current_word_and_follows_consecutive_words() {
         let phrase = timed(&[("Hold ", 1., 2.4), ("On", 2.4, 4.0)]);
         let before = sweep_at(&phrase, 0.5, 99.);
-        assert!(before.emphasis.is_none() && before.release.is_none());
+        assert!(before.emphasis.is_none());
         assert_eq!(emphasis_shapes(&phrase, 0.5, false, 0.).0.len(), 1);
 
         let (shapes, baseline) = emphasis_shapes(&phrase, 1.3, false, 0.);
@@ -1811,70 +1775,87 @@ mod tests {
         assert!(halo.mesh_bounds.max.x > word_max);
         assert!(halo.mesh_bounds.max.x < on_x);
 
-        // At the handover both words are lit: the new one attacks while the
-        // old one is still releasing.
+        // The halo moves to the next syllable as soon as it starts, and the
+        // finished word never stays lit behind it.
         let (shapes, _) = emphasis_shapes(&phrase, 2.5, false, 0.);
-        assert_eq!(shapes.len(), 3);
-        let mut halos = shapes[..2]
-            .iter()
-            .map(|shape| {
-                assert_eq!(shape.galley.rows.len(), 16);
-                shape.galley.num_vertices
-            })
-            .collect::<Vec<_>>();
-        halos.sort_unstable();
-        assert_eq!(halos, vec![2 * 4 * 16, 4 * 4 * 16]);
-
-        let (shapes, _) = emphasis_shapes(&phrase, 2.7, false, 0.);
         assert_eq!(shapes.len(), 2);
-        let halo = &shapes[0].galley;
-        assert_eq!(halo.num_vertices, 2 * 4 * 16);
+        assert_eq!(shapes[0].galley.rows.len(), 16);
+        assert_eq!(shapes[0].galley.num_vertices, 2 * 4 * 16);
         let (_, first_max) = word_span_x(&main.rows[0], 0, 5);
         let first_max = first_max + main.rows[0].pos.x;
-        assert!(halo.mesh_bounds.min.x > first_max);
+        assert!(shapes[0].galley.mesh_bounds.min.x > first_max);
 
-        // A long word followed by a short one only keeps the old release.
-        let short_next = timed(&[("Hold ", 1., 2.4), ("Go", 2.4, 3.0)]);
-        let swap = sweep_at(&short_next, 2.5, 99.);
-        assert!(swap.emphasis.is_none());
-        assert!(swap.release.is_some());
-        let (shapes, _) = emphasis_shapes(&short_next, 2.5, false, 0.);
-        assert_eq!(shapes.len(), 2);
-        assert_eq!(shapes[0].galley.num_vertices, 4 * 4 * 16);
-        for at in [2.7, 3.2, 4.0] {
-            let sweep = sweep_at(&short_next, at, 99.);
-            assert!(sweep.emphasis.is_none() && sweep.release.is_none());
-            assert_eq!(emphasis_shapes(&short_next, at, false, 0.).0.len(), 1);
+        // The rest of "On" keeps its own halo, and once the line is finished
+        // nothing glows at all.
+        for at in [2.7, 3.2] {
+            assert!(sweep_at(&phrase, at, 99.).emphasis.is_some());
+            assert_eq!(emphasis_shapes(&phrase, at, false, 0.).0.len(), 2);
+        }
+        for at in [4.1, 5.0] {
+            assert!(sweep_at(&phrase, at, 99.).emphasis.is_none());
+            assert_eq!(emphasis_shapes(&phrase, at, false, 0.).0.len(), 1);
         }
     }
 
     #[test]
-    fn emphasis_fades_after_a_word_without_a_jump() {
+    fn emphasis_release_finishes_inside_the_word_before_the_next_syllable() {
         let phrase = timed(&[("Hold ", 1., 2.5), ("Fast", 2.5, 4.7)]);
-        let before = sweep_at(&phrase, 2.499, 99.);
-        let span = before.emphasis.unwrap();
-        assert!((span.strength - 0.5).abs() < 1e-3);
-        let boundary = sweep_at(&phrase, 2.5, 99.);
-        assert!(boundary.emphasis.is_none());
-        let released = boundary.release.unwrap();
-        assert_eq!((released.start, released.end), (span.start, span.end));
-        assert!((released.strength - span.strength).abs() < 1e-3);
-
-        let mut last = released.strength;
-        for step in [0.01, 0.04, 0.07, 0.10, 0.12] {
-            let now = sweep_at(&phrase, 2.5 + step, 99.);
-            let tail = now.release.map_or(0., |release| release.strength);
-            assert!(tail < last && tail > 0.);
-            last = tail;
-            let current = now.emphasis.unwrap();
-            assert!((current.strength - smooth(step / 0.09)).abs() < 1e-3);
+        let at = |t| sweep_at(&phrase, t, 99.);
+        let span = at(2.4).emphasis.unwrap();
+        assert!(span.strength > 0.8 && span.strength < 1.);
+        let mut last = span.strength;
+        for t in [2.43, 2.46, 2.49] {
+            let now = at(t).emphasis.unwrap();
+            assert!(now.strength < last && now.strength > 0.);
+            last = now.strength;
         }
-        assert!(sweep_at(&phrase, 2.63, 99.).release.is_none());
-        assert!(sweep_at(&phrase, 3.5, 99.).emphasis.is_some());
+        // At the exact handover neither word glows, so the light never jumps
+        // back to the finished word when the next one starts quietly.
+        assert!(at(2.5).emphasis.is_none());
+        let mut previous = 0.;
+        for step in [0.01, 0.04, 0.07, 0.10, 0.12] {
+            let now = at(2.5 + step);
+            let current = now.emphasis.unwrap();
+            assert_eq!((current.start, current.end), (5, 9));
+            assert!((current.strength - smooth(step / 0.09)).abs() < 1e-3);
+            assert!(current.strength >= previous);
+            previous = current.strength;
+        }
+        assert!((previous - 1.).abs() < 1e-3);
+        assert!(at(3.5).emphasis.is_some());
     }
 
     #[test]
-    fn emphasis_scales_at_most_seven_percent_and_reduced_motion_disables_it() {
+    fn a_leading_syllable_glows_from_zero_when_its_line_becomes_active() {
+        // Merged word timing may place the first syllable up to 0.6 s before
+        // its line's own timestamp (the AMLL projection window). Selecting the
+        // line must not pop that syllable in already lit; the attack still
+        // starts from zero at the line boundary.
+        let mut phrase = line(3., "星河");
+        phrase.words = vec![(2.7, "星".into()), (3.4, "河".into())];
+        phrase.word_ends = vec![Some(3.2), Some(4.2)];
+        let at = |t| sweep_at(&phrase, t, 99.);
+        assert!(at(3.).emphasis.is_none());
+        let early = at(3.01).emphasis.unwrap();
+        assert_eq!((early.start, early.end), (0, 1));
+        assert!(early.strength > 0. && early.strength < 0.05);
+        let mut last = early.strength;
+        for step in [0.02, 0.04, 0.06] {
+            let now = at(3.0 + step).emphasis.unwrap();
+            assert!(now.strength > last, "the glow must keep rising");
+            last = now.strength;
+        }
+        assert!(last > 0.5, "the glow builds up within the syllable");
+        // A syllable whose timing agrees with the line is untouched.
+        let mut aligned = line(3., "Hold ");
+        aligned.words = vec![(3., "Hold ".into())];
+        aligned.word_ends = vec![Some(4.4)];
+        let peak = sweep_at(&aligned, 3.5, 99.).emphasis.unwrap();
+        assert!((peak.strength - 1.).abs() < 1e-3);
+    }
+
+    #[test]
+    fn emphasis_grows_within_its_own_box_and_reduced_motion_disables_it() {
         let phrase = timed(&[("Hold ", 1., 3.)]);
         let (shapes, baseline) = emphasis_shapes(&phrase, 2., false, 0.);
         assert_eq!(shapes.len(), 2);
@@ -1884,7 +1865,10 @@ mod tests {
         let (base_min, base_max) = row_span_x(&baseline.rows[0]);
         let (min, max) = row_span_x(&main.rows[0]);
         let grow = (max - min) / (base_max - base_min);
-        assert!((grow - 1.07).abs() < 0.002, "grew {grow}");
+        let reach = (baseline.rows[0].height() * 0.075).max(1.5);
+        let capped = (EMPHASIS_SCALE).min(reach / ((base_max - base_min) * 0.5).max(1.));
+        assert!((grow - (1. + capped)).abs() < 0.002, "grew {grow}");
+        assert!(grow <= 1.07 + 0.002);
         assert!((main.rows[0].pos.x - baseline.rows[0].pos.x).abs() < 0.001);
 
         let (flat, baseline) = emphasis_shapes(&phrase, 2., true, 0.);
@@ -1893,10 +1877,10 @@ mod tests {
         let (base_min, base_max) = row_span_x(&baseline.rows[0]);
         assert!((min - base_min).abs() < 0.001 && (max - base_max).abs() < 0.001);
 
-        let weaker = timed(&[("Hold ", 1., 2.4)]);
-        let strength = sweep_at(&weaker, 1.3, 99.).emphasis.unwrap().strength;
-        assert!((strength - 0.4).abs() < 1e-3);
-        let (shapes, baseline) = emphasis_shapes(&weaker, 1.3, false, 0.);
+        let weaker = timed(&[("Hold ", 1., 1.8)]);
+        let strength = sweep_at(&weaker, 1.4, 99.).emphasis.unwrap().strength;
+        assert!(strength > EMPHASIS_FLOOR && strength < 1.);
+        let (shapes, baseline) = emphasis_shapes(&weaker, 1.4, false, 0.);
         let (base_min, base_max) = row_span_x(&baseline.rows[0]);
         let (min, max) = row_span_x(&shapes.last().unwrap().galley.rows[0]);
         let grow = (max - min) / (base_max - base_min);
@@ -1904,6 +1888,18 @@ mod tests {
             (grow - (1. + EMPHASIS_SCALE * strength)).abs() < 0.002,
             "grew {grow} at strength {strength}"
         );
+
+        // A word much wider than the row height is capped instead of
+        // spreading into its neighbours.
+        let long = timed(&[("UnbreakableWord", 1., 3.)]);
+        let (shapes, baseline) = emphasis_shapes(&long, 2., false, 0.);
+        let (base_min, base_max) = row_span_x(&baseline.rows[0]);
+        let (min, max) = row_span_x(&shapes.last().unwrap().galley.rows[0]);
+        let grow = (max - min) / (base_max - base_min);
+        let reach = (baseline.rows[0].height() * 0.075).max(1.5);
+        let capped = reach / ((base_max - base_min) * 0.5).max(1.);
+        assert!(grow < 1.07, "long word grew {grow}");
+        assert!((grow - (1. + capped)).abs() < 0.002);
     }
 
     fn drawn_text(blur: f32, reduced: bool) -> Vec<egui::epaint::TextShape> {

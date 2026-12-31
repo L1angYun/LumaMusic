@@ -8,6 +8,13 @@ pub(super) struct Delivery {
     pub(super) source: &'static str,
 }
 
+struct Held {
+    rows: Vec<Line>,
+    source: &'static str,
+    from: f32,
+    until: f32,
+}
+
 pub(super) fn has_words(rows: &[Line]) -> bool {
     rows.iter().any(word_timing::timed)
 }
@@ -101,6 +108,7 @@ pub(super) struct State {
     automatic: Option<Lookup>,
     interrupted: bool,
     manual: bool,
+    held: Option<Held>,
     pub(super) pending: Option<word_timing::Job>,
     pub(super) undo: Option<Vec<Line>>,
     kind: &'static str,
@@ -169,7 +177,7 @@ impl State {
         self.automatic = Some(job);
         (stop, tx)
     }
-    pub(super) fn take_automatic(&mut self) -> Option<Vec<Line>> {
+    pub(super) fn take_automatic(&mut self) -> Option<Delivery> {
         let mut latest = None;
         let job = self.automatic.as_ref()?;
         loop {
@@ -182,9 +190,34 @@ impl State {
                 }
             }
         }
-        let delivered = latest?;
-        self.describe(&delivered.rows, delivered.source);
-        Some(delivered.rows)
+        latest
+    }
+    /// Keep a richer delivery aside so it can be applied at a line boundary.
+    pub(super) fn hold(&mut self, rows: Vec<Line>, source: &'static str, from: f32, until: f32) {
+        self.held = Some(Held {
+            rows,
+            source,
+            from,
+            until,
+        });
+    }
+    pub(super) fn take_held(&mut self, position: f32) -> Option<Vec<Line>> {
+        let ready = self
+            .held
+            .as_ref()
+            .is_some_and(|held| position < held.from || position >= held.until);
+        if !ready {
+            return None;
+        }
+        let held = self.held.take()?;
+        self.describe(&held.rows, held.source);
+        Some(held.rows)
+    }
+    pub(super) fn adopt(&mut self, rows: &[Line], source: &'static str) {
+        self.describe(rows, source);
+    }
+    pub(super) fn clear_held(&mut self) {
+        self.held = None;
     }
     fn describe(&mut self, rows: &[Line], source: &'static str) {
         self.source = source;
@@ -351,5 +384,22 @@ mod tests {
         assert!(state.manual && state.undo.is_none());
         assert_eq!(state.label(), "逐字 · 所选文件");
         assert_eq!(state.action(), None);
+    }
+    #[test]
+    fn held_words_wait_for_their_line_boundary_or_a_seek() {
+        let mut state = State::default();
+        state.set(&[row("样本", 2.)], "本地", false);
+        state.hold(vec![timed()], "本地 · QQ 音乐逐字", 2.5, 5.);
+        assert!(state.take_held(3.).is_none());
+        assert_eq!(state.label(), "逐行 · 本地");
+        assert!(state.take_held(5.).is_some());
+        assert_eq!(state.label(), "本地 · QQ 音乐逐字");
+        state.set(&[row("样本", 2.)], "本地", false);
+        state.hold(vec![timed()], "本地 · QQ 音乐逐字", 6., 9.);
+        assert!(state.take_held(1.).is_some());
+        state.set(&[row("样本", 2.)], "本地", false);
+        state.hold(vec![timed()], "本地 · QQ 音乐逐字", 6., 9.);
+        state.set(&[row("样本", 2.)], "QQ 音乐", false);
+        assert!(state.take_held(10.).is_none());
     }
 }

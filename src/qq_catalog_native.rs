@@ -69,6 +69,12 @@ pub(super) fn song(row: &Song) -> Option<QqSong> {
             return None;
         }
     }
+    let album_mid = crate::qq_cover::clean_album_mid(&row.album.mid);
+    let album_mid = if album_mid.is_empty() {
+        crate::qq_cover::clean_album_mid(&row.album.pmid)
+    } else {
+        album_mid
+    };
     Some(QqSong {
         title,
         artist,
@@ -78,6 +84,7 @@ pub(super) fn song(row: &Song) -> Option<QqSong> {
             .into(),
         mid: mid.into(),
         duration: row.interval as f32,
+        album_mid,
     })
 }
 

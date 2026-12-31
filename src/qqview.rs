@@ -779,7 +779,13 @@ impl QqView {
                 let content = rect(x, top, r.width(), r.bottom() - top);
                 if let Some(detail) = &mut self.detail {
                     self.feed.poll(ui.ctx());
-                    return match detail.show(ui, content, &self.feed, self.playing) {
+                    return match detail.show(
+                        ui,
+                        content,
+                        &self.feed,
+                        self.playing,
+                        &mut self.albums,
+                    ) {
                         Some(public_list::Event::Back) => {
                             self.detail = None;
                             ui.ctx().request_repaint();
@@ -793,9 +799,21 @@ impl QqView {
                     if current {
                         let (banner, feed) = hero_regions(content);
                         self.hero_rect = Some(banner);
-                        return phone::show(ui, feed, &mut self.phone, self.playing);
+                        return phone::show(
+                            ui,
+                            feed,
+                            &mut self.phone,
+                            self.playing,
+                            &mut self.albums,
+                        );
                     }
-                    return phone::show(ui, content, &mut self.phone, self.playing);
+                    return phone::show(
+                        ui,
+                        content,
+                        &mut self.phone,
+                        self.playing,
+                        &mut self.albums,
+                    );
                 }
                 if self.section == 3 {
                     if let Some((id, title)) = self.ranks.show(ui, content) {
@@ -805,7 +823,9 @@ impl QqView {
                     return None;
                 }
                 if self.section == 1 {
-                    return self.collection.show(ui, content, tracks, lists);
+                    return self
+                        .collection
+                        .show(ui, content, tracks, lists, &mut self.albums);
                 }
                 let bar = rect(
                     x,
@@ -950,7 +970,7 @@ impl QqView {
             } else {
                 &LocalMatch::Missing
             };
-            let cover = if index != 1 && row.width() >= 480. {
+            let cover = if index != 1 {
                 self.albums.show(ui.ctx(), &hits[i].album_mid)
             } else {
                 None
@@ -1342,6 +1362,7 @@ fn search_song(hit: &Hit) -> QqSong {
         title: hit.title.clone(),
         artist: hit.artist.clone(),
         album: hit.album.clone(),
+        album_mid: crate::qq_cover::clean_album_mid(&hit.album_mid),
         ..Default::default()
     }
 }
@@ -1461,7 +1482,7 @@ fn share_button(ui: &mut Ui, r: Rect, share: &Share) {
 
 enum ResultKind {
     /// Saved lists can explicitly prefer a matched file.
-    Song,
+    Song(Option<TextureId>),
     /// A catalog row plays the selected platform's version on the title.
     Catalog(Option<TextureId>, bool, Option<song_menu::Current>),
     Singer,
@@ -1490,7 +1511,7 @@ fn result_row(
     kind: ResultKind,
     songs: impl FnOnce() -> Vec<QqSong>,
 ) -> Option<Action> {
-    let song = matches!(kind, ResultKind::Song | ResultKind::Catalog(..));
+    let song = matches!(kind, ResultKind::Song(_) | ResultKind::Catalog(..));
     let ambiguous = matches!(kind, ResultKind::Catalog(_, true, _));
     let compact = r.width() < 480.;
     let metrics = RowMetrics::new(r, compact, RowTrailing::MenuOnly);
@@ -1518,6 +1539,7 @@ fn result_row(
     let primary_online = matches!(kind, ResultKind::Catalog(..)) && !item.mid.is_empty();
     let art = match kind {
         ResultKind::Catalog(cover, _, _) | ResultKind::Album(cover) => cover,
+        ResultKind::Song(cover) => cover,
         _ => None,
     };
     let right = if menu {
@@ -1596,7 +1618,7 @@ fn result_row(
     );
     let cover = metrics.cover(y);
     if let Some(art) = art {
-        home::cover_art(ui, cover, Some(art));
+        home::row_cover(ui, cover, art);
     } else {
         let hue = item.mid.bytes().fold(0usize, |a, b| a + b as usize) % 5;
         ui.painter().rect_filled(
@@ -1781,7 +1803,7 @@ fn result_row(
         let target = match kind {
             ResultKind::Singer => Share::Singer(item.mid.clone()),
             ResultKind::Album(_) => Share::Album(item.mid.clone()),
-            ResultKind::Song | ResultKind::Catalog(..) => {
+            ResultKind::Song(_) | ResultKind::Catalog(..) => {
                 return Some(online_song(item, index, songs));
             }
         };

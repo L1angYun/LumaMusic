@@ -69,6 +69,15 @@ impl AlbumMid {
     }
 }
 
+/// Keep only a validated album MID; everything else degrades to an empty
+/// string so rows show their neutral placeholder instead of requesting a
+/// malformed cover URL.
+pub(crate) fn clean_album_mid(value: &str) -> String {
+    AlbumMid::parse(value)
+        .map(|_| value.to_owned())
+        .unwrap_or_default()
+}
+
 fn album_url(mid: &str) -> Option<String> {
     Some(AlbumMid::parse(mid)?.url(800))
 }

@@ -165,6 +165,7 @@ mod tests {
             artist: "青瓦 / 小舟".into(),
             album: "纸屋".into(),
             duration: 203.,
+            album_mid: String::new(),
         }
     }
 

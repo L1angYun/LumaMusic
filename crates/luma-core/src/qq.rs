@@ -351,6 +351,10 @@ pub(crate) fn json_song(row: &Value) -> QqSong {
             get(SHARE_URLS).and_then(Value::as_str),
         ),
         duration: seconds,
+        album_mid: get(&["albummid", "album_mid", "albumMid", "pmid"])
+            .and_then(label)
+            .map(checked_mid)
+            .unwrap_or_default(),
     }
 }
 
@@ -496,6 +500,7 @@ fn table(text: &str, delimiter: u8) -> Result<Vec<QqSong>, String> {
     let versions: Vec<_> = VERSIONS.iter().filter_map(|&key| col(&[key])).collect();
     let artist = col(ARTISTS).ok_or("歌单表格缺少歌手列，无法准确匹配同名歌曲")?;
     let album = col(ALBUMS);
+    let album_mid = col(&["albummid", "albumMid", "album_mid", "pmid"]);
     let mid = col(MIDS);
     let share = col(SHARE_URLS);
     let millis = col(MILLIS);
@@ -526,6 +531,10 @@ fn table(text: &str, delimiter: u8) -> Result<Vec<QqSong>, String> {
                 duration: ms
                     .or_else(|| time.and_then(|i| row.get(i)))
                     .map(|s| duration(s, ms.is_some()))
+                    .unwrap_or_default(),
+                album_mid: album_mid
+                    .and_then(|i| row.get(i))
+                    .map(checked_mid)
                     .unwrap_or_default(),
             })
         })

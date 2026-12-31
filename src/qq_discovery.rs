@@ -217,7 +217,19 @@ fn song(row: &Value) -> Option<QqSong> {
         artist,
         album: name(&row["album"]).unwrap_or_default().to_owned(),
         duration,
+        album_mid: album_mid(row),
     })
+}
+
+fn album_mid(row: &Value) -> String {
+    let direct = ["album_mid", "albummid", "albumMid", "pmid"]
+        .iter()
+        .find_map(|key| text(&row[*key]));
+    let nested = row["album"].get("mid").and_then(text);
+    direct
+        .or(nested)
+        .map(crate::qq_cover::clean_album_mid)
+        .unwrap_or_default()
 }
 
 pub(crate) fn playlists() -> Result<Vec<Collection>, String> {

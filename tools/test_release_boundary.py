@@ -16,7 +16,7 @@ class ReleaseBoundaryTests(unittest.TestCase):
         for path in (*package.PUBLIC_FILES, *package.VISUAL_SOURCES, *package.QQ_SOURCES,
                      *package.INSTALLER_SOURCES,
                      "src/session.rs", "crates/luma-core/src/lib.rs", "docs/verification-05.md",
-                     "src/background.rs", "src/lyric_layer.rs", "docs/verification-08.md", "docs/verification-09.md", "docs/verification-10.md",
+                     "src/background.rs", "src/lyric_layer.rs", "docs/verification-08.md", "docs/verification-09.md", "docs/verification-10.md", "docs/verification-11.md",
                      "build.rs", "DESIGN.md", "resources/luma.ico", "resources/luma-1024.png"):
             package.check_source_path(package.ROOT, path)
         for path in package.INSTALLER_SOURCES:
@@ -96,7 +96,7 @@ class ReleaseBoundaryTests(unittest.TestCase):
                 notices.generate(source_files=files)
 
     @staticmethod
-    def installer_payload(version="0.9.1", manifest=None):
+    def installer_payload(version="0.9.2", manifest=None):
         files = {"LumaMusic.exe": b"MZapp", "Uninstall.exe": b"MZuninstall",
                  "README.md": b"readme", "LICENSE": b"license",
                  "THIRD_PARTY_NOTICES.txt": b"notices"}

@@ -261,6 +261,7 @@ impl Collection {
         r: Rect,
         tracks: &[Track],
         lists: &[QqList],
+        albums: &mut crate::qq_feed::Albums,
     ) -> Option<Action> {
         if lists.is_empty() {
             let c = r.center();
@@ -615,19 +616,26 @@ impl Collection {
                 let server = self.server_row(list, i);
                 let action = binding_menu(ui, row, menu, entry, tracks, i, server);
                 let h = Hit {
-                    album_mid: String::new(),
+                    album_mid: s.album_mid.clone(),
                     numeric_id: None,
                     mid: s.mid.clone(),
                     title: s.title.clone(),
                     artist: s.artist.clone(),
                     album: s.album.clone(),
                 };
+                let cover = albums.show(ui.ctx(), &s.album_mid);
                 let forward = if let Some(server) = server {
                     server.show(ui, body, &h, i, &list.songs)
                 } else {
-                    result_row(ui, body, &h, i, entry.track(), ResultKind::Song, || {
-                        list.songs.clone()
-                    })
+                    result_row(
+                        ui,
+                        body,
+                        &h,
+                        i,
+                        entry.track(),
+                        ResultKind::Song(cover),
+                        || list.songs.clone(),
+                    )
                     .map(|a| match a {
                         Action::Play(_) => RowAction::Play(i),
                         other => RowAction::Forward(other),
@@ -1312,17 +1320,19 @@ mod tests {
         let lists = [list];
         let mut view = Collection::default();
         view.server_ready(&available("a"));
+        let mut albums = crate::qq_feed::Albums::default();
         for (occurrence, slot) in [(0, 0), (1, 2)] {
             let action = crate::qqview::tests::click_label("播放", occurrence, |ui, r| {
-                view.show(ui, r, &[], &lists)
+                view.show(ui, r, &[], &lists, &mut albums)
             });
             assert!(matches!(action, Action::OnlineSong { songs, slot: i }
                 if i == slot && songs == lists[0].songs));
         }
         view.server_ready(&Arc::default());
         view.pending_only = true;
-        let action =
-            crate::qqview::tests::click_label("播放", 0, |ui, r| view.show(ui, r, &[], &lists));
+        let action = crate::qqview::tests::click_label("播放", 0, |ui, r| {
+            view.show(ui, r, &[], &lists, &mut albums)
+        });
         assert_eq!(view.pending, [1, 2]);
         assert!(matches!(action, Action::OnlineSong { songs, slot: 2 } if songs == lists[0].songs));
     }
@@ -1343,6 +1353,7 @@ mod tests {
         assert!(list.set_binding(2, server("b")));
         view.server_ready(&available("a"));
         let lists = [QqList::default(), list];
+        let mut albums = crate::qq_feed::Albums::default();
         let mut render = |events| {
             let mut action = None;
             let out = ctx.run(
@@ -1353,9 +1364,13 @@ mod tests {
                 },
                 |ctx| {
                     CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
-                        if let Some(a) =
-                            view.show(ui, rect(196., 174., 658., 310.), &tracks, &lists)
-                        {
+                        if let Some(a) = view.show(
+                            ui,
+                            rect(196., 174., 658., 310.),
+                            &tracks,
+                            &lists,
+                            &mut albums,
+                        ) {
                             action = Some(a);
                         }
                     });
@@ -1443,6 +1458,7 @@ mod tests {
             lists[1].partial = partial;
             let mut view = Collection::default();
             view.select(selected);
+            let mut albums = crate::qq_feed::Albums::default();
             let mut render = |events| {
                 let mut action = None;
                 let out = ctx.run(
@@ -1453,9 +1469,13 @@ mod tests {
                     },
                     |ctx| {
                         CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
-                            if let Some(a) =
-                                view.show(ui, rect(196., 174., width, 310.), tracks, &lists)
-                            {
+                            if let Some(a) = view.show(
+                                ui,
+                                rect(196., 174., width, 310.),
+                                tracks,
+                                &lists,
+                                &mut albums,
+                            ) {
                                 action = Some(a);
                             }
                         });
@@ -1522,6 +1542,7 @@ mod tests {
             let mut view = Collection::default();
             let edit = view.bind(&list, 0, QqBinding::Disabled);
             apply(&mut list, edit);
+            let mut albums = crate::qq_feed::Albums::default();
             let mut render = |events| {
                 let mut action = None;
                 let out = ctx.run(
@@ -1537,6 +1558,7 @@ mod tests {
                                 rect(196., 174., width, 310.),
                                 &tracks,
                                 std::slice::from_ref(&list),
+                                &mut albums,
                             );
                         });
                     },
@@ -1593,6 +1615,7 @@ mod tests {
         let ctx = Context::default();
         crate::design::setup(&ctx);
         let mut view = Collection::default();
+        let mut albums = crate::qq_feed::Albums::default();
         let mut render = |events| {
             let mut action = None;
             let out = ctx.run(
@@ -1603,9 +1626,13 @@ mod tests {
                 },
                 |ctx| {
                     CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
-                        if let Some(a) =
-                            view.show(ui, rect(196., 174., 658., 310.), &tracks, &lists)
-                        {
+                        if let Some(a) = view.show(
+                            ui,
+                            rect(196., 174., 658., 310.),
+                            &tracks,
+                            &lists,
+                            &mut albums,
+                        ) {
                             action = Some(a);
                         }
                     });

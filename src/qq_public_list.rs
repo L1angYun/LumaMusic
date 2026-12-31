@@ -197,6 +197,7 @@ impl Detail {
         r: Rect,
         feed: &Feed,
         now: Option<song_menu::Current>,
+        albums: &mut crate::qq_feed::Albums,
     ) -> Option<Event> {
         let compact = r.height() < 400. || r.width() < 750.;
         let top = r.top();
@@ -343,7 +344,14 @@ impl Detail {
         ui.painter()
             .hline(body.x_range(), body.top(), Stroke::new(1_f32, pale(18)));
         if let Some(list) = list.filter(|list| !list.songs.is_empty()) {
-            let selected = song_rows(ui, body, list, std::mem::take(&mut self.reset_scroll), now);
+            let selected = song_rows(
+                ui,
+                body,
+                list,
+                std::mem::take(&mut self.reset_scroll),
+                now,
+                albums,
+            );
             if header_event.is_some() {
                 return header_event;
             }
@@ -418,6 +426,7 @@ fn song_rows(
     list: &QqList,
     reset: bool,
     now: Option<song_menu::Current>,
+    albums: &mut crate::qq_feed::Albums,
 ) -> Option<Action> {
     let mut slot = None;
     ui.scope_builder(
@@ -442,7 +451,8 @@ fn song_rows(
                     if i >= list.songs.len() {
                         continue;
                     }
-                    if let Some(action) = home::new_song(ui, row, i, &list.songs, now) {
+                    let cover = albums.show(ui.ctx(), &list.songs[i].album_mid);
+                    if let Some(action) = home::new_song(ui, row, i, &list.songs, now, cover) {
                         slot = Some(action);
                     }
                 }
@@ -470,6 +480,7 @@ mod tests {
             album: "首张".into(),
             mid: "A9".into(),
             duration: 175.,
+            album_mid: String::new(),
         };
         QqList::new(
             "重复曲目".into(),
