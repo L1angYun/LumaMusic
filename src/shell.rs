@@ -147,9 +147,16 @@ impl App {
     pub(super) fn desktop(&mut self, ui: &mut Ui, r: Rect) {
         let (sidebar, body) = desktop_regions(r);
         let h = sidebar.bottom();
+        let island = super::player::dock_island(r);
         let field = Rect::from_min_max(
-            pos2(r.left(), r.bottom() - DOCK_GLASS_FIELD),
-            r.right_bottom(),
+            pos2(
+                (island.left() - DOCK_GLASS_MARGIN).max(r.left()),
+                (r.bottom() - DOCK_GLASS_FIELD).max(r.top()),
+            ),
+            pos2(
+                (island.right() + DOCK_GLASS_MARGIN).min(r.right()),
+                r.bottom(),
+            ),
         );
         let has_background = self.background.is_some();
         // The queue overlay samples the background canvas, so its rectangle
@@ -172,7 +179,7 @@ impl App {
         let mut underlay: Vec<Shape> = Vec::new();
         if !has_background {
             underlay.push(Shape::Mesh(std::sync::Arc::new(
-                super::player::dock_ambient(field, super::player::dock_island(r), &self.palette),
+                super::player::dock_ambient(field, island, &self.palette),
             )));
         }
         source.record_with_underlay(ui, field, underlay, |ui| {
@@ -858,10 +865,11 @@ impl App {
         let hover = if self.reduced {
             0.
         } else {
-            ui.ctx().animate_bool_with_time(
+            ui.ctx().animate_bool_with_time_and_easing(
                 response.id,
                 response.hovered() || response.has_focus(),
-                0.2,
+                0.24,
+                |x| x * x * (3. - 2. * x),
             )
         };
         crate::vinyl::draw_disc(

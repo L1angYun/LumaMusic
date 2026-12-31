@@ -52,21 +52,37 @@ pub const DOCK_GLASS_IOR: f32 = 3.2;
 pub const DOCK_GLASS_TINT_STRENGTH: f32 = 0.38;
 pub const DOCK_GLASS_COLOR_MIX: f32 = 0.75;
 pub const DOCK_GLASS_ALPHA: f32 = 0.94;
-/// Software backdrop density for the dock, relative to the display. The
-/// frosted result is magnification tolerant, so shading at half density is
-/// visually equivalent while the CPU cost drops to a quarter.
-pub const DOCK_GLASS_DENSITY: f32 = 0.5;
-/// Seconds the dock keeps its cached glass capture between samples. The
-/// blurred result changes slowly, so refreshing more often only burns CPU.
+/// Software backdrop density for the dock when stationary, relative to the
+/// display. The frosted result is magnification tolerant, so shading at a
+/// reduced density is visually equivalent while the CPU cost drops with its
+/// square. Keeping refine captures short matters more than maximum sharpness
+/// because they run on the UI thread.
+pub const DOCK_GLASS_DENSITY: f32 = 0.28;
+/// Effective backdrop density (texels per logical point) while content behind
+/// the dock is moving. Keeps single-frame software glass within a few
+/// milliseconds across 1x–2x DPI while preserving Gaussian blur (`sigma > 0.5`)
+/// so the glass tracks scrolling every frame without stutter.
+pub const DOCK_GLASS_MOTION_DENSITY: f32 = 0.17;
+/// Seconds of unchanged backdrop content after the last motion frame before
+/// upgrading the dock back to `DOCK_GLASS_DENSITY`.
 pub const DOCK_GLASS_INTERVAL: f64 = 0.12;
-/// Seconds the dock holds its last glass capture after the page stops
-/// scrolling. A fresh capture runs once the scroll has settled.
+/// Consecutive unchanged frames required before upgrading from motion density
+/// back to full quality.
+pub const DOCK_GLASS_SETTLE_FRAMES: u8 = 2;
+/// Seconds the dock stays in motion-density mode after the last scroll event,
+/// and the duration panel glass holds its static capture during scrolling.
 pub const DOCK_GLASS_SCROLL_HOLD: f64 = 0.14;
-/// Seconds the dock holds its last capture after leaving the immersive page,
-/// so the desktop's return animation never waits on the software renderer.
+/// Seconds panel glass holds its static capture after leaving the immersive
+/// page so newly revealed cards do not compete with the return transition.
+/// The dock itself refreshes once at full quality on return.
 pub const DOCK_GLASS_RETURN_HOLD: f64 = 0.45;
-/// Height of the recorded page band behind the dock.
-pub const DOCK_GLASS_FIELD: f32 = 190.;
+/// Height of the recorded page band behind the dock (82pt island + 16pt bottom
+/// gap + 46pt upper halo for blur, bevel reflection and ambient glow).
+pub const DOCK_GLASS_FIELD: f32 = 144.;
+/// Horizontal halo recorded on each side of the dock island, clamped to the
+/// window bounds. Trims off-dock margins on wide displays without clipping
+/// edge blur, overspill or bevel reflections.
+pub const DOCK_GLASS_MARGIN: f32 = 48.;
 pub const DOCK_FALLBACK_EDGE_ALPHA: u8 = 19;
 /// Panel glass over the scrimmed canvas (settings cards, search fields). The
 /// backdrop behind these surfaces is only the dimmed picture, so a coarse

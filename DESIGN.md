@@ -99,11 +99,14 @@ glass:
   fallback-stroke: "rgba(255, 255, 255, 0.075)"
   shadow: "0 16px 96px rgba(0, 0, 0, 0.345)"
   shadow-dispersion: "1.8"
-  density: "0.5"
+  density: "0.28"
+  motion-density: "0.17"
+  settle-frames: "2"
   refresh-interval: "0.12s"
   scroll-hold: "0.14s"
   return-hold: "0.45s"
-  field: "190px"
+  field: "144px"
+  margin: "48px"
   panel:
     blur: "20px"
     edge-width: "52px"
@@ -207,7 +210,7 @@ Luma Music 是给电脑上听歌的人做的原生桌面播放器：启动后直
 
 视觉气质是"深夜听音室 + 一块被打亮的玻璃"：大面积是安静的墨黑与深灰，专辑封面和环境色是唯一被允许的热闹。层级主要靠亮度、表面和 1px 内沿高光建立，而不是阴影堆叠。玻璃只出现在真正的悬浮/浮层位置（底部 dock、队列、导航选中、搜索框、设置分组），而且要读起来像一种材料：透出并模糊真实背景，上亮下暗的细边，近身阴影。拿不到背景就退回同尺寸的实心表面，绝不让玻璃在别处变成一块灰色塑料板。
 
-交互要短、准、可预期：状态反馈约 120–140ms，面板出现和消失控制在 150–250ms，用快起慢收的非线性缓动，不做弹跳和整页入场秀。减少动态时去掉位移和缩放，只保留短淡变和结果。键盘每一步都看得见焦点；最小窗口、150% 缩放和最长的语言下都不能丢操作。
+交互要短、准、可预期：状态反馈约 120–140ms，面板出现和消失控制在 150–250ms，过渡用不带弹跳的非线性缓动（封面进入沉浸用两端缓的标准曲线 `cubic-bezier(0.4, 0, 0.2, 1)`，0.34s 进入 / 0.26s 退出），不做弹跳和整页入场秀。减少动态时去掉位移和缩放，只保留短淡变和结果。键盘每一步都看得见焦点；最小窗口、150% 缩放和最长的语言下都不能丢操作。
 
 **Key Characteristics:**
 - 深色单主题：墨黑底、三级文字、唯一星蓝强调，心红只给收藏。
@@ -345,6 +348,12 @@ Luma Music 是给电脑上听歌的人做的原生桌面播放器：启动后直
 - 分组间距 12、左右留白 16；分组标题区高 32（图标 18、标题 15 Medium），内容区圆角 18；行高 `clamp(floor((视口高−2×32−12−10)/8), 58, 68)`（按音频输出 2 行 + 外观与动态 6 行共 8 行取整）；分组内缩 16（宽 <740）或 20；行间分隔 1 物理像素白 alpha 23。
 - 设置控件列宽 `clamp(行宽×0.62, 386, 432)`；每行标题 15.5 Medium（中心上方 10px）、说明 13 `mist`（中心下方 11px）。
 
+### QQ 音乐页
+- 页标题 28 Bold 在 `top+20`；操作胶囊高 36 在 `top+1`，间距 8（音质 94、导入歌单 116、账号 148/170），均为暗色普通胶囊、不用主按钮亮底。
+- 分区标签复用设置页的分段玻璃滑轨 `GlassTabRow`（推荐/搜索/排行榜/本机歌单，宽 `min(页面宽, 384)`，高 38 或紧凑 36）；「每日推荐」「我的歌单」91×34 贴右并与滑轨垂直居中，仅在剩余空间 ≥192 时出现。
+- 推荐流与歌单详情按曲库排版：模块标题 20 Bold + 13 `mist` 说明同行内联，右侧「播放全部」106×34；歌曲行 38 封面、13 `quiet` 序号（悬停/播放中换成播放图标）、15 Medium 曲名、歌手/专辑分列（正文宽不足时两行堆叠）、13 时长右对齐、最右 ⋮ 菜单；悬停/激活/按下的底色与焦点环沿用曲库行。
+- 搜索框（高 42/46）与「搜索」主胶囊沿用玻璃搜索框样式；搜索结果的找歌词、云端收藏等额外操作行内保留。
+
 ### 最小窗口、长语言与缩放
 - 884×600 是布局下限。侧栏 174、搜索框 306、设置控件列 386 是三组最窄值；设计新页时按这些下限验证，任何依赖更宽窗口的布局都是缺陷。
 - 1366×768 在 150% 缩放下可用工作区约 911×512，低于最小高度 600。`src/main.rs` 启动时用 `fit_window` 把默认窗口（1230×790）与最小尺寸（884×600）钳制到主屏工作区（`SystemParametersInfoW(SPI_GETWORKAREA)` 除以 DPI 缩放，逻辑点）；侧栏 `SidebarLayout` 在侧栏高 <456pt 时压缩行高（最小 30）与品牌偏移（最小 84），使「新建歌单」仍落在导航与「设置」之间，不重叠。911×512 逻辑窗口实测：页头、标题栏按钮、dock、设置页与侧栏全部可见。
@@ -367,8 +376,8 @@ Luma Music 是给电脑上听歌的人做的原生桌面播放器：启动后直
 - **2 层 · 玻璃与封面**：底部 dock、队列、搜索框、导航选中、设置分组，以及封面。只有这一层允许出现模糊和明显阴影。
 
 ### 玻璃材质基线
-- **真实背景采样**：dock 必须从窗口底部 190px 的录制层采样真实背景（`LayerBackdrop` + `styled_material_with` + `texture_with_at_density`）；录制区自下而上是专辑环境光（`dock_ambient` 网格，按当前封面调色板生成整个底带的柔光，左右一致）→ 页面与侧栏内容。侧栏渐变只画到 `sidebar.height()`（比 dock 顶高 6px），dock 区域整条采样同一环境光，不再出现左半被不透明侧栏压暗、右半透出环境光的分裂。不得用纯色假透明或塑料渐变冒充玻璃。
-- **层次结构自下而上**：背景模糊 → 半透明染色 → 上亮下暗的双边描边 → 近身阴影 → 内容。dock 的 Miuix `GlassEffect` 参数由 `design.rs` 的 `DOCK_GLASS_*` / `DOCK_SHADOW_*` / `GLASS_TINT` token 提供：`blur.small 20`、`edge.width 118`、`edge.pow 2.2`、`edge.thickness 170`、`refract.ior 3.2`、`inner.tint` 为 `glass-tint`、`tint_strength 0.38`、`color_mix 0.75`、`alpha 0.94`；描边用 `EdgeStroke::middle(true)`；胶囊小控件（`glass::capsule`）的描边是 1px 白 alpha 78/255。dock 阴影：黑 alpha 88、偏移 (0, 16)、模糊 96、dispersion 1.8。采样失败时回退填充为 `dock_glass_fill()`（`rgba(30, 34, 45, 232)`）。软件采样以 `DOCK_GLASS_DENSITY 0.5` 半分辨率栅格化后上传，染色大面积混合用 8px 网格 `TintMap` 插值；上传纹理按节流复用：距上次采样不足 `DOCK_GLASS_INTERVAL 0.12s`、正在滚动（`DOCK_GLASS_SCROLL_HOLD 0.14s`）或刚从沉浸页返回（`DOCK_GLASS_RETURN_HOLD 0.45s`）时先复用旧纹理并安排到期重绘，页面停稳后再刷新一次。
+- **真实背景采样**：dock 从窗口底部 144px（`DOCK_GLASS_FIELD`）、左右各外扩 48px（`DOCK_GLASS_MARGIN`，裁剪到窗口）的录制层采样真实背景（`LayerBackdrop` + `styled_material_with` + `texture_with_at_density`）；录制区自下而上是专辑环境光（`dock_ambient` 网格，按当前封面调色板生成整个底带的柔光，左右一致）→ 页面与侧栏内容。侧栏渐变只画到 `sidebar.height()`（比 dock 顶高 6px），dock 区域整条采样同一环境光，不再出现左半被不透明侧栏压暗、右半透出环境光的分裂。不得用纯色假透明或塑料渐变冒充玻璃。
+- **层次结构自下而上**：背景模糊 → 半透明染色 → 上亮下暗的双边描边 → 近身阴影 → 内容。dock 的 Miuix `GlassEffect` 参数由 `design.rs` 的 `DOCK_GLASS_*` / `DOCK_SHADOW_*` / `GLASS_TINT` token 提供：`blur.small 20`、`edge.width 118`、`edge.pow 2.2`、`edge.thickness 170`、`refract.ior 3.2`、`inner.tint` 为 `glass-tint`、`tint_strength 0.38`、`color_mix 0.75`、`alpha 0.94`；描边用 `EdgeStroke::middle(true)`；胶囊小控件（`glass::capsule`）的描边是 1px 白 alpha 78/255。dock 阴影：黑 alpha 88、偏移 (0, 16)、模糊 96、dispersion 1.8。采样失败时回退填充为 `dock_glass_fill()`（`rgba(30, 34, 45, 232)`）。软件采样静止时以 `DOCK_GLASS_DENSITY 0.28` 栅格化后上传（UI 线程只做捕获，模糊/折射在 miuix `PendingGlass` 工作线程完成，回到 UI 线程才上传），染色大面积混合用 8px 网格 `TintMap` 插值；内容变化帧（滚动、平滑滚动、悬停、窗口缩放、切歌）不再冻结旧截帧，改用 `DOCK_GLASS_MOTION_DENSITY 0.17` 等效密度（每逻辑点纹素，按 `0.17 / ppp` 折算相对缩放；保持 `sigma > 0.5` 的高斯模糊）在 UI 线程逐帧重渲，单帧约 2 ms；录制形状静止达到 `DOCK_GLASS_INTERVAL 0.12s` 且连续 `DOCK_GLASS_SETTLE_FRAMES 2` 帧后，捕获一次全画质并交给工作线程精修，精修落地前保留运动画质纹理，落地后回到命中缓存（约 0.02 ms）。退出沉浸时 `pace_dock_glass` 调 `glass::request_dock_full_refresh` 并进入 `DOCK_GLASS_RETURN_HOLD 0.45s`：返回期间 dock 玻璃冻结在既有纹理（不重渲），让桌面交叉淡出首帧不再支付玻璃渲染；hold 结束后如内容已变则先出一帧运动画质，静止后按 settle 规则精修。面板与队列静态玻璃仍按 `DOCK_GLASS_SCROLL_HOLD 0.14s` / `DOCK_GLASS_RETURN_HOLD 0.45s` 节流。
 - **画布源与全应用真实玻璃（`glass::surface` / `glass::overlay`）**：`desktop()` 开头把「画布」录成 `LayerBackdrop`（有自定义背景时是背景图 + `background_scrim()`，否则是不透明 `BASE` 矩形）并 `publish_canvas`。开启自定义背景（`textured`）时，曲库搜索框、QQ 搜索框、设置分组卡片用 `glass::surface(ui, key, …)` 从画布采样真实 Miuix 软件玻璃：面板参数由 `PANEL_GLASS_*` token 提供（`blur 20`、`edge.width 52`、`edge.pow 2.6`、`edge.thickness 64`、`ior 2.4`、`tint_strength 0.55`、`color_mix 0.85`、`alpha 1.0`、`saturation 1.25`、clear 表面 `2.0`、`brightness 0.06`、`density 0.3`、`interval 0.25s`；clear 表面取 `GLASS_TINT` 并降 tint/alpha）。队列浮层用 `glass::overlay` 同样采画布（`QUEUE_GLASS_DENSITY 0.35` / `QUEUE_GLASS_INTERVAL 0.15s`）——不采页面录制，因为首页 hero 的旋转唱片 mesh 超过缓存预算且逐帧变化、hero 视觉本身是 GPU paint callback，软件栅格无法读取，采样页面会让纹理缓存每 0.12s 失效（每次约 55–65ms）。每个玻璃面按 key 缓存纹理：`now < hold` 或未到 interval 时用 `backdrop_texture` 重绘缓存纹理（`paint_cached`，屏幕空间 UV，要求 rect 未变）；本帧已有别的面渲染过则用旧纹理/轻量 mesh 并 `request_repaint`；缓存 miss 且录制不可采样时退回轻量 mesh。滚动、退出沉浸的 hold 由 `pace_dock_glass` 写入 `glass::set_hold` 共享。未开启自定义背景时（`textured=false`）全部退回原轻量 mesh 外观，保持不变。
 - **轻量前景玻璃（`glass::surface` 退路 / `glass::plane`）**：导航选中、沉浸页按钮、场景选择弹层（这些位置无软件画布可采）以及无自定义背景时的搜索框、设置分组用轻量 mesh：7 层斜面、左上主光 + 右下冷反光、112px 指针光晕，外阴影 `(24 + 12×normal.y)×(0.8 + 0.4×highlight)`。`highlight`（0–1）只影响受光，不改透明度；搜索框 0.28、设置分组 0.24、导航选中 0.28，减少动态时全部为 0。
 - **透明窗口里的浮岛**用 `glass::floating`：不画外阴影，否则圆角外的黑色投影会读成矩形边框。
@@ -463,7 +472,8 @@ Luma Music 是给电脑上听歌的人做的原生桌面播放器：启动后直
 
 ### Motion
 - **时长：** 状态反馈 100–140ms（导航悬停 0.12s、滑轨 0.14s）；表面/面板出现与消失 150–250ms；页面切换与加载到内容优先做好，不做逐段入场编排。
-- **曲线：** 快起慢收的非线性缓动（ease-out 系），不做弹跳；弹性只允许用于按压和拖拽反馈。
+- **曲线：** 不用线性位移；大位移用两端缓的标准曲线（`cubic-bezier(0.4, 0, 0.2, 1)`），短反馈用 smoothstep/缓出，不做弹跳；弹性只允许用于按压和拖拽反馈。
+- **封面进出沉浸：** 从被点击的封面（首页 hero 或 dock）起飞的封面 0.34s 标准缓动飞到目标位置，返回 0.26s；首页 hero 封面悬停左移 0.24s smoothstep。进入阶段场景单独覆盖整帧（不叠画桌面），退出阶段桌面留在场景下方交叉淡出，避免切回时闪现或丢背景。`Reveal::entering()/lifting()` 区分两段，动画从当前值反转。
 - **连续性：** 从屏幕上当前的值开始，随时能反向、被打断也不跳；比一个控件更大的变化要有离场、入场和连续尺寸。
 - **减少动态：** 见 States & Accessibility。
 

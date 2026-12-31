@@ -10,7 +10,7 @@ use miuix::glass_style::{GlassDefaults, GlassStyle};
 use std::hash::Hash;
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -60,6 +60,269 @@ pub(crate) fn set_hold(ctx: &Context, until: f64) {
 fn hold(ctx: &Context) -> f64 {
     ctx.data(|data| data.get_temp::<f64>(Id::new("luma.glass.hold")))
         .unwrap_or(0.)
+}
+
+#[derive(Clone, PartialEq)]
+struct DockSnapshot {
+    rect: Rect,
+    source_rect: Rect,
+    screen_rect: Rect,
+    density_bits: u32,
+    shapes: Arc<[egui::epaint::ClippedShape]>,
+}
+
+/// Adaptive dock-glass state stored in egui's temporary context data.
+///
+/// While content behind the dock is changing (scrolling, scrollbar drag,
+/// smooth-scroll momentum, animations or window resize), the dock renders
+/// every frame at [`crate::design::DOCK_GLASS_MOTION_DENSITY`]. Once the
+/// recorded shapes stay unchanged for both [`crate::design::DOCK_GLASS_INTERVAL`]
+/// (and any active scroll window) and [`crate::design::DOCK_GLASS_SETTLE_FRAMES`]
+/// consecutive frames, it captures one full-quality frame and filters the
+/// optics on a worker thread, so the refine never stalls a frame.
+#[derive(Clone, Default)]
+struct DockState {
+    full_quality: bool,
+    motion_until: f64,
+    last_change_at: f64,
+    stable_frames: u8,
+    prefer_full: bool,
+    generation: u64,
+    pending: Option<u64>,
+    snapshot: Option<DockSnapshot>,
+}
+
+fn dock_state_id() -> Id {
+    Id::new("luma.dock.glass.state")
+}
+
+fn dock_result_id(generation: u64) -> Id {
+    Id::new(("luma.dock.glass.result", generation))
+}
+
+/// Mark scroll motion active for the dock until `until` (egui time).
+/// Unlike panel glass, the dock never freezes on an old frame during scroll;
+/// it renders at motion density whenever recorded shapes change.
+pub(crate) fn note_dock_scroll(ctx: &Context, until: f64) {
+    ctx.data_mut(|data| {
+        let state = data.get_temp_mut_or_default::<DockState>(dock_state_id());
+        state.motion_until = state.motion_until.max(until);
+        state.prefer_full = false;
+    });
+}
+
+/// Ask the dock to refine to full quality as soon as its content is stable
+/// (used when returning from the immersive page). The refine runs on a worker
+/// thread, so it never blocks the frame that asks for it.
+pub(crate) fn request_dock_full_refresh(ctx: &Context) {
+    ctx.data_mut(|data| {
+        let state = data.get_temp_mut_or_default::<DockState>(dock_state_id());
+        state.prefer_full = true;
+        state.motion_until = 0.;
+    });
+}
+
+/// Relative scale factor passed to `texture_with_at_density` during motion so
+/// effective texels-per-logical-point stays bounded across 1x–2x+ DPI displays.
+pub(crate) fn dock_motion_density(pixels_per_point: f32) -> f32 {
+    let ppp = if pixels_per_point.is_finite() && pixels_per_point > 0. {
+        pixels_per_point.max(1.)
+    } else {
+        1.
+    };
+    (crate::design::DOCK_GLASS_MOTION_DENSITY / ppp).clamp(0.05, crate::design::DOCK_GLASS_DENSITY)
+}
+
+/// Render or reuse the dock's software liquid-glass backdrop.
+///
+/// Content changes keep up with a motion-density capture on the UI thread.
+/// Once the recorded shapes settle, a full-density capture is filtered on a
+/// worker thread and uploaded when it arrives; until then the motion texture
+/// stays on screen, so refining never costs a stalled frame.
+pub(crate) fn render_dock_backdrop(
+    ui: &Ui,
+    request: miuix::glass_effect::StyledGlassMaterialRequest,
+    source: &LayerBackdrop,
+    glass: &mut Option<TextureHandle>,
+    glass_at: &mut f64,
+) -> Option<TextureId> {
+    let ctx = ui.ctx();
+    let now = ctx.input(|i| i.time);
+    let hold_until = hold(ctx);
+    let state_id = dock_state_id();
+    let mut state = ctx
+        .data(|data| data.get_temp::<DockState>(state_id))
+        .unwrap_or_default();
+
+    if now < state.last_change_at {
+        state.last_change_at = now;
+    }
+    if now + 10. < state.motion_until {
+        state.motion_until = 0.;
+    }
+
+    // Returning from the immersive view: the desktop reappears underneath the
+    // crossfade. Keep the dock capture frozen for the return hold so the first
+    // desktop frames never pay for a glass render mid-transition; refine once
+    // the hold ends.
+    if state.prefer_full && glass.is_some() && now < hold_until {
+        ctx.request_repaint_after(Duration::from_secs_f64((hold_until - now).max(0.001)));
+        ctx.data_mut(|data| data.insert_temp(state_id, state));
+        return glass.as_ref().map(TextureHandle::id);
+    }
+
+    let (unchanged, next_snapshot) = source.sample(
+        ui,
+        request.request.rect,
+        &BackdropEffects::new(),
+        |sample| {
+            let density_bits = sample.pixels_per_point.to_bits();
+            let unchanged = state.snapshot.as_ref().is_some_and(|prev| {
+                prev.rect == sample.rect
+                    && prev.source_rect == sample.source_rect
+                    && prev.screen_rect == sample.screen_rect
+                    && prev.density_bits == density_bits
+                    && prev.shapes.as_ref() == sample.shapes
+            });
+            let next = (!unchanged).then(|| DockSnapshot {
+                rect: sample.rect,
+                source_rect: sample.source_rect,
+                screen_rect: sample.screen_rect,
+                density_bits,
+                shapes: Arc::from(sample.shapes),
+            });
+            Some((unchanged, next))
+        },
+    )?;
+
+    let has_texture = glass.is_some();
+
+    // Take a refinement that finished on its worker thread, but only while the
+    // recorded content still matches the frame the capture was taken from.
+    if let Some(generation) = state.pending {
+        let result_id = dock_result_id(generation);
+        let finished = ctx.data_mut(|data| {
+            data.get_temp_mut_or_default::<Option<Arc<ColorImage>>>(result_id)
+                .take()
+        });
+        if let Some(image) = finished {
+            state.pending = None;
+            if unchanged {
+                let image = Arc::try_unwrap(image).unwrap_or_else(|shared| (*shared).clone());
+                let handle =
+                    ctx.load_texture("miuix.glass.dock", image, egui::TextureOptions::LINEAR);
+                *glass = Some(handle);
+                *glass_at = now;
+                state.full_quality = true;
+                state.prefer_full = false;
+            }
+        }
+    }
+
+    if !unchanged {
+        state.last_change_at = now;
+        state.stable_frames = 0;
+        state.full_quality = false;
+        state.pending = None;
+        // The return-refine request only applies while the backdrop is still;
+        // once the page changes again it refines after the next settle instead
+        // of stacking a capture on the very next frame.
+        state.prefer_full = false;
+    } else if has_texture {
+        state.stable_frames = state.stable_frames.saturating_add(1);
+    }
+
+    // Stationary at full quality: reuse the uploaded capture untouched.
+    if state.full_quality && unchanged && glass.is_some() {
+        ctx.data_mut(|data| data.insert_temp(state_id, state));
+        return glass.as_ref().map(TextureHandle::id);
+    }
+
+    let scrolling = now < state.motion_until;
+    let settle_at = state
+        .motion_until
+        .max(state.last_change_at + crate::design::DOCK_GLASS_INTERVAL);
+
+    // New or changed content keeps up with a cheap motion-density capture.
+    if !has_texture || !unchanged {
+        let density = dock_motion_density(ui.pixels_per_point());
+        let prev_id = glass.as_ref().map(TextureHandle::id);
+        let images = OnceLock::new();
+        let id = request.texture_with_at_density(
+            ui,
+            source,
+            glass,
+            |id| {
+                images
+                    .get_or_init(backdrop_images)
+                    .get(&id)
+                    .map(|image| image.as_ref())
+            },
+            density,
+        )?;
+        if Some(id) != prev_id {
+            *glass_at = now;
+        }
+        state.full_quality = false;
+        if let Some(snapshot) = next_snapshot {
+            state.snapshot = Some(snapshot);
+        }
+    }
+
+    // Once the page settles, capture full quality here and let a worker finish
+    // the optics; the motion texture stays on screen until it lands.
+    let settled =
+        now >= settle_at && state.stable_frames >= crate::design::DOCK_GLASS_SETTLE_FRAMES;
+    let want_refine = unchanged
+        && !state.full_quality
+        && !scrolling
+        && now >= hold_until
+        && (state.prefer_full || settled)
+        && state.pending.is_none();
+    if want_refine {
+        let generation = state.generation.wrapping_add(1);
+        let images = OnceLock::new();
+        let pending = request.pending_at_density(
+            ui,
+            source,
+            |id| {
+                images
+                    .get_or_init(backdrop_images)
+                    .get(&id)
+                    .map(|image| image.as_ref())
+            },
+            crate::design::DOCK_GLASS_DENSITY,
+        );
+        if let Some(pending) = pending {
+            state.generation = generation;
+            state.pending = Some(generation);
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let image = pending.render();
+                ctx.data_mut(|data| {
+                    data.insert_temp(dock_result_id(generation), Some(Arc::new(image)))
+                });
+                ctx.request_repaint();
+            });
+        }
+    }
+
+    if !state.full_quality && state.pending.is_none() && now < settle_at {
+        ctx.request_repaint_after(Duration::from_secs_f64((settle_at - now).max(0.001)));
+    } else if !state.full_quality && state.pending.is_none() && now < hold_until {
+        // The return transition is still settling; refine once it ends so the
+        // capture never competes with the crossfade frames.
+        ctx.request_repaint_after(Duration::from_secs_f64((hold_until - now).max(0.001)));
+    } else if want_refine && state.pending.is_none() {
+        // The capture declined this frame (no visible recording yet); retry
+        // shortly instead of spinning.
+        ctx.request_repaint_after(Duration::from_millis(50));
+    }
+    if state.full_quality {
+        state.prefer_full = false;
+    }
+    ctx.data_mut(|data| data.insert_temp(state_id, state));
+    glass.as_ref().map(TextureHandle::id)
 }
 
 fn style_for(base: Color32) -> GlassStyle {
@@ -177,7 +440,7 @@ fn glass_over(
         .as_ref()
         .filter(|slot| slot.rect == r && slot.radius == radius && slot.base == base)
         .and_then(|slot| slot.texture.clone());
-    let images = backdrop_images();
+    let images = OnceLock::new();
     let style = style_for(base);
     let mut rendered = None;
     GlassEffect::new()
@@ -190,7 +453,12 @@ fn glass_over(
                 ui,
                 source,
                 &mut handle,
-                |id| images.get(&id).map(|image| image.as_ref()),
+                |id| {
+                    images
+                        .get_or_init(backdrop_images)
+                        .get(&id)
+                        .map(|image| image.as_ref())
+                },
                 density,
             );
             rendered = id;
@@ -591,5 +859,198 @@ mod tests {
                 .iter()
                 .any(|v| v.color.a() > 0 && v.color.b() == 0)
         );
+    }
+
+    #[test]
+    fn dock_motion_density_scales_inversely_with_hidpi_without_dropping_blur() {
+        let effective = crate::design::DOCK_GLASS_MOTION_DENSITY;
+        for ppp in [1.0_f32, 1.25, 1.5, 2.0] {
+            let expected_eff = effective;
+            let scale = dock_motion_density(ppp);
+            assert!(scale <= crate::design::DOCK_GLASS_DENSITY);
+            assert!((scale * ppp - expected_eff).abs() < 0.001, "ppp={ppp}");
+            // Blur sigma = (DOCK_GLASS_BLUR / 3.0) * (scale * ppp) * 0.45 must stay > 0.5.
+            let sigma = (crate::design::DOCK_GLASS_BLUR / 3.0) * (scale * ppp) * 0.45;
+            assert!(sigma > 0.5, "blur disabled at ppp={ppp}: sigma={sigma}");
+        }
+        assert_eq!(
+            dock_motion_density(f32::NAN),
+            crate::design::DOCK_GLASS_MOTION_DENSITY
+        );
+        assert_eq!(
+            dock_motion_density(0.0),
+            crate::design::DOCK_GLASS_MOTION_DENSITY
+        );
+    }
+
+    #[test]
+    fn dock_backdrop_updates_every_motion_frame_and_refines_when_settled() {
+        let ctx = Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(400., 240.));
+        let island = Rect::from_min_size(pos2(24., 142.), vec2(352., 82.));
+        let field = Rect::from_min_max(pos2(0., 96.), screen.right_bottom());
+        let mut glass: Option<TextureHandle> = None;
+        let mut glass_at = 0.0_f64;
+
+        let mut step = |time: f64, scroll_y: f32, scrolling: bool, return_refresh: bool| {
+            if scrolling {
+                note_dock_scroll(&ctx, time + crate::design::DOCK_GLASS_SCROLL_HOLD);
+            }
+            if return_refresh {
+                request_dock_full_refresh(&ctx);
+            }
+            let mut rendered_id = None;
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(time),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .native_pixels_per_point = Some(1.5);
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let source = LayerBackdrop::new(Id::new("test-dock"));
+                        source.record(ui, field, |ui| {
+                            ui.painter().rect_filled(screen, 0., crate::design::BASE);
+                            ui.painter().rect_filled(
+                                Rect::from_min_size(pos2(40., 120. + scroll_y), vec2(220., 40.)),
+                                6.,
+                                Color32::from_rgb(90, 140, 210),
+                            );
+                        });
+                        GlassEffect::new()
+                            .shape(GlassShape::new(crate::design::RADIUS_DOCK))
+                            .style(GlassDefaults::style(true))
+                            .fill(crate::design::dock_glass_fill())
+                            .styled_material_with(None::<GlassMaterial>, |ui, request| {
+                                let id = render_dock_backdrop(
+                                    ui,
+                                    request,
+                                    &source,
+                                    &mut glass,
+                                    &mut glass_at,
+                                );
+                                rendered_id = id;
+                                id
+                            })
+                            .paint(ui, island);
+                    });
+            });
+            let size = glass.as_ref().map(|h| h.size());
+            (rendered_id, size)
+        };
+
+        let full_size = [
+            (screen.width() * 1.5 * crate::design::DOCK_GLASS_DENSITY).round() as usize,
+            (screen.height() * 1.5 * crate::design::DOCK_GLASS_DENSITY).round() as usize,
+        ];
+        let motion_size = [
+            (screen.width() * 1.5 * dock_motion_density(1.5)).round() as usize,
+            (screen.height() * 1.5 * dock_motion_density(1.5)).round() as usize,
+        ];
+
+        // 1. First frame renders a cheap motion-density capture.
+        let (id0, sz0) = step(1.000, 0., false, false);
+        assert!(id0.is_some());
+        assert_eq!(sz0, Some(motion_size));
+
+        // 2. A stationary frame before the settle delay reuses that capture.
+        let (id1, sz1) = step(1.008, 0., false, false);
+        assert_eq!(id1, id0);
+        assert_eq!(sz1, Some(motion_size));
+
+        // 3. Real scroll updates EVERY frame at motion density (never frozen on id0).
+        let (id2, sz2) = step(1.016, 6., true, false);
+        assert_ne!(id2, id0);
+        assert_eq!(sz2, Some(motion_size));
+        let (id3, sz3) = step(1.024, 12., true, false);
+        assert_ne!(id3, id2);
+        assert_eq!(sz3, Some(motion_size));
+
+        // 4. Intermediate unchanged frame during scroll reuses the motion capture.
+        let (id4, sz4) = step(1.028, 12., false, false);
+        assert_eq!(id4, id3);
+        assert_eq!(sz4, Some(motion_size));
+
+        // 5. Once the page settles, the full-quality refine runs on a worker
+        // thread. The capture frame keeps the motion texture on screen, and the
+        // refined capture lands on a later frame.
+        let settle_t = 1.024 + crate::design::DOCK_GLASS_SCROLL_HOLD + 0.02;
+        let (id5, sz5) = step(settle_t, 12., false, false);
+        assert_eq!(id5, id3);
+        assert_eq!(sz5, Some(motion_size));
+        let mut refined = None;
+        let mut time = settle_t + 0.016;
+        for _ in 0..200 {
+            let (id, size) = step(time, 12., false, false);
+            if size == Some(full_size) {
+                refined = Some(id);
+                break;
+            }
+            time += 0.016;
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let id5 = refined.expect("the worker refine should land within a few frames");
+        assert!(id5.is_some());
+
+        // 6. Stationary frame after refine reuses the full-quality capture.
+        let (id6, sz6) = step(time + 0.016, 12., false, false);
+        assert_eq!(id6, id5);
+        assert_eq!(sz6, Some(full_size));
+
+        // 7. Non-scroll content change (e.g. scrollbar drag) switches to motion density on frame 1.
+        let (id7, sz7) = step(time + 0.032, 24., false, false);
+        assert_ne!(id7, id6);
+        assert_eq!(sz7, Some(motion_size));
+
+        // 8. Return from immersive asks for a full refine straight away: the
+        // first changed frame stays at motion density, the refine lands async.
+        let (id8, sz8) = step(time + 0.048, 36., false, true);
+        assert_ne!(id8, id7);
+        assert_eq!(sz8, Some(motion_size));
+        let mut full_id = None;
+        let mut time = time + 0.064;
+        for _ in 0..200 {
+            let (id, size) = step(time, 36., false, false);
+            if size == Some(full_size) {
+                full_id = Some(id);
+                break;
+            }
+            time += 0.016;
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(full_id.is_some());
+
+        // 9. Returning from the immersive view freezes the current dock
+        // capture through the return hold; the refine starts after it ends.
+        let (changed_id, changed_size) = step(time + 0.032, 48., false, false);
+        assert_eq!(changed_size, Some(motion_size));
+        let hold_start = time + 0.048;
+        request_dock_full_refresh(&ctx);
+        set_hold(&ctx, hold_start + crate::design::DOCK_GLASS_RETURN_HOLD);
+        let (frozen_id, frozen_size) = step(hold_start, 48., false, false);
+        assert_eq!(frozen_id, changed_id);
+        assert_eq!(frozen_size, Some(motion_size));
+        let released = hold_start + crate::design::DOCK_GLASS_RETURN_HOLD + 0.016;
+        let (released_id, released_size) = step(released, 48., false, false);
+        assert_eq!(released_id, changed_id);
+        assert_eq!(released_size, Some(motion_size));
+        let mut refined = None;
+        let mut time = released + 0.016;
+        for _ in 0..200 {
+            let (id, size) = step(time, 48., false, false);
+            if size == Some(full_size) {
+                refined = Some(id);
+                break;
+            }
+            time += 0.016;
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(refined.is_some());
     }
 }

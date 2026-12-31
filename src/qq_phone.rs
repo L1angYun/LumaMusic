@@ -129,21 +129,16 @@ pub(super) fn show(
             |ui| {
                 ui.set_clip_rect(ui.clip_rect().intersect(r));
                 ui.spacing_mut().item_spacing.y = 0.;
-                let header = rect(r.left(), r.top(), r.width(), 46.);
+                let header = rect(r.left(), r.top(), r.width(), 48.);
+                let line = header.top() + 20.;
+                let heading =
+                    LabelLayout::single_line(ui, "为你推荐", 20., 2, FG, header.width() - 112.);
+                let used = heading.width();
+                heading.paint(ui, pos2(header.left(), line), Align2::LEFT_CENTER, FG);
                 label(
                     ui,
-                    header.left(),
-                    header.top() + 16.,
-                    "为你推荐",
-                    20.,
-                    2,
-                    FG,
-                    header.width() - 112.,
-                );
-                label(
-                    ui,
-                    header.left(),
-                    header.bottom() - 8.,
+                    header.left() + used + 10.,
+                    line + 1.,
                     if loading {
                         "正在刷新来自 QQ 音乐手机端的推荐…"
                     } else if phone.error.is_some() {
@@ -151,21 +146,20 @@ pub(super) fn show(
                     } else {
                         "来自 QQ 音乐手机端的专属推荐"
                     },
-                    12.5,
+                    13.,
                     0,
                     DIM,
-                    header.width() - 112.,
+                    (header.width() - used - 10. - 112.).max(0.),
                 );
                 if loading {
-                    let y = header.center().y;
                     Spinner::new()
                         .size(14.)
                         .color(ACC)
-                        .paint_at(ui, center(header.right() - 72., y, 15., 15.));
-                    label(ui, header.right() - 53., y, "刷新中", 13., 1, DIM, 53.);
+                        .paint_at(ui, center(header.right() - 76., line, 15., 15.));
+                    label(ui, header.right() - 57., line, "刷新中", 13., 1, DIM, 57.);
                 } else if pill(
                     ui,
-                    rect(header.right() - 76., header.top() + 8., 76., 28.),
+                    rect(header.right() - 96., header.top() + 3., 96., 34.),
                     Some(S::Refresh),
                     "刷新",
                     false,
@@ -231,7 +225,7 @@ fn empty(ui: &mut Ui, r: Rect, loading: bool, error: Option<&str>, phone: &mut P
                 );
                 if pill(
                     ui,
-                    center(c.x, c.y + 41., 118., 34.),
+                    center(c.x, c.y + 43., 116., 36.),
                     None,
                     "重新加载",
                     false,
@@ -346,31 +340,26 @@ fn section_header(
 ) -> bool {
     let h = if compact { 40. } else { 44. };
     let r = band(ui, width, h);
-    label(
-        ui,
-        r.left(),
-        r.top() + 13.,
-        title,
-        18.,
-        2,
-        FG,
-        r.width() - if play { 112. } else { 0. },
-    );
+    let y = r.top() + 20.;
+    let max = r.width() - if play { 112. } else { 0. };
+    let heading = LabelLayout::single_line(ui, title, 20., 2, FG, max);
+    let used = heading.width();
+    heading.paint(ui, pos2(r.left() + 2., y), Align2::LEFT_CENTER, FG);
     if !subtitle.is_empty() {
         label(
             ui,
-            r.left(),
-            r.bottom() - 9.,
+            r.left() + used + 12.,
+            y + 1.,
             subtitle,
-            12.,
+            13.,
             0,
             DIM,
-            r.width() - if play { 112. } else { 0. },
+            (max - used - 12.).max(0.),
         );
     }
     play && pill(
         ui,
-        rect(r.right() - 96., r.center().y - 14., 96., 28.),
+        rect(r.right() - 106., r.top() + 3., 106., 34.),
         Some(S::PlayFill),
         "播放全部",
         false,

@@ -1218,12 +1218,15 @@ impl App {
             i.raw_scroll_delta != egui::Vec2::ZERO || i.smooth_scroll_delta != egui::Vec2::ZERO
         });
         if scrolling {
-            self.dock_glass_hold = now + crate::design::DOCK_GLASS_SCROLL_HOLD;
+            let until = now + crate::design::DOCK_GLASS_SCROLL_HOLD;
+            self.dock_glass_hold = self.dock_glass_hold.max(until);
+            crate::glass::note_dock_scroll(ctx, until);
         }
         if self.was_deep && !self.deep {
             self.dock_glass_hold = self
                 .dock_glass_hold
                 .max(now + crate::design::DOCK_GLASS_RETURN_HOLD);
+            crate::glass::request_dock_full_refresh(ctx);
         }
         self.was_deep = self.deep;
         crate::glass::set_hold(ctx, self.dock_glass_hold);
@@ -1283,8 +1286,21 @@ impl eframe::App for App {
                 if self.reveal.lifting() && ui.input(|i| i.viewport().minimized != Some(true)) {
                     ui.ctx().request_repaint();
                 }
-                if amount < 1. && !self.reveal.lifting() {
+                // Skip the desktop while the scene still covers the frame
+                // opaquely on the way out too, so the first exit frame does
+                // not pay for a desktop redraw hidden behind the scene.
+                if amount < 1.
+                    && !self.reveal.entering()
+                    && !(self.reveal.lifting() && amount > 0.995)
+                {
                     let mut desk = ui.new_child(UiBuilder::new().id_salt("desktop").max_rect(r));
+                    if self.reveal.lifting() {
+                        // Keep the desktop underneath the crossfade so leaving
+                        // the immersive view never cuts back with a flash. Hits
+                        // are disabled without egui's instant dimming.
+                        desk.disable();
+                        desk.set_opacity(1.);
+                    }
                     self.desktop(&mut desk, r);
                 }
                 if amount > 0. {

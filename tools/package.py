@@ -387,7 +387,7 @@ def main():
                      *INSTALLER_SOURCES,
                      "docs/qqmusic.md", "docs/qq-access.md", "docs/catalog.md",
                      "docs/verification-05.md", "docs/verification-06.md", "docs/verification-07.md",
-                     "docs/verification-08.md", "build.rs", "DESIGN.md", "resources/luma.ico",
+                     "docs/verification-08.md", "docs/verification-09.md", "build.rs", "DESIGN.md", "resources/luma.ico",
                      "vendor/miuix/Cargo.toml", "vendor/miuix/src/lib.rs",
                      *(f"vendor/miuix/{filename}" for filename in notices.MIUIX_NOTICES)):
         if not files.get(required):

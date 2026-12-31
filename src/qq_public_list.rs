@@ -600,7 +600,7 @@ mod tests {
         assert!(idle.is_none());
         assert!(controls.contains_key("部分歌单 · 已加载 3 首"));
         assert!(controls.contains_key("复制分享"));
-        for (label, index) in [("播放全部", 0), ("02", 1)] {
+        for (label, index) in [("播放全部", 0), ("2", 1)] {
             let (action, _) = frame(&ctx, &mut page, click(controls[label]), &[], &[]);
             assert!(matches!(action, Some(Action::OnlineSong { songs, slot })
                 if slot == index && songs == source.songs));
@@ -633,7 +633,7 @@ mod tests {
         let (save, _) = frame(&ctx, &mut page, click(controls["保存到歌单"]), &[], &[]);
         assert!(matches!(save, Some(Action::Save(list))
             if list.source_id.is_none() && list.songs == source.songs && !list.partial));
-        let (play, _) = frame(&ctx, &mut page, click(controls["02"]), &[], &[]);
+        let (play, _) = frame(&ctx, &mut page, click(controls["2"]), &[], &[]);
         assert!(
             matches!(play, Some(Action::OnlineSong { songs, slot: 1 }) if songs == source.songs)
         );

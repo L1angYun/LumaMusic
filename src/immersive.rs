@@ -67,10 +67,11 @@ fn cubic_bezier(x: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
     axis(0.5 * (low + high), y1, y2).clamp(0., 1.) as f32
 }
 
-/// Fast-out, soft-landing curve: most of the travel happens early and the
-/// final stretch eases into the target without overshooting it.
-fn decelerate(x: f32) -> f32 {
-    cubic_bezier(x, 0.16, 1., 0.3, 1.)
+/// Eased travel: a soft take-off, a quicker middle and a gentle landing.
+/// Linear motion feels abrupt at both ends; this keeps the cover readable
+/// for the whole entrance without overshooting the target.
+fn standard(x: f32) -> f32 {
+    cubic_bezier(x, 0.4, 0., 0.2, 1.)
 }
 
 impl Reveal {
@@ -112,7 +113,7 @@ impl Reveal {
             self.value = if done {
                 tween.to
             } else {
-                tween.from + (tween.to - tween.from) * decelerate(progress)
+                tween.from + (tween.to - tween.from) * standard(progress)
             };
             if done {
                 self.tween = None;
@@ -177,6 +178,13 @@ impl Reveal {
 
     pub fn lifting(&self) -> bool {
         self.tween.is_some()
+    }
+
+    /// True only while the cover is flying into the immersive view. The
+    /// scene covers the frame on its own during this leg, so the desktop is
+    /// not drawn underneath; the exit keeps the desktop for a soft crossfade.
+    pub fn entering(&self) -> bool {
+        self.tween.is_some_and(|tween| tween.to > tween.from)
     }
 
     pub fn lift(&mut self, banner: bool, r: Rect, radius: f32) -> bool {
@@ -479,9 +487,10 @@ impl App {
                 },
             )
         };
-        // While the cover is travelling the desktop is not laid out underneath,
-        // so the scene has to cover the frame on its own from the first pass.
-        let coverage = if self.reveal.lifting() { 1. } else { reveal };
+        // Entering: the scene covers the frame on its own (the desktop is
+        // skipped), so only one scene pass runs per frame. Leaving: the desktop
+        // is already drawn underneath and the scene fades against it.
+        let coverage = if self.reveal.entering() { 1. } else { reveal };
         let (back, front) = scene_weights(coverage, layers.opacity);
         if let Some(previous) = layers.previous {
             paint(previous, back);
@@ -1552,25 +1561,25 @@ mod tests {
 
     #[test]
     fn reveal_easing_is_nonlinear_monotonic_and_hits_both_ends() {
-        assert_eq!(decelerate(0.), 0.);
-        assert_eq!(decelerate(1.), 1.);
+        assert_eq!(standard(0.), 0.);
+        assert_eq!(standard(1.), 1.);
         let mut last = 0.;
         for i in 1..=1000 {
             let x = i as f32 / 1000.;
-            let y = decelerate(x);
+            let y = standard(x);
             assert!(y >= last);
             assert!((0. ..=1.).contains(&y));
             last = y;
         }
-        // Front-loaded: well ahead of linear early on, never overshooting.
-        assert!(decelerate(0.25) > 0.5);
-        assert!(decelerate(0.5) > 0.75);
-        assert!(decelerate(0.75) > 0.9);
-        // Deceleration: each later tenth covers less distance than the first.
-        let first = decelerate(0.1) - decelerate(0.);
-        let middle = decelerate(0.6) - decelerate(0.5);
-        let end = decelerate(1.) - decelerate(0.9);
-        assert!(first > middle && middle > end && end > 0.);
+        // Eased travel: slow take-off, quicker middle, soft landing.
+        assert!(standard(0.25) < 0.25);
+        assert!(standard(0.5) > 0.5);
+        assert!(standard(0.75) > 0.9);
+        // The middle of the trip covers more ground than either end.
+        let first = standard(0.1) - standard(0.);
+        let middle = standard(0.55) - standard(0.45);
+        let end = standard(1.) - standard(0.9);
+        assert!(first < middle && middle > end && end > 0.);
     }
 
     #[test]
@@ -1633,7 +1642,11 @@ mod tests {
         assert!(!fx.lift(true, big, 12.));
         let opened = fx.advance(true, false, 1. / 60.);
         assert!(opened > 0.);
-        let mid = fx.advance(true, false, 0.05);
+        // A few frames into the entrance, so the reversed leg has room to play.
+        let mut mid = opened;
+        for _ in 0..10 {
+            mid = fx.advance(true, false, 1. / 60.);
+        }
         assert!(mid > opened);
         // Reversing on the same frame picks up from the value on screen.
         fx.from_banner = false;
@@ -1685,7 +1698,7 @@ mod tests {
         fx.lift(true, big, 12.);
         assert_eq!(fx.advance(true, false, 0.), 0.);
         let stepped = fx.advance(true, false, 5.);
-        let expected = decelerate((1. / 30.) / OPEN_SECONDS);
+        let expected = standard((1. / 30.) / OPEN_SECONDS);
         assert!((stepped - expected).abs() < 1e-6);
         assert!(stepped < 1.);
     }

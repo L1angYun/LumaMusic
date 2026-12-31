@@ -630,39 +630,42 @@ impl QqView {
                 } else {
                     148.
                 };
+                let import_x = right - account_width - 8. - action_width;
+                let quality_x = import_x - 8. - 94.;
+                let title_right = if r.width() >= 530. {
+                    quality_x
+                } else {
+                    import_x
+                };
                 let tabs_y = y + if compact { 40. } else { 52. };
-                let tabs_height = if compact { 36. } else { 42. };
+                let tabs_height = if compact { 36. } else { 38. };
                 label(
                     ui,
                     x,
                     y + 20.,
                     "QQ 音乐",
-                    if compact { 26. } else { 30. },
+                    28.,
                     2,
                     FG,
-                    r.width() - account_width - action_width - 22.,
+                    (title_right - 22. - x).max(0.),
                 );
+                let pill_y = y + 1.;
                 if pill(
                     ui,
-                    rect(right - account_width, y + 2., account_width, 36.),
+                    rect(right - account_width, pill_y, account_width, 36.),
                     (!compact_width).then_some(S::ContactsCircleFill),
                     match self.account.as_deref() {
                         None => "登录 QQ 音乐",
                         Some(name) if name.trim().is_empty() => "QQ 音乐账号",
                         Some(name) => name,
                     },
-                    true,
+                    false,
                 ) {
                     return Some(Action::Account);
                 }
                 if pill(
                     ui,
-                    rect(
-                        right - account_width - 9. - action_width,
-                        y + 2.,
-                        action_width,
-                        36.,
-                    ),
+                    rect(import_x, pill_y, action_width, 36.),
                     (!compact_width).then_some(S::Import),
                     "导入歌单",
                     false,
@@ -672,12 +675,7 @@ impl QqView {
                 if r.width() >= 530.
                     && pill(
                         ui,
-                        rect(
-                            right - account_width - action_width - 112.,
-                            y + 2.,
-                            94.,
-                            36.,
-                        ),
+                        rect(quality_x, pill_y, 94., 36.),
                         Some(S::SoundWave),
                         "音质",
                         false,
@@ -685,73 +683,50 @@ impl QqView {
                 {
                     return Some(Action::Quality);
                 }
-                let sections = [(4, "推荐"), (0, "搜索"), (3, "排行榜"), (1, "本机歌单")];
-                let mut left = x;
-                let mut underline = None;
-                for (i, name) in sections {
-                    let w = match i {
-                        0 | 4 => 44.,
-                        3 => 58.,
-                        _ => 74.,
-                    };
-                    let area = rect(left, tabs_y, w, tabs_height);
-                    let resp = hit(ui, area, ("qq-section", i));
-                    if resp.clicked() {
-                        self.select_section(i);
-                    }
-                    let on = i == self.section;
-                    label(
-                        ui,
-                        left + 2.,
-                        area.center().y,
-                        name,
-                        16.,
-                        if on { 2 } else { 1 },
-                        if on {
-                            FG
-                        } else if resp.hovered() || resp.has_focus() {
-                            ACC
-                        } else {
-                            DIM
-                        },
-                        w,
-                    );
-                    if on {
-                        underline = Some((left + 2., w - 10.));
-                    }
-                    left += w + if compact_width { 9. } else { 18. };
+                // The page sections share the segmented glass track used by
+                // the settings page instead of growing a second tab style.
+                let order = [4usize, 0, 3, 1];
+                let names = ["推荐", "搜索", "排行榜", "本机歌单"];
+                let mut picked = order
+                    .iter()
+                    .position(|value| *value == self.section)
+                    .unwrap_or(0);
+                // Wide enough for the four-character label on every tab; a
+                // narrower page shrinks the track instead of truncating labels.
+                let tab_width = r.width().min(384.);
+                let tab_rect = rect(x, tabs_y, tab_width, tabs_height);
+                let mut tab_ui = ui.new_child(
+                    UiBuilder::new()
+                        .id_salt("qq-section-tabs")
+                        .max_rect(tab_rect)
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                let tabs = miuix::GlassTabRow::new(&mut picked, &names)
+                    .segmented(true)
+                    .width(tab_rect.width())
+                    .height(tabs_height)
+                    .tab_gap(0.)
+                    .track_color(BASE)
+                    .indicator_color(ACC.gamma_multiply(0.19))
+                    .stroke(glass)
+                    .surface_alpha(f32::from(glass))
+                    .dynamic_color(true)
+                    .shadow(false);
+                if tab_ui.add(tabs).changed() {
+                    self.select_section(order[picked]);
                 }
                 if self.section == 4
                     && self.account.is_some()
                     && self.detail.is_none()
-                    && right - left >= 192.
+                    && right - tab_rect.right() >= 192.
                 {
-                    let y = tabs_y + (tabs_height - 30.) * 0.5 - 2.;
-                    if pill(ui, rect(right - 190., y, 91., 30.), None, "每日推荐", false) {
+                    let y = tabs_y + (tabs_height - 34.) * 0.5;
+                    if pill(ui, rect(right - 190., y, 91., 34.), None, "每日推荐", false) {
                         return Some(Action::Daily);
                     }
-                    if pill(ui, rect(right - 91., y, 91., 30.), None, "我的歌单", false) {
+                    if pill(ui, rect(right - 91., y, 91., 34.), None, "我的歌单", false) {
                         return Some(Action::MyPlaylists);
                     }
-                }
-                ui.painter().hline(
-                    r.x_range(),
-                    tabs_y + tabs_height,
-                    Stroke::new(1_f32, pale(18)),
-                );
-                if let Some((left, width)) = underline {
-                    let slide = |id, value| {
-                        if reduced {
-                            value
-                        } else {
-                            ui.ctx()
-                                .animate_value_with_time(ui.id().with(id), value, 0.18)
-                        }
-                    };
-                    let x = slide("qq-tab-x", left - r.left()) + r.left();
-                    let w = slide("qq-tab-width", width);
-                    ui.painter()
-                        .rect_filled(rect(x, tabs_y + tabs_height - 4., w, 3.), 1.5, ACC);
                 }
                 let gap = if compact { 10. } else { 16. };
                 let top = tabs_y + tabs_height + gap;

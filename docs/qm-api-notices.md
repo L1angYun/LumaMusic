@@ -2,7 +2,7 @@
 
 ## 桌面接口库
 
-0.8.0 使用 [YAQMC/qm-api-rs 的固定提交](https://github.com/YAQMC/qm-api-rs/tree/0245f09606b559005835724e3af0a83b0afe5cb1) 作为 `qqmusic-api` 依赖。`Cargo.toml` 和 `Cargo.lock` 都固定在 `0245f09606b559005835724e3af0a83b0afe5cb1`，该库按 [GPL-3.0-or-later](https://github.com/YAQMC/qm-api-rs/blob/0245f09606b559005835724e3af0a83b0afe5cb1/LICENSE) 发布。上游 Rust 源码未修改。发布包的第三方声明列有版本、来源与许可。
+0.9.0 使用 [YAQMC/qm-api-rs 的固定提交](https://github.com/YAQMC/qm-api-rs/tree/0245f09606b559005835724e3af0a83b0afe5cb1) 作为 `qqmusic-api` 依赖。`Cargo.toml` 和 `Cargo.lock` 都固定在 `0245f09606b559005835724e3af0a83b0afe5cb1`，该库按 [GPL-3.0-or-later](https://github.com/YAQMC/qm-api-rs/blob/0245f09606b559005835724e3af0a83b0afe5cb1/LICENSE) 发布。上游 Rust 源码未修改。发布包的第三方声明列有版本、来源与许可。
 
 Luma 在 `src/qq_native.rs` 和同目录的 QQ 模块中调用类型化接口，负责桌面账号确认、歌单、榜单、歌曲元数据、个人推荐和普通音源的选择。二维码的二进制图片通过应用侧传输适配器无损传递，图片只保留在内存中。应用只将账号可用且能直接解码的普通音频交给自己的播放引擎。`src/audio.rs`、原生播放器、歌词界面和可视化由 Luma 实现。
 

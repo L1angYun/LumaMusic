@@ -1057,10 +1057,8 @@ impl App {
             style.edge.width = DOCK_GLASS_EDGE_WIDTH;
             style.edge.thickness = DOCK_GLASS_EDGE_THICKNESS;
             style.refract.ior = DOCK_GLASS_IOR;
-            let images = crate::glass::backdrop_images();
             let glass = &mut self.dock_glass;
             let glass_at = &mut self.dock_glass_at;
-            let hold_until = self.dock_glass_hold;
             miuix::glass_effect::GlassEffect::new()
                 .shape(shape)
                 .style(style)
@@ -1069,32 +1067,7 @@ impl App {
                 .styled_material_with(
                     None::<miuix::glass_effect::GlassMaterial>,
                     move |ui, request| {
-                        let now = ui.input(|i| i.time);
-                        if let Some(handle) = glass.as_ref() {
-                            let wait_until = hold_until.max(*glass_at + DOCK_GLASS_INTERVAL);
-                            if now < wait_until {
-                                // Reusing the last capture keeps scrolling and
-                                // page returns from paying for a software glass
-                                // pass on every frame; the capture refreshes
-                                // once the page has settled.
-                                ui.ctx()
-                                    .request_repaint_after(std::time::Duration::from_secs_f64(
-                                        (wait_until - now).max(0.001),
-                                    ));
-                                return Some(handle.id());
-                            }
-                        }
-                        let id = request.texture_with_at_density(
-                            ui,
-                            source,
-                            glass,
-                            |id| images.get(&id).map(|image| image.as_ref()),
-                            DOCK_GLASS_DENSITY,
-                        );
-                        if id.is_some() {
-                            *glass_at = now;
-                        }
-                        id
+                        crate::glass::render_dock_backdrop(ui, request, source, glass, glass_at)
                     },
                 )
                 .paint(ui, island);
