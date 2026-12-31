@@ -21,7 +21,6 @@ pub const SERVICE_MINT: Color32 = Color32::from_rgb(76, 217, 153);
 pub const CLOSE_RED: Color32 = Color32::from_rgb(213, 60, 76);
 pub const WARNING: Color32 = Color32::from_rgb(255, 180, 150);
 pub const ON_BRIGHT: Color32 = Color32::from_rgb(23, 26, 32);
-pub const ON_ACCENT: Color32 = Color32::from_rgb(13, 32, 59);
 pub const NOTICE: Color32 = Color32::from_rgb(49, 55, 67);
 pub const ARTWORK_FALLBACK: Color32 = Color32::from_rgb(54, 62, 80);
 pub const BRAND_BLUE: Color32 = Color32::from_rgb(156, 179, 255);
@@ -150,6 +149,199 @@ pub fn center(x: f32, y: f32, w: f32, h: f32) -> Rect {
     Rect::from_center_size(pos2(x, y), vec2(w, h))
 }
 
+// ── Type ramp ───────────────────────────────────────────────────────────────
+// Pages pick a role, never a bare number. The ramp follows the app scale
+// (12 / 14 / 16 / 20 / 28) plus 13 and 15 as the metadata and list-title
+// companions the dense library pages rely on.
+/// Page titles and hero display figures.
+pub const TYPE_PAGE: f32 = 28.;
+/// Section headings inside a page (catalog, feed modules, playlists).
+pub const TYPE_SECTION: f32 = 20.;
+/// Empty-state titles.
+pub const TYPE_EMPTY_TITLE: f32 = 19.;
+/// Song-row titles and primary body copy.
+pub const TYPE_ROW: f32 = 15.;
+/// Text-field contents (search boxes and dialog inputs).
+pub const TYPE_INPUT: f32 = 16.;
+/// Two-line card titles (playlists, albums).
+pub const TYPE_CARD: f32 = 14.5;
+/// Metadata columns, captions, durations and counts.
+pub const TYPE_META: f32 = 13.;
+/// Stacked bylines under a row title.
+pub const TYPE_CAPTION: f32 = 12.5;
+/// Sidebar group labels and badges.
+pub const TYPE_NOTE: f32 = 12.;
+/// Key hints and tiny badges.
+pub const TYPE_TINY: f32 = 11.;
+
+pub const WEIGHT_REGULAR: u8 = 0;
+pub const WEIGHT_MEDIUM: u8 = 1;
+pub const WEIGHT_BOLD: u8 = 2;
+
+// ── Spacing ramp ────────────────────────────────────────────────────────────
+// Only these steps exist: 2 / 4 / 8 / 12 / 16 / 24 / 32 / 48.
+pub const SPACE_2: f32 = 2.;
+pub const SPACE_4: f32 = 4.;
+pub const SPACE_8: f32 = 8.;
+pub const SPACE_12: f32 = 12.;
+pub const SPACE_16: f32 = 16.;
+pub const SPACE_24: f32 = 24.;
+pub const SPACE_32: f32 = 32.;
+
+// ── Radii ───────────────────────────────────────────────────────────────────
+/// Artwork placeholders and small inset badges.
+pub const RADIUS_SMALL: f32 = 6.;
+/// Column headers and small hover targets.
+pub const RADIUS_BADGE: f32 = 7.;
+/// Every list row highlight and focus ring.
+pub const RADIUS_ROW: f32 = 10.;
+/// Playlist cards and album tiles.
+pub const RADIUS_CARD: f32 = 12.;
+/// Search inputs and rectangular fields.
+pub const RADIUS_INPUT: f32 = 18.;
+/// Capsule search fields (QQ search, dock timeline pills).
+pub const RADIUS_CAPSULE: f32 = 23.;
+
+// ── Controls ────────────────────────────────────────────────────────────────
+/// Page-header and toolbar capsules.
+pub const CONTROL_HEIGHT: f32 = 36.;
+/// Section-level and panel capsules.
+pub const CONTROL_HEIGHT_COMPACT: f32 = 34.;
+/// Small filters, group chips and inline buttons.
+pub const CONTROL_HEIGHT_SMALL: f32 = 32.;
+/// Text fields in toolbars.
+pub const INPUT_HEIGHT: f32 = 42.;
+pub const INPUT_HEIGHT_COMPACT: f32 = 40.;
+/// Glyph sizes used inside capsules, icon buttons and rows.
+pub const ICON_PILL: f32 = 17.;
+pub const ICON_BUTTON: f32 = 18.;
+pub const ICON_SMALL: f32 = 16.;
+pub const ICON_MEDIUM: f32 = 20.;
+pub const ICON_EMPTY: f32 = 28.;
+
+// ── Page rhythm ─────────────────────────────────────────────────────────────
+/// Vertical centre of the page title below the top-bar origin.
+pub const PAGE_TITLE_Y: f32 = 20.;
+/// Height of the row occupied by a section heading and its trailing capsule.
+pub const SECTION_HEADING_HEIGHT: f32 = 40.;
+
+// ── Motion ──────────────────────────────────────────────────────────────────
+/// Hover/press transitions.
+pub const MOTION_FAST: f32 = 0.12;
+/// Hover slides and small reveals.
+pub const MOTION_STANDARD: f32 = 0.24;
+/// Cover entry into the immersive page.
+pub const MOTION_ENTER: f32 = 0.34;
+/// Cover return from the immersive page.
+pub const MOTION_EXIT: f32 = 0.26;
+
+/// Which trailing controls a song row reserves space for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowTrailing {
+    /// Favorite heart followed by the overflow menu (local library pages).
+    LikeAndMenu,
+    /// Only the overflow menu (QQ feeds, rankings and public lists).
+    MenuOnly,
+}
+
+/// Shared column geometry for every song row. Local library rows, QQ feed
+/// rows, search results, rankings and public-list rows all derive from these
+/// metrics so the number, cover, title, metadata and duration columns never
+/// drift between pages, and height changes never move them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RowMetrics {
+    pub compact: bool,
+    pub height: f32,
+    pub number_x: f32,
+    pub cover_x: f32,
+    pub cover_size: f32,
+    pub title_x: f32,
+    pub metadata_columns: Option<(f32, f32)>,
+    pub duration_x: f32,
+    pub heart_x: Option<f32>,
+    pub menu_x: f32,
+}
+
+impl RowMetrics {
+    const NUMBER_X: f32 = 19.;
+    const COVER_X: f32 = 38.;
+    const TITLE_GAP: f32 = 49.;
+    const ROW_RIGHT_INSET: f32 = 16.;
+    const MENU_GUTTER: f32 = 24.;
+    const MENU_EDGE: f32 = 18.;
+    const DURATION_GAP: f32 = 36.;
+    const HEART_STEP: f32 = 37.;
+    const MENU_ONLY_GAP: f32 = 44.;
+    const METADATA_MIN: f32 = 570.;
+    /// Width reserved for the right-aligned duration column.
+    pub const DURATION_WIDTH: f32 = 56.;
+
+    pub fn new(area: Rect, compact: bool, trailing: RowTrailing) -> Self {
+        let number_x = area.left() + Self::NUMBER_X;
+        let cover_size = if compact { 36. } else { 38. };
+        let cover_x = area.left() + Self::COVER_X + cover_size * 0.5;
+        let title_x = area.left() + Self::COVER_X + Self::TITLE_GAP;
+        let menu_x = area.right() - Self::MENU_GUTTER - Self::MENU_EDGE;
+        let heart_x = (trailing == RowTrailing::LikeAndMenu).then_some(menu_x - Self::HEART_STEP);
+        let duration_x = match heart_x {
+            Some(heart_x) => heart_x - Self::DURATION_GAP,
+            None => menu_x - Self::MENU_ONLY_GAP,
+        };
+        let text = duration_x - Self::DURATION_WIDTH - title_x;
+        let metadata_columns =
+            (text >= Self::METADATA_MIN).then_some((title_x + text * 0.46, title_x + text * 0.69));
+        Self {
+            compact,
+            height: if compact { 50. } else { 54. },
+            number_x,
+            cover_x,
+            cover_size,
+            title_x,
+            metadata_columns,
+            duration_x,
+            heart_x,
+            menu_x,
+        }
+    }
+
+    /// Highlight rectangle for the row occupying `slot` inside `area`.
+    pub fn row(&self, area: Rect, slot: Rect) -> Rect {
+        Rect::from_min_size(
+            pos2(area.left(), slot.top() + SPACE_2),
+            vec2(
+                area.width() - Self::ROW_RIGHT_INSET,
+                slot.height() - 2. * SPACE_2,
+            ),
+        )
+    }
+
+    pub fn title_width(&self) -> f32 {
+        let end = self
+            .metadata_columns
+            .map_or(self.duration_x - Self::DURATION_WIDTH, |(artist, _)| {
+                artist - 16.
+            });
+        end - self.title_x
+    }
+
+    pub fn cover(&self, y: f32) -> Rect {
+        center(self.cover_x, y, self.cover_size, self.cover_size)
+    }
+}
+
+/// Active, hover and pressed highlight shared by song rows. `None` means the
+/// row is idle and nothing should be painted behind it.
+pub fn row_highlight(active: bool, pressed: bool, hot: bool) -> Option<Color32> {
+    match (active, pressed, hot) {
+        (true, true, _) => Some(ACC.gamma_multiply(0.18)),
+        (true, false, true) => Some(ACC.gamma_multiply(0.14)),
+        (true, false, false) => Some(ACC.gamma_multiply(0.095)),
+        (false, true, _) => Some(pale(24)),
+        (_, _, true) => Some(pale(13)),
+        _ => None,
+    }
+}
+
 // The native renderer can consume Miuix's glyph meshes. Offscreen consumers
 // of setup() retain the egui text shapes and their logical labels.
 pub fn setup_native(ctx: &Context) {
@@ -270,7 +462,7 @@ pub(crate) fn warm_clock_glyphs(ctx: &Context) {
             for weight in [0, 1] {
                 let _ = fonts.layout_no_wrap(
                     "0123456789:".to_owned(),
-                    font(12.5, weight),
+                    font(TYPE_CAPTION, weight),
                     Color32::WHITE,
                 );
             }
@@ -448,7 +640,11 @@ pub fn two_line_title(ui: &Ui, r: Rect, s: &str, color: Color32) {
         max_rows: 2,
         ..Default::default()
     };
-    LabelLayout::layout(ui, text, 14.5, 1, color, wrap).paint_at(&ui.painter_at(r), r.min, color);
+    LabelLayout::layout(ui, text, TYPE_CARD, WEIGHT_MEDIUM, color, wrap).paint_at(
+        &ui.painter_at(r),
+        r.min,
+        color,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -480,6 +676,108 @@ pub fn label(
     max: f32,
 ) {
     txt(ui, pos2(x, y), Align2::LEFT_CENTER, s, size, w, color, max)
+}
+/// Page title on the shared header baseline (`top + PAGE_TITLE_Y`). Returns
+/// the painted width so trailing actions can reserve space.
+pub fn page_title(ui: &Ui, x: f32, y: f32, title: &str, max_width: f32) -> f32 {
+    if max_width < 3. || title.is_empty() {
+        return 0.;
+    }
+    let line = LabelLayout::single_line(ui, title, TYPE_PAGE, WEIGHT_BOLD, FG, max_width);
+    let width = line.width();
+    line.paint(ui, pos2(x, y + PAGE_TITLE_Y), Align2::LEFT_CENTER, FG);
+    width
+}
+/// Section heading: a 20pt bold title with an optional 13pt note on the same
+/// line. `at` is the left-centre of the title; `max_width` bounds both.
+pub fn section_heading(ui: &Ui, at: Pos2, title: &str, note: &str, max_width: f32) -> f32 {
+    if max_width < 3. || title.is_empty() {
+        return 0.;
+    }
+    let line = LabelLayout::single_line(ui, title, TYPE_SECTION, WEIGHT_BOLD, FG, max_width);
+    let width = line.width();
+    line.paint(ui, at, Align2::LEFT_CENTER, FG);
+    if !note.is_empty() {
+        let offset = width + 10.;
+        if max_width - offset >= 3. {
+            txt(
+                ui,
+                pos2(at.x + offset, at.y + 1.),
+                Align2::LEFT_CENTER,
+                note,
+                TYPE_META,
+                WEIGHT_REGULAR,
+                DIM,
+                max_width - offset,
+            );
+        }
+    }
+    width
+}
+/// Shared empty/error composition: accent glyph, 19pt title and 14pt hint.
+/// `highlight` is the glyph disc opacity (0.09 idle, 0.19 active drop target).
+/// Returns the y coordinate for centred action capsules.
+pub fn state_message(
+    ui: &mut Ui,
+    r: Rect,
+    glyph: Option<S>,
+    title: &str,
+    hint: &str,
+    highlight: f32,
+) -> f32 {
+    let x = r.center().x;
+    let y = r.center().y + if r.height() >= 210. { 0. } else { -25. };
+    if let Some(icon) = glyph
+        && r.height() >= 210.
+    {
+        let c = pos2(x, y - 66.);
+        ui.painter()
+            .circle_filled(c, ICON_EMPTY, ACC.gamma_multiply(highlight));
+        draw(ui, x, c.y, ICON_EMPTY, icon, ACC);
+    }
+    if !title.is_empty() {
+        txt(
+            ui,
+            pos2(x, y - 10.),
+            Align2::CENTER_CENTER,
+            title,
+            TYPE_EMPTY_TITLE,
+            WEIGHT_BOLD,
+            FG,
+            r.width(),
+        );
+    }
+    if !hint.is_empty() {
+        txt(
+            ui,
+            pos2(x, y + 18.),
+            Align2::CENTER_CENTER,
+            hint,
+            TYPE_UI,
+            WEIGHT_REGULAR,
+            DIM,
+            r.width(),
+        );
+    }
+    y + 64.
+}
+/// Shared loading message: accent spinner above a 15pt dim line.
+pub fn loading_state(ui: &mut Ui, r: Rect, message: &str) {
+    let c = r.center();
+    Spinner::new()
+        .size(22.)
+        .color(ACC)
+        .paint_at(ui, center(c.x, c.y - 20., 24., 24.));
+    txt(
+        ui,
+        c + vec2(0., 17.),
+        Align2::CENTER_CENTER,
+        message,
+        TYPE_ROW,
+        WEIGHT_MEDIUM,
+        DIM,
+        r.width() - 24.,
+    );
 }
 pub fn draw(ui: &Ui, x: f32, y: f32, sz: f32, ico: S, tint: Color32) {
     ico.paint_weighted(ui.painter(), center(x, y, sz, sz), tint, 410.)
@@ -577,15 +875,15 @@ pub fn pill_response(ui: &mut Ui, r: Rect, ico: Option<S>, s: &str, bright: bool
     let mut c = r.center();
     let max = r.width() - if ico.is_some() { 33. } else { 8. };
     if max >= 3. && ui.is_visible() {
-        let line = LabelLayout::single_line(ui, s, 14., 1, tint, max);
+        let line = LabelLayout::single_line(ui, s, TYPE_UI, WEIGHT_MEDIUM, tint, max);
         if let Some(i) = ico {
             let offset = line.width() * 0.5;
-            draw(ui, c.x - offset - 4., c.y, 17., i, tint);
+            draw(ui, c.x - offset - 4., c.y, ICON_PILL, i, tint);
             c.x += 11.;
         }
         line.paint(ui, c, Align2::CENTER_CENTER, tint);
     } else if let Some(i) = ico {
-        draw(ui, c.x, c.y, 17., i, tint);
+        draw(ui, c.x, c.y, ICON_PILL, i, tint);
     }
     resp
 }

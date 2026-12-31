@@ -1,9 +1,9 @@
 //! Desktop preferences. Keep library actions visible as the settings scroll.
 use super::*;
 
-const HEADING: f32 = 32.;
-const GROUP_GAP: f32 = 12.;
-const GUTTER: f32 = 16.;
+const HEADING: f32 = SPACE_32;
+const GROUP_GAP: f32 = SPACE_12;
+const GUTTER: f32 = SPACE_16;
 
 fn settings_scroll(reduced: bool) -> miuix::OverscrollArea<false> {
     miuix::OverscrollArea::vertical()
@@ -31,22 +31,31 @@ fn section<const N: usize>(
     let width = (ui.available_width() - GUTTER).max(1.);
     let (_, heading) = ui.allocate_space(vec2(width, HEADING));
     let y = heading.center().y - 3.;
-    draw(ui, heading.left() + 11., y, 18., symbol, ACC);
-    label(ui, heading.left() + 27., y, title, 15., 1, FG, width - 27.);
+    draw(ui, heading.left() + 11., y, ICON_BUTTON, symbol, ACC);
+    label(
+        ui,
+        heading.left() + 27.,
+        y,
+        title,
+        TYPE_ROW,
+        WEIGHT_MEDIUM,
+        FG,
+        width - 27.,
+    );
     let (_, area) = ui.allocate_space(vec2(width, height * N as f32));
     if glass {
         crate::glass::surface(
             ui,
             ("settings", title),
             area,
-            18.,
+            RADIUS_PANEL,
             PANEL.blend(ACC.gamma_multiply(0.05)).gamma_multiply(0.85),
-            if reduced { 0. } else { 0.24 },
+            if reduced { 0. } else { MOTION_STANDARD },
         );
     } else {
-        ui.painter().rect_filled(area, 18., PANEL);
+        ui.painter().rect_filled(area, RADIUS_PANEL, PANEL);
     }
-    let inset = if width < 740. { 16. } else { 20. };
+    let inset = if width < 740. { SPACE_16 } else { SPACE_24 };
     std::array::from_fn(|i| {
         let row = rect(area.left(), area.top() + height * i as f32, width, height)
             .shrink2(vec2(inset, 0.));
@@ -74,10 +83,28 @@ pub(super) fn slider_colors(ui: &Ui) -> miuix::SliderColors {
 }
 
 pub(super) fn caption(ui: &Ui, row: Rect, title: &str, description: &str, control_width: f32) {
-    let width = row.width() - control_width - 16.;
+    let width = row.width() - control_width - SPACE_16;
     let y = row.center().y;
-    label(ui, row.left(), y - 10., title, 15.5, 1, FG, width);
-    label(ui, row.left(), y + 11., description, 13., 0, DIM, width);
+    label(
+        ui,
+        row.left(),
+        y - 10.,
+        title,
+        TYPE_ROW,
+        WEIGHT_MEDIUM,
+        FG,
+        width,
+    );
+    label(
+        ui,
+        row.left(),
+        y + 11.,
+        description,
+        TYPE_META,
+        WEIGHT_REGULAR,
+        DIM,
+        width,
+    );
 }
 
 fn toggle(ui: &mut Ui, row: Rect, title: &str, description: &str, value: &mut bool) -> bool {
@@ -116,7 +143,7 @@ fn toggle(ui: &mut Ui, row: Rect, title: &str, description: &str, value: &mut bo
         let down = body.is_pointer_button_down_on() || response.is_pointer_button_down_on();
         ui.painter().set(
             highlight,
-            Shape::rect_filled(bounds, 12., pale(if down { 22 } else { 11 })),
+            Shape::rect_filled(bounds, RADIUS_CARD, pale(if down { 22 } else { 11 })),
         );
     }
     caption(ui, row, title, description, 50.);
@@ -157,8 +184,8 @@ fn intensity(ui: &mut Ui, row: Rect, value: &mut f32, reduced: bool) -> bool {
         row.right_center(),
         Align2::RIGHT_CENTER,
         format!("{:.0}%", *value * 100.),
-        14.,
-        1,
+        TYPE_UI,
+        WEIGHT_MEDIUM,
         if reduced { DIM } else { ACC },
         54.,
     );
@@ -205,19 +232,10 @@ fn scene_rate(ui: &mut Ui, row: Rect, fps: &mut u16, reduced: bool, glass: bool)
 
 impl App {
     pub(super) fn settings(&mut self, ui: &mut Ui, r: Rect) {
-        label(
-            ui,
-            r.left(),
-            r.top() + 20.,
-            "设置",
-            28.,
-            2,
-            FG,
-            r.width() - 300.,
-        );
+        page_title(ui, r.left(), r.top(), "设置", r.width() - 300.);
         if pill(
             ui,
-            rect(r.right() - 292., r.top() + 1., 136., 36.),
+            rect(r.right() - 292., r.top() + 1., 136., CONTROL_HEIGHT),
             Some(S::Link),
             "找回文件",
             false,
@@ -226,7 +244,7 @@ impl App {
         }
         if pill(
             ui,
-            rect(r.right() - 148., r.top() + 1., 148., 36.),
+            rect(r.right() - 148., r.top() + 1., 148., CONTROL_HEIGHT),
             Some(S::Import),
             "批量匹配歌词",
             false,
@@ -314,7 +332,12 @@ impl App {
             );
             if pill(
                 ui,
-                center(clear.right() - 47., clear.center().y, 94., 32.),
+                center(
+                    clear.right() - 47.,
+                    clear.center().y,
+                    94.,
+                    CONTROL_HEIGHT_SMALL,
+                ),
                 None,
                 "清除记录",
                 false,
@@ -322,21 +345,21 @@ impl App {
                 self.clear_history = true;
             }
 
-            ui.add_space(18.);
+            ui.add_space(SPACE_16);
             ui.set_max_width((ui.available_width() - GUTTER).max(1.));
             ui.label(
                 RichText::new(concat!(
                     "空格 播放或暂停    ·    左右键 快进或快退    ·    ",
                     "M 静音    ·    F11 全屏    ·    Esc 返回"
                 ))
-                .font(font(13., 0))
+                .font(font(TYPE_META, WEIGHT_REGULAR))
                 .color(DIM),
             );
             ui.add_space(7.);
             ui.add(
                 Label::new(
                     RichText::new(format!("数据目录    {}", library::data_dir().display()))
-                        .font(font(13., 0))
+                        .font(font(TYPE_META, WEIGHT_REGULAR))
                         .color(DIM),
                 )
                 .wrap()
@@ -359,8 +382,8 @@ impl App {
                 about.left() + 204.,
                 about.center().y,
                 format!("图形后端    {}", self.fx.backend()),
-                13.,
-                0,
+                TYPE_META,
+                WEIGHT_REGULAR,
                 DIM,
                 about.width() - 210.,
             );

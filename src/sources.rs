@@ -1,12 +1,12 @@
 //! Session-only OpenSubsonic account and asynchronous track selection.
 use crate::{
-    design::{ACC, DIM, FG, ON_ACCENT, SERVICE_MINT, WARNING, WINDOW},
+    design::{self, ACC, CONTROL_HEIGHT, DIM, FG, INPUT_HEIGHT, S, SERVICE_MINT, WARNING},
     progressive::Reader,
     provider::{Server, Song, Transfer},
 };
 use egui::{
-    Align, Button, Color32, Context, FontId, Id, Key, Label, Layout, Rect, RichText, ScrollArea,
-    Stroke, TextEdit, Ui, UiBuilder, vec2,
+    Align, Align2, Color32, Context, Id, Key, Label, Layout, Margin, Rect, RichText, ScrollArea,
+    Stroke, TextEdit, Ui, UiBuilder, pos2, vec2,
 };
 use std::{
     sync::{
@@ -24,7 +24,6 @@ mod server_resolver;
 const TEXT: Color32 = FG;
 const MUTED: Color32 = DIM;
 const BLUE: Color32 = ACC;
-const SURFACE: Color32 = WINDOW;
 const KEY_ID: &str = "private-library-key";
 const ADDRESS_ID: &str = "private-library-address";
 const SEARCH_ID: &str = "private-library-search";
@@ -267,7 +266,7 @@ impl Sources {
             .layout(Layout::top_down(Align::Min));
         ui.scope_builder(scope, |ui| {
             ui.set_clip_rect(ui.clip_rect().intersect(rect));
-            ui.spacing_mut().item_spacing = vec2(10., 8.);
+            ui.spacing_mut().item_spacing = vec2(design::SPACE_12, design::SPACE_8);
             ui.visuals_mut().override_text_color = Some(TEXT);
             ui.visuals_mut().selection.stroke.color = BLUE;
             if self.server.is_none() {
@@ -432,8 +431,12 @@ impl Sources {
     }
 
     fn connection(&mut self, ui: &mut Ui) {
-        ui.add_space(8.);
-        ui.label(RichText::new("连接 OpenSubsonic").size(20.).strong());
+        ui.add_space(design::SPACE_8);
+        ui.label(
+            RichText::new("连接 OpenSubsonic")
+                .size(design::TYPE_SECTION)
+                .strong(),
+        );
         ui.label(muted(
             "仅连接你拥有或获授权使用的个人曲库。服务器需支持 API Key 和表单 POST。",
         ));
@@ -441,19 +444,19 @@ impl Sources {
             ui.add(
                 Label::new(
                     RichText::new(format!("连接后将在个人曲库中搜索「{}」", self.query))
-                        .size(14.)
+                        .size(design::TYPE_UI)
                         .color(BLUE),
                 )
                 .truncate(),
             )
             .on_hover_text(&self.query);
         }
-        ui.add_space(12.);
+        ui.add_space(design::SPACE_12);
         let busy = self.pending.is_some();
         let mut connect = false;
         ui.add_enabled_ui(!busy, |ui| {
             let width = ui.available_width();
-            ui.label(RichText::new("服务器地址").size(14.));
+            ui.label(RichText::new("服务器地址").size(design::TYPE_META).strong());
             let address = field(
                 ui,
                 ADDRESS_ID,
@@ -464,8 +467,8 @@ impl Sources {
             if submitted(ui, &address) {
                 ui.memory_mut(|m| m.request_focus(Id::new(KEY_ID)));
             }
-            ui.add_space(8.);
-            ui.label(RichText::new("API Key").size(14.));
+            ui.add_space(design::SPACE_8);
+            ui.label(RichText::new("API Key").size(design::TYPE_META).strong());
             let key = field(ui, KEY_ID, &mut self.key, "粘贴服务器签发的 API Key", width);
             if address.changed() || key.changed() {
                 self.error = None;
@@ -475,11 +478,11 @@ impl Sources {
                 "密钥仅用于本次会话。除本机外，服务器地址必须使用 HTTPS。",
             ));
         });
-        ui.add_space(12.);
+        ui.add_space(design::SPACE_12);
         ui.horizontal(|ui| {
-            connect |= ui.add_enabled(!busy, primary("连接曲库", 116.)).clicked();
+            connect |= capsule(ui, "连接曲库", 116., true, !busy);
             if (!self.address.is_empty() || !self.key.is_empty())
-                && ui.add(secondary("清空账号")).clicked()
+                && capsule(ui, "清空账号", 88., false, true)
             {
                 self.clear(ui.ctx());
                 connect = false;
@@ -595,13 +598,17 @@ impl Sources {
             let mut cancel = false;
             ui.horizontal(|ui| {
                 clipped(ui, &message, ui.available_width() - 76., MUTED);
-                cancel = ui
-                    .add(secondary(if self.pending.is_some() {
+                cancel = capsule(
+                    ui,
+                    if self.pending.is_some() {
                         "取消"
                     } else {
                         "停止"
-                    }))
-                    .clicked();
+                    },
+                    64.,
+                    false,
+                    true,
+                );
             });
             if cancel {
                 if self.pending.is_some() {
@@ -620,7 +627,7 @@ impl Sources {
             }
         }
         if let Some(message) = &self.error {
-            ui.label(RichText::new(message).size(14.).color(WARNING));
+            ui.label(RichText::new(message).size(design::TYPE_UI).color(WARNING));
         }
     }
 
@@ -630,13 +637,13 @@ impl Sources {
             let (dot, _) = ui.allocate_exact_size(vec2(8., 8.), egui::Sense::hover());
             ui.painter().circle_filled(dot.center(), 4., SERVICE_MINT);
             clipped(ui, self.address.trim(), ui.available_width() - 100., MUTED);
-            clear = ui.add(secondary("清空账号")).clicked();
+            clear = capsule(ui, "清空账号", 88., false, true);
         });
         if clear {
             self.clear(ui.ctx());
             return;
         }
-        ui.add_space(4.);
+        ui.add_space(design::SPACE_4);
         let mut search = ui
             .horizontal(|ui| {
                 let width = ui.available_width() - 98.;
@@ -652,7 +659,7 @@ impl Sources {
                     self.invalidate_results();
                 }
                 let idle = self.pending.is_none();
-                let clicked = ui.add_enabled(idle, primary("搜索", 88.)).clicked();
+                let clicked = capsule(ui, "搜索", 88., true, idle);
                 idle && (submitted(ui, &query) || clicked)
             })
             .inner;
@@ -666,11 +673,7 @@ impl Sources {
                     width,
                     MUTED,
                 );
-                if can_shorten
-                    && ui
-                        .add_enabled(self.pending.is_none(), secondary("仅搜歌名"))
-                        .clicked()
-                {
+                if can_shorten && capsule(ui, "仅搜歌名", 104., false, self.pending.is_none()) {
                     self.query = title;
                     search = true;
                 }
@@ -682,16 +685,17 @@ impl Sources {
         self.status(ui);
         if self.songs.is_empty() {
             if self.pending.is_none() && self.error.is_none() {
-                ui.add_space(20.);
-                ui.label(muted(if self.searched {
-                    "没有找到歌曲，试试其他关键词。"
+                let (_, area) = ui.allocate_space(vec2(ui.available_width(), 190.));
+                let (title, hint) = if self.searched {
+                    ("没有找到歌曲", "试试其他关键词，或换用歌手名搜索。")
                 } else {
-                    "输入关键词后按回车或点搜索。"
-                }));
+                    ("搜索个人曲库", "输入关键词后按回车或点搜索。")
+                };
+                design::state_message(ui, area, None, title, hint, 0.09);
             }
             return;
         }
-        ui.add_space(8.);
+        ui.add_space(design::SPACE_8);
         let count = self.songs.len();
         ui.label(muted(if count == 100 {
             "已显示前 100 首".into()
@@ -772,55 +776,128 @@ fn query_part(value: &str) -> String {
 }
 
 fn song_row(ui: &mut Ui, song: &Song, blocked: Option<&'static str>) -> Option<SongAction> {
-    ui.horizontal(|ui| {
-        let width = ui.available_width();
-        // Keep both actions separate and in fixed columns. Drop the duration
-        // before truncating the controls on narrow windows.
-        let gap = ui.spacing().item_spacing.x;
-        let actions = 96. + 64. + 2. * gap;
-        let show_time = width >= actions + gap + 52. + 180.;
-        let details = (width - actions - if show_time { 52. + gap } else { 0. }).max(1.);
-        ui.allocate_ui_with_layout(vec2(details, 52.), Layout::top_down(Align::Min), |ui| {
-            ui.set_width(details);
-            ui.spacing_mut().item_spacing.y = 3.;
-            ui.add(Label::new(RichText::new(&song.title).size(15.).color(TEXT)).truncate())
-                .on_hover_text(&song.title);
-            let byline = if song.album.is_empty() {
-                song.artist.clone()
-            } else {
-                format!("{}  ·  {}", song.artist, song.album)
-            };
-            ui.add(Label::new(muted(&byline)).truncate())
-                .on_hover_text(byline);
-        });
-        if show_time {
-            let time = song.duration.round() as u32;
-            let label = if time == 0 {
-                "—".into()
-            } else {
-                format!("{}:{:02}", time / 60, time % 60)
-            };
-            clipped(ui, &label, 52., MUTED);
-        }
-        let next = ui
-            .add(secondary("下一首播放").min_size(vec2(96., 32.)))
-            .on_hover_text("加入播放队列，当前歌曲继续播放")
-            .clicked();
-        let play = ui
-            .add_enabled(
-                blocked.is_none(),
-                secondary(blocked.unwrap_or("播放")).fill(SURFACE),
-            )
-            .clicked();
-        if next {
-            Some(SongAction::PlayNext)
-        } else if play {
-            Some(SongAction::Play)
-        } else {
-            None
-        }
-    })
-    .inner
+    let width = ui.available_width();
+    let (_, slot) = ui.allocate_space(vec2(width, 54.));
+    let row = Rect::from_min_size(
+        pos2(slot.left(), slot.top() + design::SPACE_2),
+        vec2(
+            slot.width() - design::SPACE_16,
+            slot.height() - 2. * design::SPACE_2,
+        ),
+    );
+    let hot = ui.rect_contains_pointer(row);
+    if let Some(tint) = design::row_highlight(false, false, hot) {
+        ui.painter().rect_filled(row, design::RADIUS_ROW, tint);
+    }
+    let y = row.center().y;
+    let hue = song
+        .id
+        .bytes()
+        .fold(0u32, |a, b| a.wrapping_add(u32::from(b)))
+        % 5;
+    let cover = design::center(row.left() + 38. + 19., y, 38., 38.);
+    ui.painter().rect_filled(
+        cover,
+        design::RADIUS_SMALL,
+        Color32::from_rgb(44 + hue as u8 * 6, 55, 78 + hue as u8 * 4),
+    );
+    design::draw(
+        ui,
+        cover.center().x,
+        cover.center().y,
+        design::ICON_MEDIUM,
+        S::Music,
+        design::pale(168),
+    );
+    let play = design::center(
+        row.right() - design::SPACE_12 - 32.,
+        y,
+        64.,
+        design::CONTROL_HEIGHT_SMALL,
+    );
+    let next = design::center(
+        play.left() - design::SPACE_8 - 48.,
+        y,
+        96.,
+        design::CONTROL_HEIGHT_SMALL,
+    );
+    let title_x = row.left() + 38. + 49.;
+    let time = song.duration.round() as u32;
+    let time_label = if time == 0 {
+        "—".into()
+    } else {
+        format!("{}:{:02}", time / 60, time % 60)
+    };
+    let show_time = next.left() - design::SPACE_16 - 56. - title_x >= 190.;
+    if show_time {
+        design::txt(
+            ui,
+            pos2(next.left() - design::SPACE_16, y),
+            Align2::RIGHT_CENTER,
+            &time_label,
+            design::TYPE_META,
+            design::WEIGHT_REGULAR,
+            MUTED,
+            52.,
+        );
+    }
+    let text_right = if show_time {
+        next.left() - design::SPACE_16 - 56. - design::SPACE_16
+    } else {
+        next.left() - design::SPACE_16
+    };
+    let title_width = (text_right - title_x).max(1.);
+    design::txt(
+        ui,
+        pos2(title_x, y - 9.),
+        Align2::LEFT_CENTER,
+        &song.title,
+        design::TYPE_ROW,
+        design::WEIGHT_MEDIUM,
+        TEXT,
+        title_width,
+    );
+    let byline = if song.album.is_empty() {
+        song.artist.clone()
+    } else {
+        format!("{}  ·  {}", song.artist, song.album)
+    };
+    design::txt(
+        ui,
+        pos2(title_x, y + 10.),
+        Align2::LEFT_CENTER,
+        &byline,
+        design::TYPE_CAPTION,
+        design::WEIGHT_REGULAR,
+        MUTED,
+        title_width,
+    );
+    design::hit(ui, next, "sources-next").on_hover_text("加入播放队列，当前歌曲继续播放");
+    let next = design::pill(ui, next, None, "下一首播放", false);
+    let play = if let Some(blocked) = blocked {
+        ui.painter()
+            .rect_filled(play, play.height() * 0.5, design::pale(23));
+        design::txt(
+            ui,
+            play.center(),
+            Align2::CENTER_CENTER,
+            blocked,
+            design::TYPE_UI,
+            design::WEIGHT_MEDIUM,
+            MUTED,
+            play.width() - 8.,
+        );
+        false
+    } else {
+        design::pill(ui, play, Some(S::PlayFill), "播放", false)
+    };
+    if next {
+        Some(SongAction::PlayNext)
+    } else if play {
+        Some(SongAction::Play)
+    } else {
+        None
+    }
 }
 
 fn field(
@@ -830,19 +907,54 @@ fn field(
     hint: &str,
     width: f32,
 ) -> egui::Response {
-    let width = width.max(60.);
-    let mut output = TextEdit::singleline(value)
-        .id(Id::new(id))
-        .password(id == KEY_ID)
-        .char_limit(2048)
-        .hint_text(muted(hint))
-        .font(FontId::proportional(15.))
-        .background_color(SURFACE)
-        .margin(egui::Margin::symmetric(12, 9))
-        .desired_width(width - 24.)
-        .min_size(vec2(width, 40.))
-        .vertical_align(Align::Center)
-        .show(ui);
+    let width = width.max(120.);
+    let (_, rect) = ui.allocate_space(vec2(width, INPUT_HEIGHT));
+    ui.painter()
+        .rect_filled(rect, design::RADIUS_INPUT, design::PANEL);
+    let edit = Rect::from_min_max(
+        pos2(rect.left() + design::SPACE_12, rect.top()),
+        pos2(rect.right() - design::SPACE_12, rect.bottom()),
+    );
+    let input_id = Id::new(id);
+    let mut output = {
+        let mut area = ui.new_child(
+            UiBuilder::new()
+                .id_salt(input_id)
+                .max_rect(edit)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        TextEdit::singleline(value)
+            .id(input_id)
+            .password(id == KEY_ID)
+            .char_limit(2048)
+            .hint_text(
+                RichText::new(hint)
+                    .size(design::TYPE_INPUT)
+                    .color(design::QUIET),
+            )
+            .font(design::font(design::TYPE_INPUT, design::WEIGHT_REGULAR))
+            .frame(false)
+            .margin(Margin::ZERO)
+            .text_color(FG)
+            .vertical_align(Align::Center)
+            .desired_width(edit.width())
+            .min_size(vec2(edit.width(), INPUT_HEIGHT))
+            .show(&mut area)
+    };
+    let border = if output.response.has_focus() {
+        ACC
+    } else {
+        design::pale(20)
+    };
+    ui.painter().rect_stroke(
+        rect,
+        design::RADIUS_INPUT,
+        Stroke::new(1_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    if output.response.has_focus() {
+        design::focus_ring(ui, rect, design::RADIUS_INPUT);
+    }
     if id == KEY_ID {
         output.state.clear_undoer();
         TextEdit::store_state(ui.ctx(), output.response.id, output.state);
@@ -856,33 +968,41 @@ fn submitted(ui: &Ui, field: &egui::Response) -> bool {
 
 fn clipped(ui: &mut Ui, text: &str, width: f32, color: Color32) {
     let width = width.max(16.);
-    ui.allocate_ui_with_layout(
-        vec2(width, 32.),
-        Layout::left_to_right(Align::Center),
-        |ui| {
-            ui.set_width(width);
-            ui.add(Label::new(RichText::new(text).color(color).size(14.)).truncate());
-        },
+    let (_, row) = ui.allocate_space(vec2(width, design::CONTROL_HEIGHT_SMALL));
+    design::txt(
+        ui,
+        row.left_center(),
+        Align2::LEFT_CENTER,
+        text,
+        design::TYPE_UI,
+        design::WEIGHT_REGULAR,
+        color,
+        width,
     );
 }
 
 fn muted(text: impl Into<String>) -> RichText {
-    RichText::new(text).size(13.).color(MUTED)
+    RichText::new(text).size(design::TYPE_META).color(MUTED)
 }
 
-fn primary(text: &'static str, width: f32) -> Button<'static> {
-    Button::new(RichText::new(text).size(14.).strong().color(ON_ACCENT))
-        .fill(BLUE)
-        .stroke(Stroke::NONE)
-        .corner_radius(10)
-        .min_size(vec2(width, 40.))
-}
-
-fn secondary(text: &'static str) -> Button<'static> {
-    Button::new(RichText::new(text).size(14.).color(BLUE))
-        .stroke(Stroke::NONE)
-        .corner_radius(10)
-        .min_size(vec2(64., 32.))
+fn capsule(ui: &mut Ui, text: &str, width: f32, bright: bool, enabled: bool) -> bool {
+    let (_, r) = ui.allocate_space(vec2(width, CONTROL_HEIGHT));
+    if !enabled {
+        ui.painter()
+            .rect_filled(r, r.height() * 0.5, design::pale(23));
+        design::txt(
+            ui,
+            r.center(),
+            Align2::CENTER_CENTER,
+            text,
+            design::TYPE_UI,
+            design::WEIGHT_MEDIUM,
+            DIM,
+            width - 8.,
+        );
+        return false;
+    }
+    design::pill(ui, r, None, text, bright)
 }
 
 #[cfg(test)]

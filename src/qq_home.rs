@@ -84,8 +84,8 @@ pub(super) fn playlist(
             badge.left() + 20.,
             badge.center().y,
             count,
-            11.5,
-            1,
+            TYPE_TINY,
+            WEIGHT_MEDIUM,
             WHITE,
             width - 23.,
         );
@@ -100,8 +100,8 @@ pub(super) fn playlist(
             r.left(),
             (r.bottom() + art.bottom()) * 0.5,
             item.title.replace(['\u{fe0e}', '\u{fe0f}'], ""),
-            14.5,
-            1,
+            TYPE_CARD,
+            WEIGHT_MEDIUM,
             tint,
             r.width(),
         );
@@ -142,47 +142,44 @@ pub(super) fn new_song(
 ) -> Option<Action> {
     let song = &songs[index];
     ui.push_id(("qq-song-row", index), |ui| {
-        if let Some(action) =
-            song_menu::show(ui, r, index, now.is_some(), song_menu::Item::Song(song))
-        {
+        let metrics = RowMetrics::new(r, r.height() < 52., RowTrailing::MenuOnly);
+        if let Some(action) = song_menu::show_at(
+            ui,
+            r,
+            index,
+            now.is_some(),
+            song_menu::Item::Song(song),
+            metrics.menu_x,
+        ) {
             return Some(action);
         }
         // Same geometry as the local library rows: a numbered marker, cover
         // tile, title and metadata on shared baselines, duration on the right.
-        let row = rect(r.left(), r.top() + 2., r.width() - 16., r.height() - 4.);
-        let more = r.right() - 20.;
-        let duration = more - 44.;
-        let title = r.left() + 87.;
-        let text = duration - 56. - title;
-        let metadata_columns = (text >= 570.).then_some((title + text * 0.46, title + text * 0.69));
-        let title_width =
-            metadata_columns.map_or(duration - 56., |(artist, _)| artist - 16.) - title;
+        let row = metrics.row(r, r);
+        let more = metrics.menu_x;
+        let duration = metrics.duration_x;
+        let title = metrics.title_x;
+        let metadata_columns = metrics.metadata_columns;
+        let title_width = metrics.title_width();
         let hitbox = Rect::from_min_max(row.min, pos2(more - 18., row.bottom()));
         let resp = hit(ui, hitbox, ("song", index, &song.mid));
         let active = now.and_then(|state| state.status(&song.mid));
         let hot = resp.hovered() || resp.has_focus();
         let pressed = resp.is_pointer_button_down_on();
-        if hot || pressed || active.is_some() {
-            let tint = match (active.is_some(), pressed, hot) {
-                (true, true, _) => ACC.gamma_multiply(0.18),
-                (true, false, true) => ACC.gamma_multiply(0.14),
-                (true, false, _) => ACC.gamma_multiply(0.095),
-                (false, true, _) => pale(24),
-                _ => pale(13),
-            };
-            ui.painter().rect_filled(row, 10., tint);
+        if let Some(tint) = row_highlight(active.is_some(), pressed, hot) {
+            ui.painter().rect_filled(row, RADIUS_ROW, tint);
         }
         if resp.has_focus() {
-            focus_ring(ui, row, 10.);
+            focus_ring(ui, row, RADIUS_ROW);
         }
         let y = row.center().y;
-        let number = r.left() + 19.;
+        let number = metrics.number_x;
         if active.is_some() || hot {
             draw(
                 ui,
                 number,
                 y,
-                16.,
+                ICON_SMALL,
                 S::PlayFill,
                 if active.is_some() { ACC } else { FG },
             );
@@ -192,18 +189,18 @@ pub(super) fn new_song(
                 pos2(number, y),
                 Align2::CENTER_CENTER,
                 format!("{}", index + 1),
-                if index >= 999 { 12. } else { 13. },
-                0,
+                if index >= 999 { TYPE_NOTE } else { TYPE_META },
+                WEIGHT_REGULAR,
                 QUIET,
                 30.,
             );
         }
-        let side = if row.height() < 46. { 36. } else { 38. };
-        let cover = center(r.left() + 38. + side * 0.5, y, side, side);
+        let side = metrics.cover_size;
+        let cover = metrics.cover(y);
         let hue = index % 5;
         ui.painter().rect_filled(
             cover,
-            6.,
+            RADIUS_SMALL,
             Color32::from_rgb(44 + hue as u8 * 6, 55, 78 + hue as u8 * 4),
         );
         draw(
@@ -216,12 +213,12 @@ pub(super) fn new_song(
         );
         if hot && active.is_some() {
             ui.painter()
-                .rect_filled(cover, 6., Color32::from_black_alpha(106));
+                .rect_filled(cover, RADIUS_SMALL, Color32::from_black_alpha(106));
             draw(
                 ui,
                 cover.center().x,
                 cover.center().y,
-                18.,
+                ICON_BUTTON,
                 S::PlayFill,
                 WHITE,
             );
@@ -231,17 +228,25 @@ pub(super) fn new_song(
         let stacked =
             metadata_columns.is_none() && !(song.artist.is_empty() && song.album.is_empty());
         let at = pos2(title, if stacked { y - 9.5 } else { y });
-        let (used, elided) = recording_title(ui, at, &song.title, 15., 1, title_color, title_width);
+        let (used, elided) = recording_title(
+            ui,
+            at,
+            &song.title,
+            TYPE_ROW,
+            WEIGHT_MEDIUM,
+            title_color,
+            title_width,
+        );
         if elided {
-            row_tooltip(ui, &resp, at, &song.title, 15., used);
+            row_tooltip(ui, &resp, at, &song.title, TYPE_ROW, used);
         }
         let field = |x: f32, y: f32, text: &str, width: f32| -> f32 {
             if width < 3. || text.is_empty() {
                 return 0.;
             }
             let at = pos2(x, y);
-            let size = if stacked { 12.5 } else { 14. };
-            let line = LabelLayout::single_line(ui, text, size, 0, metadata, width);
+            let size = if stacked { TYPE_CAPTION } else { TYPE_UI };
+            let line = LabelLayout::single_line(ui, text, size, WEIGHT_REGULAR, metadata, width);
             let used = line.width();
             if line.elided() {
                 row_tooltip(ui, &resp, at, text, size, used);
@@ -251,7 +256,12 @@ pub(super) fn new_song(
         };
         if let Some((artist, album)) = metadata_columns {
             field(artist, y, &song.artist, album - artist - 14.);
-            field(album, y, &song.album, duration - album - 56.);
+            field(
+                album,
+                y,
+                &song.album,
+                duration - album - RowMetrics::DURATION_WIDTH,
+            );
         } else if stacked {
             let y = y + 10.5;
             let artist_max = if song.album.is_empty() {
@@ -277,10 +287,10 @@ pub(super) fn new_song(
             pos2(duration, y),
             Align2::RIGHT_CENTER,
             time,
-            13.,
-            0,
+            TYPE_META,
+            WEIGHT_REGULAR,
             metadata,
-            56.,
+            RowMetrics::DURATION_WIDTH,
         );
         resp.clicked().then(|| Action::OnlineSong {
             songs: songs.to_vec(),

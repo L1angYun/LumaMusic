@@ -581,7 +581,16 @@ impl App {
             } else {
                 format!("接下来 · {}", track.title)
             };
-            label(ui, r.left() + 6., y, summary, 14., 1, ACC, r.width() - 93.);
+            label(
+                ui,
+                r.left() + 6.,
+                y,
+                summary,
+                TYPE_UI,
+                WEIGHT_MEDIUM,
+                ACC,
+                r.width() - 93.,
+            );
             if pill(
                 ui,
                 rect(r.right() - 72., y - 15., 70., 30.),
@@ -838,8 +847,8 @@ fn quality_body(
         } else {
             "播放音质"
         },
-        22.,
-        2,
+        TYPE_SECTION,
+        WEIGHT_BOLD,
         FG,
         w - 56.,
     );
@@ -855,7 +864,11 @@ fn quality_body(
         action = Some(OptionAction::Close)
     }
     let hint = quality_hint(d, loaded, rate);
-    ui.label(RichText::new(hint).font(font(14., 0)).color(DIM));
+    ui.label(
+        RichText::new(hint)
+            .font(font(TYPE_UI, WEIGHT_REGULAR))
+            .color(DIM),
+    );
     ui.add_space(4.);
     let columns = 2usize;
     let gap = 8.;
@@ -907,8 +920,8 @@ fn quality_body(
                 r.left() + 10.,
                 r.top() + 14.,
                 q.label(),
-                12.8,
-                2,
+                TYPE_META,
+                WEIGHT_BOLD,
                 color,
                 cell_w - 50.,
             );
@@ -917,8 +930,8 @@ fn quality_body(
                 r.left() + 10.,
                 r.top() + 31.,
                 q.detail(),
-                10.8,
-                0,
+                TYPE_TINY,
+                WEIGHT_REGULAR,
                 if enabled { DIM } else { QUIET },
                 cell_w - 50.,
             );
@@ -939,13 +952,26 @@ fn quality_body(
     if show_catalog {
         if let Some(context) = d.formats.context() {
             let (_, row) = ui.allocate_space(vec2(w, 23.));
-            label(ui, x + 4., row.center().y, &context, 13., 0, DIM, w - 8.);
+            label(
+                ui,
+                x + 4.,
+                row.center().y,
+                &context,
+                TYPE_META,
+                WEIGHT_REGULAR,
+                DIM,
+                w - 8.,
+            );
             ui.interact(row, ui.id().with("catalog-editions"), Sense::hover())
                 .on_hover_text(context);
         }
     }
     if let Some(e) = &d.failed {
-        ui.label(RichText::new(e).font(font(13., 0)).color(WARNING));
+        ui.label(
+            RichText::new(e)
+                .font(font(TYPE_META, WEIGHT_REGULAR))
+                .color(WARNING),
+        );
     }
     if d.active() {
         ui.add_space(4.);
@@ -955,8 +981,8 @@ fn quality_body(
             x + 4.,
             row.center().y,
             d.words.label(),
-            14.,
-            1,
+            TYPE_UI,
+            WEIGHT_MEDIUM,
             DIM,
             w - 163.,
         );

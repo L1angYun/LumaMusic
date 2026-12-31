@@ -269,8 +269,8 @@ impl Collection {
                 c - vec2(0., 41.),
                 Align2::CENTER_CENTER,
                 "还没有导入的歌单",
-                21.,
-                2,
+                TYPE_SECTION,
+                WEIGHT_BOLD,
                 FG,
                 r.width(),
             );
@@ -279,8 +279,8 @@ impl Collection {
                 c - vec2(0., 3.),
                 Align2::CENTER_CENTER,
                 "支持 JSON、CSV、TSV 和 TXT，没找到本地音频的歌曲也会保留。",
-                14.,
-                0,
+                TYPE_UI,
+                WEIGHT_REGULAR,
                 DIM,
                 r.width(),
             );
@@ -298,39 +298,76 @@ impl Collection {
         }
         let x = r.left();
         let y = r.top();
-        // ComboBox::width is a minimum. Bound its layout as well so a long title
-        // cannot cover export, even beside the full set of playback controls.
         let export_width = if r.width() < 730. { 82. } else { 108. };
         let selector_width = (r.width() - 332. - export_width).clamp(120., 340.);
         let mut selected = self.index;
-        ui.scope_builder(
-            UiBuilder::new().max_rect(rect(x, y, selector_width, 38.)),
-            |ui| {
-                ui.spacing_mut().interact_size.y = 34.;
-                ComboBox::from_id_salt("qq-lists")
-                    .width(selector_width)
-                    .truncate()
-                    .selected_text(
-                        RichText::new(&lists[self.index].name)
-                            .font(font(17., 1))
-                            .color(FG),
-                    )
-                    .show_ui(ui, |ui| {
-                        for (i, item) in lists.iter().enumerate() {
-                            ui.selectable_value(
-                                &mut selected,
-                                i,
-                                format!(
-                                    "{}   ·   {}{} 首",
-                                    item.name,
-                                    if item.partial { "部分歌单 " } else { "" },
-                                    item.songs.len()
-                                ),
-                            );
-                        }
-                    });
-            },
+        let selector = rect(x, y, selector_width, CONTROL_HEIGHT_COMPACT);
+        let button = hit(ui, selector, "qq-lists");
+        let popup = Popup::menu(&button);
+        let open = popup.is_open();
+        let hot = button.hovered() || button.has_focus() || open;
+        if hot {
+            let pressed = button.is_pointer_button_down_on() || open;
+            ui.painter()
+                .rect_filled(selector, RADIUS_ROW, pale(if pressed { 25 } else { 15 }));
+        }
+        if button.has_focus() {
+            focus_ring(ui, selector, RADIUS_ROW);
+        }
+        let tint = if open {
+            ACC
+        } else if hot {
+            FG
+        } else {
+            DIM
+        };
+        button.widget_info(|| {
+            WidgetInfo::labeled(
+                WidgetType::Button,
+                button.enabled(),
+                format!("选择歌单：{}", lists[self.index].name),
+            )
+        });
+        let mid_y = selector.center().y;
+        label(
+            ui,
+            x + SPACE_12,
+            mid_y,
+            &lists[self.index].name,
+            TYPE_ROW,
+            WEIGHT_MEDIUM,
+            if open { ACC } else { FG },
+            selector_width - 44.,
         );
+        let cx = selector.right() - SPACE_12 - 6.;
+        let dy = if open { -1.5 } else { 1.5 };
+        ui.painter().add(Shape::line(
+            vec![
+                pos2(cx - 3., mid_y - dy),
+                pos2(cx, mid_y + dy),
+                pos2(cx + 3., mid_y - dy),
+            ],
+            Stroke::new(1.5_f32, tint),
+        ));
+        popup.show(|ui| {
+            ui.set_min_width(240.);
+            ui.spacing_mut().item_spacing.y = 2.;
+            for (i, item) in lists.iter().enumerate() {
+                let is_selected = selected == i;
+                let text = RichText::new(format!(
+                    "{}   ·   {}{} 首",
+                    item.name,
+                    if item.partial { "部分歌单 " } else { "" },
+                    item.songs.len()
+                ))
+                .font(font(TYPE_UI, u8::from(is_selected)))
+                .color(if is_selected { ACC } else { FG });
+                if ui.selectable_label(is_selected, text).clicked() {
+                    selected = i;
+                    ui.close();
+                }
+            }
+        });
         if selected != self.index {
             self.select(selected)
         }
@@ -344,7 +381,16 @@ impl Collection {
         let end = r.right();
         let n = self.playable.len();
         if self.confirm {
-            label(ui, end - 300., y + 17., "移除此歌单？", 14., 1, FG, 115.);
+            label(
+                ui,
+                end - 300.,
+                y + 17.,
+                "移除此歌单？",
+                TYPE_UI,
+                WEIGHT_MEDIUM,
+                FG,
+                115.,
+            );
             if pill(ui, rect(end - 176., y, 78., 34.), None, "取消", false) {
                 self.confirm = false;
             }
@@ -455,11 +501,20 @@ impl Collection {
         let available = controls - x;
         let width = ui
             .painter()
-            .layout_no_wrap(summary.clone(), font(14., 0), DIM)
+            .layout_no_wrap(summary.clone(), font(TYPE_UI, WEIGHT_REGULAR), DIM)
             .size()
             .x;
         if width <= available {
-            label(ui, x, y + 60., summary, 14., 0, DIM, available);
+            label(
+                ui,
+                x,
+                y + 60.,
+                summary,
+                TYPE_UI,
+                WEIGHT_REGULAR,
+                DIM,
+                available,
+            );
         } else {
             // Keep all actions on the same line, even with a pending filter and an undo.
             label(
@@ -467,8 +522,8 @@ impl Collection {
                 x,
                 y + 49.,
                 total,
-                13.,
-                1,
+                TYPE_META,
+                WEIGHT_MEDIUM,
                 if list.partial { ACC } else { FG },
                 available,
             );
@@ -476,7 +531,16 @@ impl Collection {
             if disabled != 0 {
                 compact.push_str(&format!(" · 已停用 {disabled}"));
             }
-            label(ui, x, y + 69., compact, 13., 0, DIM, available);
+            label(
+                ui,
+                x,
+                y + 69.,
+                compact,
+                TYPE_META,
+                WEIGHT_REGULAR,
+                DIM,
+                available,
+            );
         }
         let mut table_top = y + 85.;
         if self.waiting_servers > 0 {
@@ -490,8 +554,8 @@ impl Collection {
                     "{} 首手选版本尚未重连，请连接原服务器后复核。",
                     self.waiting_servers
                 ),
-                13.,
-                0,
+                TYPE_META,
+                WEIGHT_REGULAR,
                 DIM,
                 r.width() - 184.,
             );
@@ -520,8 +584,8 @@ impl Collection {
                 table.center(),
                 Align2::CENTER_CENTER,
                 "没有待处理的歌曲",
-                16.,
-                1,
+                TYPE_ROW,
+                WEIGHT_MEDIUM,
                 DIM,
                 table.width(),
             );
@@ -628,8 +692,8 @@ fn export_button(ui: &mut Ui, area: Rect, partial: bool) -> bool {
         } else {
             "导出歌单"
         },
-        14.,
-        1,
+        TYPE_UI,
+        WEIGHT_MEDIUM,
         FG,
         area.width() - 36.,
     );
@@ -712,8 +776,8 @@ impl ServerRow<'_> {
                 pos2(r.left() + 22., y),
                 Align2::CENTER_CENTER,
                 format!("{:02}", row + 1),
-                13.,
-                0,
+                TYPE_META,
+                WEIGHT_REGULAR,
                 QUIET,
                 36.,
             );
@@ -725,22 +789,40 @@ impl ServerRow<'_> {
         } else {
             title.right()
         };
-        label(ui, x, y - 11., &item.title, 16., 1, FG, end - x - 12.);
+        label(
+            ui,
+            x,
+            y - 11.,
+            &item.title,
+            TYPE_ROW,
+            WEIGHT_MEDIUM,
+            FG,
+            end - x - 12.,
+        );
         let b = self.binding;
         let subtitle = if b.artist.is_empty() {
             format!("手选 · {}", b.title)
         } else {
             format!("手选 · {} · {}", b.artist, b.title)
         };
-        label(ui, x, y + 12., subtitle, 13., 0, DIM, end - x - 12.);
+        label(
+            ui,
+            x,
+            y + 12.,
+            subtitle,
+            TYPE_META,
+            WEIGHT_REGULAR,
+            DIM,
+            end - x - 12.,
+        );
         if album {
             label(
                 ui,
                 end + 4.,
                 y,
                 &b.album,
-                14.,
-                0,
+                TYPE_UI,
+                WEIGHT_REGULAR,
                 DIM,
                 title.right() - end - 18.,
             );
@@ -762,8 +844,8 @@ impl ServerRow<'_> {
             } else {
                 "找回版本"
             },
-            14.,
-            1,
+            TYPE_UI,
+            WEIGHT_MEDIUM,
             ACC,
             74.,
         );
@@ -788,8 +870,8 @@ impl ServerRow<'_> {
                 lyric.center(),
                 Align2::CENTER_CENTER,
                 "找歌词",
-                14.,
-                0,
+                TYPE_UI,
+                WEIGHT_REGULAR,
                 tint,
                 lyric.width(),
             );
@@ -814,8 +896,8 @@ impl ServerRow<'_> {
                 link.left() + 6.,
                 y,
                 if search { "搜索歌曲" } else { "播放" },
-                14.,
-                0,
+                TYPE_UI,
+                WEIGHT_REGULAR,
                 tint,
                 64.,
             );
@@ -871,7 +953,16 @@ fn binding_menu(
     }
     let y = area.center().y;
     if area.width() > 50. {
-        label(ui, area.left() + 10., y, status, 14., 1, tint, 64.);
+        label(
+            ui,
+            area.left() + 10.,
+            y,
+            status,
+            TYPE_UI,
+            WEIGHT_MEDIUM,
+            tint,
+            64.,
+        );
         draw(ui, area.right() - 18., y, 13., S::ExpandList, tint);
     } else {
         draw(ui, area.center().x, y, 19., S::More, tint);
@@ -881,7 +972,7 @@ fn binding_menu(
         ui.set_width(242.);
         ui.label(
             RichText::new(format!("第 {} 首 · {status}", row + 1))
-                .font(font(15., 1))
+                .font(font(TYPE_ROW, WEIGHT_MEDIUM))
                 .color(FG),
         );
         let short = if reason.chars().count() > 96 {
@@ -889,7 +980,14 @@ fn binding_menu(
         } else {
             reason
         };
-        ui.add(Label::new(RichText::new(short).font(font(13., 0)).color(DIM)).wrap());
+        ui.add(
+            Label::new(
+                RichText::new(short)
+                    .font(font(TYPE_META, WEIGHT_REGULAR))
+                    .color(DIM),
+            )
+            .wrap(),
+        );
         ui.separator();
         let manual = matches!(
             entry.binding,

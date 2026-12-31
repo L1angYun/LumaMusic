@@ -15,6 +15,7 @@ const SORT_LABELS: [&str; 6] = [
 
 // The Miuix thumb accepts touch over the outer 24 points, even though the
 // visible indicator and the mouse target are narrower.
+#[cfg(test)]
 const SCROLL_GUTTER: f32 = 24.;
 
 // Keep time and actions in place when metadata moves below the title.
@@ -27,39 +28,31 @@ struct Columns {
     duration: f32,
     heart: f32,
     more: f32,
+    row_height: f32,
 }
 
 impl Columns {
     fn new(r: Rect, compact: bool) -> Self {
-        let number = r.left() + 19.;
-        let cover_size = if compact { 36. } else { 38. };
-        let cover_left = r.left() + 38.;
-        let cover = cover_left + cover_size * 0.5;
-        // Changing only the window height must not switch the text layout.
-        let title = cover_left + 49.;
-        let more = r.right() - SCROLL_GUTTER - 18.;
-        let heart = more - 37.;
-        let duration = heart - 36.;
-        let text = duration - 56. - title;
-        // In a narrow list the artist and album share the second line.
-        // Their sort options remain available through the menu.
-        let metadata_columns = (text >= 570.).then_some((title + text * 0.46, title + text * 0.69));
+        let metrics = RowMetrics::new(r, compact, RowTrailing::LikeAndMenu);
         Self {
-            number,
-            cover,
-            cover_size,
-            title,
-            metadata_columns,
-            duration,
-            heart,
-            more,
+            number: metrics.number_x,
+            cover: metrics.cover_x,
+            cover_size: metrics.cover_size,
+            title: metrics.title_x,
+            metadata_columns: metrics.metadata_columns,
+            duration: metrics.duration_x,
+            heart: metrics.heart_x.unwrap_or(metrics.menu_x),
+            more: metrics.menu_x,
+            row_height: metrics.height,
         }
     }
 
     fn title_width(&self) -> f32 {
         let end = self
             .metadata_columns
-            .map_or(self.duration - 56., |(artist, _)| artist - 16.);
+            .map_or(self.duration - RowMetrics::DURATION_WIDTH, |(artist, _)| {
+                artist - 16.
+            });
         end - self.title
     }
 
@@ -70,13 +63,13 @@ impl Columns {
             pos2(self.number, y),
             Align2::CENTER_CENTER,
             "#",
-            13.,
-            1,
+            TYPE_META,
+            WEIGHT_MEDIUM,
             QUIET,
             30.,
         );
         let mut heading = |kind: u8, anchor: f32, name: &str| {
-            let width = 13. * name.chars().count() as f32 + 4.;
+            let width = TYPE_META * name.chars().count() as f32 + 4.;
             let (left, align) = if kind == 5 {
                 (anchor - width, Align2::RIGHT_CENTER)
             } else {
@@ -92,10 +85,11 @@ impl Columns {
                 } else {
                     13
                 };
-                ui.painter().rect_filled(button.rect, 7, pale(alpha));
+                ui.painter()
+                    .rect_filled(button.rect, RADIUS_BADGE, pale(alpha));
             }
             if focused {
-                focus_ring(ui, button.rect, 7);
+                focus_ring(ui, button.rect, RADIUS_BADGE as u8);
             }
             if button.clicked() {
                 *sort = if *sort == kind { 0 } else { kind };
@@ -120,7 +114,16 @@ impl Columns {
             } else {
                 QUIET
             };
-            txt(ui, pos2(anchor, y), align, name, 13., 1, color, width);
+            txt(
+                ui,
+                pos2(anchor, y),
+                align,
+                name,
+                TYPE_META,
+                WEIGHT_MEDIUM,
+                color,
+                width,
+            );
             if active || hot {
                 let x = left + width + 8.;
                 let d = if kind == 5 { 1. } else { -1. };
@@ -160,10 +163,10 @@ fn sort_picker(ui: &mut Ui, r: Rect, sort: &mut u8) {
     if hot {
         let pressed = button.is_pointer_button_down_on() || open;
         ui.painter()
-            .rect_filled(r, 9, pale(if pressed { 25 } else { 15 }));
+            .rect_filled(r, RADIUS_ROW, pale(if pressed { 25 } else { 15 }));
     }
     if button.has_focus() {
-        focus_ring(ui, r, 9);
+        focus_ring(ui, r, RADIUS_ROW as u8);
     }
     button.widget_info(|| {
         WidgetInfo::labeled(
@@ -180,14 +183,14 @@ fn sort_picker(ui: &mut Ui, r: Rect, sort: &mut u8) {
         DIM
     };
     let y = r.center().y;
-    draw(ui, r.left() + 16., y, 17., S::Sort, tint);
+    draw(ui, r.left() + 16., y, ICON_PILL, S::Sort, tint);
     label(
         ui,
         r.left() + 31.,
         y,
         SORT_LABELS[usize::from(*sort)],
-        14.,
-        1,
+        TYPE_UI,
+        WEIGHT_MEDIUM,
         tint,
         63.,
     );
@@ -203,7 +206,7 @@ fn sort_picker(ui: &mut Ui, r: Rect, sort: &mut u8) {
         for (i, name) in SORT_LABELS.iter().enumerate() {
             let selected = *sort == i as u8;
             let text = RichText::new(*name)
-                .font(font(14., u8::from(selected)))
+                .font(font(TYPE_UI, u8::from(selected)))
                 .color(if selected { ACC } else { FG });
             if ui.selectable_label(selected, text).clicked() {
                 *sort = i as u8;
@@ -260,19 +263,23 @@ fn position_marker(
             ui,
             at.x,
             at.y,
-            17.,
+            ICON_PILL,
             S::PlayFill,
             if active { ACC } else { FG },
         );
     } else {
-        let size = if position < 1000 { 13. } else { 11. };
+        let size = if position < 1000 {
+            TYPE_META
+        } else {
+            TYPE_TINY
+        };
         txt(
             ui,
             at,
             Align2::CENTER_CENTER,
             position.to_string(),
             size,
-            0,
+            WEIGHT_REGULAR,
             QUIET,
             36.,
         );
@@ -316,7 +323,14 @@ fn row_action(ui: &Ui, response: Response, symbol: S, tip: &str, title: &str) ->
     } else {
         DIM
     };
-    draw(ui, at.x, at.y, if held { 16. } else { 18. }, symbol, tint);
+    draw(
+        ui,
+        at.x,
+        at.y,
+        if held { ICON_SMALL } else { ICON_BUTTON },
+        symbol,
+        tint,
+    );
     response.widget_info(|| {
         let name = format!("{tip}，{title}");
         if favorite {
@@ -361,17 +375,25 @@ impl Columns {
             self.metadata_columns.is_none() && !(track.artist.is_empty() && track.album.is_empty());
         let width = self.title_width();
         let at = pos2(self.title, if stacked { y - 9.5 } else { y });
-        let (used, elided) = recording_title(ui, at, &track.title, 15., 1, title_color, width);
+        let (used, elided) = recording_title(
+            ui,
+            at,
+            &track.title,
+            TYPE_ROW,
+            WEIGHT_MEDIUM,
+            title_color,
+            width,
+        );
         if elided {
-            row_tooltip(ui, row, at, &track.title, 15., used);
+            row_tooltip(ui, row, at, &track.title, TYPE_ROW, used);
         }
         let field = |x, y, text: &str, width| {
             if width < 3. || text.is_empty() {
                 return 0.;
             }
             let at = pos2(x, y);
-            let size = if stacked { 12.5 } else { 14. };
-            let line = LabelLayout::single_line(ui, text, size, 0, metadata, width);
+            let size = if stacked { TYPE_CAPTION } else { TYPE_UI };
+            let line = LabelLayout::single_line(ui, text, size, WEIGHT_REGULAR, metadata, width);
             let used = line.width();
             if line.elided() {
                 row_tooltip(ui, row, at, text, size, used);
@@ -381,7 +403,12 @@ impl Columns {
         };
         if let Some((artist, album)) = self.metadata_columns {
             field(artist, y, &track.artist, album - artist - 14.);
-            field(album, y, &track.album, self.duration - album - 56.);
+            field(
+                album,
+                y,
+                &track.album,
+                self.duration - album - RowMetrics::DURATION_WIDTH,
+            );
         } else {
             let y = y + 10.5;
             let artist_max = if track.album.is_empty() {
@@ -565,47 +592,26 @@ impl App {
             )
         };
         let x = r.center().x;
-        let y = r.center().y + if r.height() >= 210. { 0. } else { -25. };
-        if r.height() >= 210. {
-            let c = pos2(x, y - 66.);
-            let alpha = if dropping { 0.19 } else { 0.09 };
-            ui.painter()
-                .circle_filled(c, 28., ACC.gamma_multiply(alpha));
-            draw(ui, x, c.y, 28., symbol, ACC);
-        }
+        let actions_y = state_message(
+            ui,
+            r,
+            Some(symbol),
+            title,
+            hint,
+            if dropping { 0.19 } else { 0.09 },
+        );
         if dropping {
             ui.painter().rect_stroke(
                 r.shrink(2.),
-                18,
+                RADIUS_INPUT,
                 Stroke::new(1.5_f32, ACC.gamma_multiply(0.60)),
                 StrokeKind::Inside,
             );
         }
-        txt(
-            ui,
-            pos2(x, y - 10.),
-            Align2::CENTER_CENTER,
-            title,
-            19.,
-            2,
-            FG,
-            r.width(),
-        );
-        txt(
-            ui,
-            pos2(x, y + 18.),
-            Align2::CENTER_CENTER,
-            hint,
-            14.,
-            0,
-            DIM,
-            r.width(),
-        );
-        let actions_y = y + 64.;
         if import {
             if pill(
                 ui,
-                center(x - 64., actions_y, 132., 36.),
+                center(x - 64., actions_y, 132., CONTROL_HEIGHT),
                 Some(S::AddFolder),
                 "导入文件夹",
                 true,
@@ -614,7 +620,7 @@ impl App {
             }
             if pill(
                 ui,
-                center(x + 72., actions_y, 116., 36.),
+                center(x + 72., actions_y, 116., CONTROL_HEIGHT),
                 Some(S::Add),
                 "添加歌曲",
                 false,
@@ -623,7 +629,7 @@ impl App {
             }
         } else if pill(
             ui,
-            center(x, actions_y, 116., 36.),
+            center(x, actions_y, 116., CONTROL_HEIGHT),
             None,
             if search {
                 "清除搜索"
@@ -678,8 +684,8 @@ impl App {
         let ui = &mut section;
         let compact = r.height() < 260.;
         let y = r.top() + if compact { 18. } else { 20. };
-        let play_rect = center(r.right() - 55., y, 110., 34.);
-        let sort_rect = center(play_rect.left() - 68., y, 112., 34.);
+        let play_rect = center(r.right() - 55., y, 110., CONTROL_HEIGHT_COMPACT);
+        let sort_rect = center(play_rect.left() - 68., y, 112., CONTROL_HEIGHT_COMPACT);
         let cols = Columns::new(r, compact);
         let header = rect(
             r.left(),
@@ -712,12 +718,19 @@ impl App {
         };
         let title_x = r.left() + 2.;
         let count = (!rows.is_empty()).then(|| {
-            LabelLayout::single_line(ui, &format!("{} 首", rows.len()), 13., 0, DIM, 160.)
+            LabelLayout::single_line(
+                ui,
+                &format!("{} 首", rows.len()),
+                TYPE_META,
+                WEIGHT_REGULAR,
+                DIM,
+                160.,
+            )
         });
         let count_w = count.as_ref().map_or(0., LabelLayout::width);
         let reserve = if list_id.is_some() { 62. } else { 22. };
         let max_title = (controls - title_x - count_w - reserve).max(24.);
-        let title = LabelLayout::single_line(ui, heading, 20., 2, FG, max_title);
+        let title = LabelLayout::single_line(ui, heading, TYPE_SECTION, WEIGHT_BOLD, FG, max_title);
         let title_w = title.width();
         if title.elided() {
             ui.interact(
@@ -738,7 +751,7 @@ impl App {
         }
         if let Some(i) = list_id
             && i < self.lib.playlists.len()
-            && icon(ui, controls - 24., y, 17., S::Delete, DIM, "删除歌单")
+            && icon(ui, controls - 24., y, ICON_PILL, S::Delete, DIM, "删除歌单")
         {
             self.delete_list = Some(i);
         }
@@ -752,7 +765,7 @@ impl App {
             None
         };
         let body = Rect::from_min_max(pos2(r.left(), header.bottom() + 2.), r.max);
-        let row_height = if compact { 50. } else { 54. };
+        let row_height = cols.row_height;
         let mut list = ui.new_child(
             UiBuilder::new()
                 .max_rect(body)
@@ -843,18 +856,11 @@ impl App {
                     || more.has_focus()
                     || ui.rect_contains_pointer(row);
                 let pressed = response.is_pointer_button_down_on();
-                if hot || pressed || active {
-                    let tint = match (active, pressed, hot) {
-                        (true, true, _) => ACC.gamma_multiply(0.18),
-                        (true, false, true) => ACC.gamma_multiply(0.14),
-                        (true, false, false) => ACC.gamma_multiply(0.095),
-                        (false, true, _) => pale(24),
-                        _ => pale(13),
-                    };
-                    ui.painter().rect_filled(row, 10, tint);
+                if let Some(tint) = row_highlight(active, pressed, hot) {
+                    ui.painter().rect_filled(row, RADIUS_ROW, tint);
                 }
                 if focused {
-                    focus_ring(ui, row, 10);
+                    focus_ring(ui, row, RADIUS_ROW as u8);
                 }
                 if response.clicked() {
                     play = Some(pos);
@@ -879,8 +885,8 @@ impl App {
                 self.thumb(ui, cover, index);
                 if hover && bars.is_some() {
                     ui.painter()
-                        .rect_filled(cover, 6, Color32::from_black_alpha(106));
-                    draw(ui, cols.cover, y, 18., S::PlayFill, WHITE);
+                        .rect_filled(cover, RADIUS_SMALL, Color32::from_black_alpha(106));
+                    draw(ui, cols.cover, y, ICON_BUTTON, S::PlayFill, WHITE);
                 }
                 let track = &self.lib.tracks[index];
                 response.widget_info(|| {
@@ -904,10 +910,10 @@ impl App {
                     pos2(cols.duration, y),
                     Align2::RIGHT_CENTER,
                     time,
-                    13.,
-                    0,
+                    TYPE_META,
+                    WEIGHT_REGULAR,
                     metadata,
-                    56.,
+                    RowMetrics::DURATION_WIDTH,
                 );
                 let (heart, tip) = if track.favorite {
                     (S::FavoritesFill, "取消喜欢")

@@ -103,8 +103,8 @@ impl Ranks {
                 area.center(),
                 Align2::CENTER_CENTER,
                 self.error.as_deref().unwrap_or("正在读取 QQ 音乐榜单…"),
-                15.,
-                1,
+                TYPE_ROW,
+                WEIGHT_MEDIUM,
                 DIM,
                 area.width() - 40.,
             );
@@ -139,8 +139,8 @@ impl Ranks {
                                 r.center(),
                                 Align2::CENTER_CENTER,
                                 name,
-                                14.,
-                                1,
+                                TYPE_UI,
+                                WEIGHT_MEDIUM,
                                 if on { ACC } else { DIM },
                                 w - 9.,
                             );
@@ -155,7 +155,16 @@ impl Ranks {
         );
         let mut top = area.top() + 44.;
         if let Some(error) = &self.error {
-            label(ui, area.left(), top + 10., error, 13., 1, DIM, area.width());
+            label(
+                ui,
+                area.left(),
+                top + 10.,
+                error,
+                TYPE_META,
+                WEIGHT_MEDIUM,
+                DIM,
+                area.width(),
+            );
             top += 26.;
         }
         let group = &self.groups[self.selected];
@@ -184,8 +193,8 @@ impl Ranks {
                     pos2(r.left() + 25., y),
                     Align2::CENTER_CENTER,
                     format!("{:02}", i + 1),
-                    15.,
-                    1,
+                    TYPE_ROW,
+                    WEIGHT_MEDIUM,
                     if hot { ACC } else { QUIET },
                     42.,
                 );
@@ -204,13 +213,22 @@ impl Ranks {
                     x,
                     if subtitle.is_empty() { y } else { y - 10. },
                     &entry.name,
-                    16.,
-                    1,
+                    TYPE_ROW,
+                    WEIGHT_MEDIUM,
                     if hot { ACC } else { FG },
                     r.width() - 118.,
                 );
                 if !subtitle.is_empty() {
-                    label(ui, x, y + 13., subtitle, 13., 0, DIM, r.width() - 118.);
+                    label(
+                        ui,
+                        x,
+                        y + 13.,
+                        subtitle,
+                        TYPE_META,
+                        WEIGHT_REGULAR,
+                        DIM,
+                        r.width() - 118.,
+                    );
                 }
                 draw(
                     ui,

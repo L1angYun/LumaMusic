@@ -104,8 +104,8 @@ fn anchor_button(ui: &mut Ui, at: Pos2, row: usize, which: usize, chosen: bool, 
         button.center(),
         Align2::CENTER_CENTER,
         ["A", "B"][which],
-        14.,
-        1,
+        TYPE_UI,
+        WEIGHT_MEDIUM,
         if chosen { BASE } else { FG },
         32.,
     );
@@ -140,9 +140,36 @@ impl Editor {
         let x = r.left();
         let top = r.top() + 122.;
         let status = r.bottom() - 76.;
-        label(ui, x + 14., top, "起唱时间", 13., 0, DIM, 86.);
-        label(ui, x + 110., top, "歌词", 13., 0, DIM, 80.);
-        label(ui, r.right() - 95., top, "循环选段", 13., 0, DIM, 86.);
+        label(
+            ui,
+            x + 14.,
+            top,
+            "起唱时间",
+            TYPE_META,
+            WEIGHT_REGULAR,
+            DIM,
+            86.,
+        );
+        label(
+            ui,
+            x + 110.,
+            top,
+            "歌词",
+            TYPE_META,
+            WEIGHT_REGULAR,
+            DIM,
+            80.,
+        );
+        label(
+            ui,
+            r.right() - 95.,
+            top,
+            "循环选段",
+            TYPE_META,
+            WEIGHT_REGULAR,
+            DIM,
+            86.,
+        );
         let list = Rect::from_min_max(pos2(x, top + 18.), pos2(r.right(), status - 23.));
         let (mut child, scroll) = timed_list(ui, list, "lyric-loop-list", locate);
         scroll.show_rows(&mut child, 40., picker.lines.len(), |ui, range| {
@@ -167,14 +194,23 @@ impl Editor {
                     ui.painter().rect_filled(area, 8, fill);
                 }
                 let color = if current == Some(row) { ACC } else { FG };
-                label(ui, x + 14., y, clock(cue(line)), 13., 0, DIM, 92.);
+                label(
+                    ui,
+                    x + 14.,
+                    y,
+                    clock(cue(line)),
+                    TYPE_META,
+                    WEIGHT_REGULAR,
+                    DIM,
+                    92.,
+                );
                 label(
                     ui,
                     x + 110.,
                     y,
                     &line.text,
-                    15.,
-                    1,
+                    TYPE_ROW,
+                    WEIGHT_MEDIUM,
                     color,
                     area.right() - x - 118.,
                 );
@@ -228,7 +264,16 @@ impl Editor {
         } else {
             "选择要反复试听的歌词".to_owned()
         };
-        label(ui, x, status, summary, 14., 1, ACC, r.width());
+        label(
+            ui,
+            x,
+            status,
+            summary,
+            TYPE_UI,
+            WEIGHT_MEDIUM,
+            ACC,
+            r.width(),
+        );
         let y = r.bottom() - 19.;
         let hint = self
             .error
@@ -239,8 +284,8 @@ impl Editor {
             x,
             y,
             hint,
-            13.,
-            0,
+            TYPE_META,
+            WEIGHT_REGULAR,
             if self.error.is_some() { HEART } else { DIM },
             r.width() - 246.,
         );
@@ -479,10 +524,37 @@ impl Alignment {
         let first = x + 14.;
         let after = first + step;
         let lyric = after + step;
-        label(ui, first, top, "原播放时间", 13., 0, DIM, step);
-        label(ui, after, top, "校准后", 13., 0, DIM, step);
-        label(ui, lyric, top, "歌词", 13., 0, DIM, 80.);
-        label(ui, r.right() - 95., top, "标记时间", 13., 0, DIM, 86.);
+        label(
+            ui,
+            first,
+            top,
+            "原播放时间",
+            TYPE_META,
+            WEIGHT_REGULAR,
+            DIM,
+            step,
+        );
+        label(
+            ui,
+            after,
+            top,
+            "校准后",
+            TYPE_META,
+            WEIGHT_REGULAR,
+            DIM,
+            step,
+        );
+        label(ui, lyric, top, "歌词", TYPE_META, WEIGHT_REGULAR, DIM, 80.);
+        label(
+            ui,
+            r.right() - 95.,
+            top,
+            "标记时间",
+            TYPE_META,
+            WEIGHT_REGULAR,
+            DIM,
+            86.,
+        );
         let current_row = position.and_then(|t| {
             let ms = (f64::from(t) * 1000.).round() as i64;
             self.rows
@@ -544,23 +616,41 @@ impl Alignment {
                     first,
                     y,
                     time(self.original(row)),
-                    13.,
-                    0,
+                    TYPE_META,
+                    WEIGHT_REGULAR,
                     DIM,
                     step - 4.,
                 );
                 if self.preview.is_some() {
-                    label(ui, after, y, time(self.at(row)), 13., 1, ACC, step - 4.);
+                    label(
+                        ui,
+                        after,
+                        y,
+                        time(self.at(row)),
+                        TYPE_META,
+                        WEIGHT_MEDIUM,
+                        ACC,
+                        step - 4.,
+                    );
                 } else {
-                    label(ui, after, y, "—", 13., 0, QUIET, step - 4.);
+                    label(
+                        ui,
+                        after,
+                        y,
+                        "—",
+                        TYPE_META,
+                        WEIGHT_REGULAR,
+                        QUIET,
+                        step - 4.,
+                    );
                 }
                 label(
                     ui,
                     lyric,
                     y,
                     body,
-                    15.,
-                    1,
+                    TYPE_ROW,
+                    WEIGHT_MEDIUM,
                     if playing { ACC } else { FG },
                     listen.right() - lyric - 6.,
                 );
@@ -576,7 +666,7 @@ impl Alignment {
         let width = (r.width() - 42.) / 2.;
         for (i, name) in ["A", "B"].iter().enumerate() {
             let left = x + i as f32 * width;
-            label(ui, left, anchors, name, 15., 2, ACC, 20.);
+            label(ui, left, anchors, name, TYPE_ROW, WEIGHT_BOLD, ACC, 20.);
             let value = self.points[i].map_or_else(
                 || {
                     if i == 0 {
@@ -588,7 +678,16 @@ impl Alignment {
                 },
                 |p| format!("{}  →  {}", time(self.original(p.row)), time(p.audio)),
             );
-            label(ui, left + 24., anchors, value, 14., 0, FG, width - 28.);
+            label(
+                ui,
+                left + 24.,
+                anchors,
+                value,
+                TYPE_UI,
+                WEIGHT_REGULAR,
+                FG,
+                width - 28.,
+            );
         }
         if icon(
             ui,
@@ -623,8 +722,8 @@ impl Alignment {
             x,
             footer,
             &hint,
-            13.,
-            0,
+            TYPE_META,
+            WEIGHT_REGULAR,
             if error.is_some() { HEART } else { DIM },
             hint_box.width(),
         );
@@ -644,8 +743,8 @@ impl Alignment {
                 apply.center(),
                 Align2::CENTER_CENTER,
                 "应用到草稿",
-                14.,
-                1,
+                TYPE_UI,
+                WEIGHT_MEDIUM,
                 QUIET,
                 100.,
             );

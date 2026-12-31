@@ -620,14 +620,23 @@ impl App {
         };
         let r_timer = rect(r.right() - 42. - timer_width, y + 7., timer_width, 32.);
         if !self.deck.active() {
-            label(ui, x + 5., y + 22., "播放队列", 20., 2, FG, 90.);
+            label(
+                ui,
+                x + 5.,
+                y + 22.,
+                "播放队列",
+                TYPE_SECTION,
+                WEIGHT_BOLD,
+                FG,
+                90.,
+            );
             label(
                 ui,
                 x + 96.,
                 y + 23.,
                 format!("{} 首", self.queue.len()),
-                14.,
-                1,
+                TYPE_UI,
+                WEIGHT_MEDIUM,
                 DIM,
                 r_timer.left() - x - 104.,
             );
@@ -733,8 +742,8 @@ impl App {
                 c + vec2(0., 18.),
                 Align2::CENTER_CENTER,
                 "队列为空",
-                15.,
-                1,
+                TYPE_ROW,
+                WEIGHT_MEDIUM,
                 DIM,
                 list.width(),
             );
@@ -967,8 +976,8 @@ impl App {
                     pos2(row.right() - 12., y),
                     Align2::RIGHT_CENTER,
                     clock_text(duration),
-                    12.5,
-                    0,
+                    TYPE_CAPTION,
+                    WEIGHT_REGULAR,
                     DIM,
                     tail - 16.,
                 );
@@ -1272,8 +1281,8 @@ impl App {
             pos2(rail.left() - 9., y),
             Align2::RIGHT_CENTER,
             clock_text(at),
-            12.5,
-            1,
+            TYPE_CAPTION,
+            WEIGHT_MEDIUM,
             if cursor.is_some() { ACC } else { DIM },
             width,
         );
@@ -1286,8 +1295,8 @@ impl App {
             } else {
                 "--:--".to_owned()
             },
-            12.5,
-            0,
+            TYPE_CAPTION,
+            WEIGHT_REGULAR,
             DIM,
             width,
         );
@@ -1320,7 +1329,7 @@ impl App {
         } else {
             let hover =
                 ui.ctx()
-                    .animate_bool_with_time(play.id.with("hover"), play.hovered(), 0.12);
+                    .animate_bool_with_time(play.id.with("hover"), play.hovered(), MOTION_FAST);
             let down = ui
                 .ctx()
                 .animate_bool_with_time(play.id.with("down"), pressed, 0.075);

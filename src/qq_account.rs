@@ -308,15 +308,19 @@ fn account_body(ui: &mut Ui, a: &Account) -> Option<Choice> {
         header.left() + 37.,
         c,
         a.name.as_deref().unwrap_or("登录 QQ 音乐"),
-        22.,
-        2,
+        TYPE_SECTION,
+        WEIGHT_BOLD,
         FG,
         w - 77.,
     );
     if icon(ui, header.right() - 12., c, 17., S::Close, DIM, "关闭") {
         choice = Some(Choice::Close)
     }
-    let text = |s: &str| RichText::new(s).font(font(14., 0)).color(DIM);
+    let text = |s: &str| {
+        RichText::new(s)
+            .font(font(TYPE_UI, WEIGHT_REGULAR))
+            .color(DIM)
+    };
     let button = |ui: &mut Ui, s: &str, primary: bool| {
         let (_, r) = ui.allocate_space(vec2(w, 41.));
         pill(ui, r, None, s, primary)
@@ -376,8 +380,8 @@ fn account_body(ui: &mut Ui, a: &Account) -> Option<Choice> {
                                 row.left() + 8.,
                                 row.center().y,
                                 name,
-                                15.,
-                                1,
+                                TYPE_ROW,
+                                WEIGHT_MEDIUM,
                                 FG,
                                 row.width() - 35.,
                             );

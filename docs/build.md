@@ -1,15 +1,15 @@
-# Luma Music 0.9.0 Windows 桌面版构建与验证
+# Luma Music 0.9.1 Windows 桌面版构建与验证
 
-使用播放器可从[发布页](https://github.com/L1angYun/LumaMusic/releases)下载 `LumaMusic-0.9.0-windows-x64-setup.exe` 按向导安装，或者下载 `LumaMusic-0.9.0-windows-x64.zip`，解压到本机可写目录后启动 `LumaMusic.exe`。QQ 音乐的登录、曲目选择和播放控制都在桌面应用内完成。首次使用可参阅[QQ 音乐使用说明](qqmusic.md)。
+使用播放器可从[发布页](https://github.com/L1angYun/LumaMusic/releases)下载 `LumaMusic-0.9.1-windows-x64-setup.exe` 按向导安装，或者下载 `LumaMusic-0.9.1-windows-x64.zip`，解压到本机可写目录后启动 `LumaMusic.exe`。QQ 音乐的登录、曲目选择和播放控制都在桌面应用内完成。首次使用可参阅[QQ 音乐使用说明](qqmusic.md)。
 
 本文在 Windows x64 上使用 PowerShell。构建桌面应用和仅编译 [`luma-core` 共享库](platforms.md)需要的依赖不同。
 
 ## 准备源码
 
-**从发布页下载。** 将 `LumaMusic-0.9.0-source.zip` 和同一版本的 `SHA256SUMS.txt` 放在同一目录。在该目录打开 PowerShell，先核对下载内容。若要校验 Windows 便携包，只需将第一行的文件名换成便携包文件名。
+**从发布页下载。** 将 `LumaMusic-0.9.1-source.zip` 和同一版本的 `SHA256SUMS.txt` 放在同一目录。在该目录打开 PowerShell，先核对下载内容。若要校验 Windows 便携包，只需将第一行的文件名换成便携包文件名。
 
 ```powershell
-$zip = 'LumaMusic-0.9.0-source.zip'
+$zip = 'LumaMusic-0.9.1-source.zip'
 $sums = Get-Content -LiteralPath .\SHA256SUMS.txt -ErrorAction Stop
 $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256 -ErrorAction Stop).Hash
 if ($sums -contains "$hash  $zip") {
@@ -22,8 +22,8 @@ if ($sums -contains "$hash  $zip") {
 校验通过后，将源码包解压到新的目录。项目提供的源码包已包含固定版本的 `vendor/miuix`。GitHub 自动生成的 Source code 压缩包缺少子模块内容。
 
 ```powershell
-Expand-Archive -LiteralPath .\LumaMusic-0.9.0-source.zip -DestinationPath .\luma-source -ErrorAction Stop
-Set-Location .\luma-source\LumaMusic-0.9.0
+Expand-Archive -LiteralPath .\LumaMusic-0.9.1-source.zip -DestinationPath .\luma-source -ErrorAction Stop
+Set-Location .\luma-source\LumaMusic-0.9.1
 ```
 
 **从 Git 检出。** 如果需要修改代码或重新打包，使用 Git 克隆仓库。以下命令获取默认分支。要复现某次发布，请在进入项目目录后、更新子模块前，切换到对应的发布标签。
@@ -35,7 +35,7 @@ git submodule update --init --recursive
 git submodule status -- vendor/miuix
 ```
 
-两种方式都应能在项目根目录找到 `Cargo.lock`、`crates/luma-core/Cargo.toml` 和 `vendor/miuix/Cargo.toml`。0.9.0 固定使用 [miuix-rs 的 `90c0571` 提交](https://github.com/L1angYun/miuix-rs/tree/90c0571827b78b6df38b181f38eeec4799c659c4)。用 Git 检出时，`git submodule status` 应显示 `90c0571827b78b6df38b181f38eeec4799c659c4`，行首为空格。
+两种方式都应能在项目根目录找到 `Cargo.lock`、`crates/luma-core/Cargo.toml` 和 `vendor/miuix/Cargo.toml`。0.9.1 固定使用 [miuix-rs 的 `1f8c8dc` 提交](https://github.com/L1angYun/miuix-rs/tree/1f8c8dc8b852d181b4c9343c300759bf2079c892)。用 Git 检出时，`git submodule status` 应显示 `1f8c8dc8b852d181b4c9343c300759bf2079c892`，行首为空格。
 
 ## 预取依赖并编译桌面应用
 
@@ -157,7 +157,7 @@ git -C vendor/miuix log --oneline HEAD..FETCH_HEAD
 ```powershell
 git status --short --ignore-submodules=none
 git submodule status -- vendor/miuix
-python -B tools/package.py checks/release-0.9.0
+python -B tools/package.py checks/release-0.9.1
 ```
 
 [打包脚本](../tools/package.py)先核对源码中的 `Cargo.toml` 与 `Cargo.lock`，再由[许可清单脚本](../tools/notices.py)离线读取 Windows x64 的实际依赖树。许可文本确定后，脚本用同一组发布文件与卸载程序离线编译 `luma-setup.exe`，并核对安装器内嵌载荷与发布文件逐字节一致、版本号与 `Cargo.toml` 相同。三处都必须指向上文的 `qm-api-rs` 提交。脚本还会核对上游 `LICENSE` 和 `THIRD_PARTY_NOTICES.md` 的内容。只检查第三方声明时，可以单独执行 `python -B tools/notices.py checks/third-party.txt`。
@@ -166,9 +166,9 @@ python -B tools/package.py checks/release-0.9.0
 
 | 输出文件 | 可核对的内容 |
 | --- | --- |
-| `LumaMusic-0.9.0-windows-x64-setup.exe` | 安装程序（未签名），内嵌便携包中同一组文件、版本清单 `install-manifest.json` 与卸载程序 `Uninstall.exe`。默认安装到当前用户的 `%LOCALAPPDATA%\Programs\LumaMusic`，写入 `HKCU` 卸载项与开始菜单快捷方式；升级保留已安装的 `LumaData`，卸载默认也保留。支持 `/S` 静默安装与 `--dir` 指定目录。 |
-| `LumaMusic-0.9.0-windows-x64.zip` | 仅包含 `LumaMusic.exe`、`README.md`、`LICENSE` 和 `THIRD_PARTY_NOTICES.txt`。第三方声明收录依赖许可、固定版本的上游源码链接、上游附带的第三方声明和[项目内改编说明](qm-api-notices.md)。 |
-| `LumaMusic-0.9.0-source.zip` | 包含主仓库及其固定的 miuix-rs 源码。脚本按两个 Git 提交逐项核对路径和内容，包括共享库、原生 QQ 音乐模块、界面模块、安装程序 `crates/luma-installer`、应用图标、GLSL 与 WGSL 着色器、文档和许可证。Cargo 依赖缓存需另行预取。 |
+| `LumaMusic-0.9.1-windows-x64-setup.exe` | 安装程序（未签名），内嵌便携包中同一组文件、版本清单 `install-manifest.json` 与卸载程序 `Uninstall.exe`。默认安装到当前用户的 `%LOCALAPPDATA%\Programs\LumaMusic`，写入 `HKCU` 卸载项与开始菜单快捷方式；升级保留已安装的 `LumaData`，卸载默认也保留。支持 `/S` 静默安装与 `--dir` 指定目录。 |
+| `LumaMusic-0.9.1-windows-x64.zip` | 仅包含 `LumaMusic.exe`、`README.md`、`LICENSE` 和 `THIRD_PARTY_NOTICES.txt`。第三方声明收录依赖许可、固定版本的上游源码链接、上游附带的第三方声明和[项目内改编说明](qm-api-notices.md)。 |
+| `LumaMusic-0.9.1-source.zip` | 包含主仓库及其固定的 miuix-rs 源码。脚本按两个 Git 提交逐项核对路径和内容，包括共享库、原生 QQ 音乐模块、界面模块、安装程序 `crates/luma-installer`、应用图标、GLSL 与 WGSL 着色器、文档和许可证。Cargo 依赖缓存需另行预取。 |
 | `SHA256SUMS.txt` | 安装程序与两个 ZIP 的 SHA-256 校验值。用本文开头的命令分别核对，每次替换 `$zip` 的文件名。 |
 
 源码检查会拒绝 `checks`、`dist`、`target` 和 `LumaData` 等目录，以及常见私人媒体、登录凭据、密钥文件和带私钥标记的文本。它保留 miuix-rs 的文档截图、图标和示例纹理。文件名与标记检查无法识别所有敏感内容，发布前仍需查看提交清单。脚本写完压缩包后会逐项读回校验，再生成校验清单。

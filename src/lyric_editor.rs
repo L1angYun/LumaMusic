@@ -521,7 +521,7 @@ impl Editor {
                     .desired_width(w)
                     .min_size(vec2(w, inner.height()))
                     .cursor_at_end(false)
-                    .font(font(16., 0))
+                    .font(font(TYPE_ROW, WEIGHT_REGULAR))
                     .text_color(FG)
                     .hint_text("在这里粘贴歌词，或载入 LRC、TTML、明文 QRC 文件。")
                     .show(ui);
@@ -742,7 +742,16 @@ impl App {
         } else {
             self.lib.tracks[i].duration
         };
-        label(ui, r.left() + 48., y, clock(position), 15., 1, FG, 92.);
+        label(
+            ui,
+            r.left() + 48.,
+            y,
+            clock(position),
+            TYPE_ROW,
+            WEIGHT_MEDIUM,
+            FG,
+            92.,
+        );
         let width = if auditioning { 84. } else { 104. };
         let right = rect(r.right() - width, y - 17., width, 34.);
         let left = right.translate(vec2(-width - 8., 0.));
@@ -771,8 +780,8 @@ impl App {
             pos2(left.left() - 14., y),
             Align2::RIGHT_CENTER,
             clock_text(duration),
-            13.,
-            0,
+            TYPE_META,
+            WEIGHT_REGULAR,
             DIM,
             55.,
         );
@@ -898,9 +907,27 @@ impl App {
                     } else {
                         ("两点校准", "点歌词提前 2 秒试听，起唱时点 A 或 B。")
                     };
-                    label(ui, x, y + 12., title, 21., 2, FG, 110.);
-                    label(ui, x, y + 40., &caption, 14., 0, DIM, r.width());
-                    label(ui, x + 114., y + 12., help, 14., 0, DIM, r.width() - 220.);
+                    label(ui, x, y + 12., title, TYPE_SECTION, WEIGHT_BOLD, FG, 110.);
+                    label(
+                        ui,
+                        x,
+                        y + 40.,
+                        &caption,
+                        TYPE_UI,
+                        WEIGHT_REGULAR,
+                        DIM,
+                        r.width(),
+                    );
+                    label(
+                        ui,
+                        x + 114.,
+                        y + 12.,
+                        help,
+                        TYPE_UI,
+                        WEIGHT_REGULAR,
+                        DIM,
+                        r.width() - 220.,
+                    );
                     self.editor_player(ui, rect(x, y + 61., r.width(), 42.), &mut ed);
                     if looping {
                         let position = (self.current == Some(ed.index)
@@ -915,7 +942,16 @@ impl App {
                     }
                     return;
                 }
-                label(ui, x, y + 12., "编辑歌词", 21., 2, FG, 128.);
+                label(
+                    ui,
+                    x,
+                    y + 12.,
+                    "编辑歌词",
+                    TYPE_SECTION,
+                    WEIGHT_BOLD,
+                    FG,
+                    128.,
+                );
                 let device = preview_delay(0, self.device_offset());
                 if device != 0 && r.width() > 600. {
                     label(
@@ -923,13 +959,22 @@ impl App {
                         x + 106.,
                         y + 12.,
                         format!("设备延时 {device:+} ms"),
-                        13.,
-                        0,
+                        TYPE_META,
+                        WEIGHT_REGULAR,
                         DIM,
                         r.width() - 458.,
                     );
                 }
-                label(ui, x, y + 40., &caption, 14., 0, DIM, r.width() - 356.);
+                label(
+                    ui,
+                    x,
+                    y + 40.,
+                    &caption,
+                    TYPE_UI,
+                    WEIGHT_REGULAR,
+                    DIM,
+                    r.width() - 356.,
+                );
                 let looping = ed.audition.is_some();
                 if pill(
                     ui,
@@ -977,7 +1022,16 @@ impl App {
                     return;
                 }
                 let controls_y = r.bottom() - 78.;
-                label(ui, x, controls_y, "歌词时间", 14., 1, DIM, 76.);
+                label(
+                    ui,
+                    x,
+                    controls_y,
+                    "歌词时间",
+                    TYPE_UI,
+                    WEIGHT_MEDIUM,
+                    DIM,
+                    76.,
+                );
                 if pill(
                     ui,
                     rect(x + 83., controls_y - 16., 108., 32.),
@@ -997,8 +1051,8 @@ impl App {
                     pos2(x + 239., controls_y),
                     Align2::CENTER_CENTER,
                     delay,
-                    15.,
-                    1,
+                    TYPE_ROW,
+                    WEIGHT_MEDIUM,
                     ACC,
                     90.,
                 );
@@ -1049,8 +1103,8 @@ impl App {
                         x,
                         footer,
                         "放弃尚未保存的修改？",
-                        15.,
-                        1,
+                        TYPE_ROW,
+                        WEIGHT_MEDIUM,
                         FG,
                         r.width() - 248.,
                     );
@@ -1076,8 +1130,8 @@ impl App {
                         x,
                         footer,
                         hint,
-                        13.,
-                        0,
+                        TYPE_META,
+                        WEIGHT_REGULAR,
                         if ed.error.is_some() {
                             HEART
                         } else if looping {
@@ -1111,8 +1165,8 @@ impl App {
                             primary.center(),
                             Align2::CENTER_CENTER,
                             "保存",
-                            14.,
-                            1,
+                            TYPE_UI,
+                            WEIGHT_MEDIUM,
                             QUIET,
                             100.,
                         );

@@ -385,7 +385,16 @@ impl Dialog {
                 } else {
                     "找回服务器版本"
                 };
-                label(ui, x, y + 15., title, 21., 2, FG, r.width() - 60.);
+                label(
+                    ui,
+                    x,
+                    y + 15.,
+                    title,
+                    TYPE_SECTION,
+                    WEIGHT_BOLD,
+                    FG,
+                    r.width() - 60.,
+                );
                 if icon(ui, r.right() - 13., y + 15., 17., S::Close, DIM, "关闭") {
                     return Some(Intent::Cancel);
                 }
@@ -395,8 +404,8 @@ impl Dialog {
                         x,
                         y + 65.,
                         "先连接自己的 OpenSubsonic 曲库，再回来核对录音。",
-                        15.,
-                        1,
+                        TYPE_ROW,
+                        WEIGHT_MEDIUM,
                         FG,
                         r.width(),
                     );
@@ -405,8 +414,8 @@ impl Dialog {
                         x,
                         y + 99.,
                         "连接后点右上角的「返回选版本」，继续处理这份歌单。",
-                        14.,
-                        0,
+                        TYPE_UI,
+                        WEIGHT_REGULAR,
                         DIM,
                         r.width(),
                     );
@@ -415,8 +424,8 @@ impl Dialog {
                         x,
                         y + 130.,
                         "服务器地址和授权不会保存到歌单。",
-                        14.,
-                        0,
+                        TYPE_UI,
+                        WEIGHT_REGULAR,
                         DIM,
                         r.width(),
                     );
@@ -451,7 +460,16 @@ impl Dialog {
     }
     fn batch(&self, ui: &mut Ui, r: Rect) -> Option<Intent> {
         let (x, y) = (r.left(), r.top());
-        label(ui, x, y + 58., &self.target.name, 16., 1, FG, r.width());
+        label(
+            ui,
+            x,
+            y + 58.,
+            &self.target.name,
+            TYPE_ROW,
+            WEIGHT_MEDIUM,
+            FG,
+            r.width(),
+        );
         let (line, hint, submit) = match &self.phase {
             Phase::Checking(done, total, ok) => (
                 format!("已核对 {done} / {total} 首，找回 {ok} 首"),
@@ -484,8 +502,8 @@ impl Dialog {
             x,
             y + 96.,
             line,
-            15.,
-            1,
+            TYPE_ROW,
+            WEIGHT_MEDIUM,
             if matches!(&self.phase, Phase::Failed(_)) {
                 HEART
             } else {
@@ -493,7 +511,16 @@ impl Dialog {
             },
             r.width(),
         );
-        label(ui, x, y + 128., hint, 14., 0, DIM, r.width());
+        label(
+            ui,
+            x,
+            y + 128.,
+            hint,
+            TYPE_UI,
+            WEIGHT_REGULAR,
+            DIM,
+            r.width(),
+        );
         let close = if matches!(&self.phase, Phase::Checking(..)) {
             "停止核对"
         } else if matches!(&self.phase, Phase::Finished(..)) {
@@ -533,15 +560,15 @@ impl Dialog {
             row + 1,
             tags(&src.title, &src.artist, &src.album)
         );
-        label(ui, x, y + 59., source, 15., 1, FG, w - 78.);
+        label(ui, x, y + 59., source, TYPE_ROW, WEIGHT_MEDIUM, FG, w - 78.);
         if src.duration > 0. {
             txt(
                 ui,
                 pos2(r.right(), y + 59.),
                 Align2::RIGHT_CENTER,
                 clock_text(src.duration),
-                14.,
-                0,
+                TYPE_UI,
+                WEIGHT_REGULAR,
                 DIM,
                 74.,
             );
@@ -554,7 +581,7 @@ impl Dialog {
             edit,
             TextEdit::singleline(&mut self.query)
                 .id_salt("server-version-input")
-                .font(font(15., 0))
+                .font(font(TYPE_ROW, WEIGHT_REGULAR))
                 .frame(false)
                 .margin(Margin::ZERO)
                 .vertical_align(Align::Center)
@@ -610,8 +637,8 @@ impl Dialog {
                 area.center(),
                 Align2::CENTER_CENTER,
                 hint,
-                15.,
-                0,
+                TYPE_ROW,
+                WEIGHT_REGULAR,
                 DIM,
                 area.width() - 30.,
             );
@@ -665,8 +692,8 @@ impl Dialog {
                             left,
                             top + 17.,
                             &item.song.title,
-                            15.5,
-                            1,
+                            TYPE_ROW,
+                            WEIGHT_MEDIUM,
                             if selected { ACC } else { FG },
                             limit,
                         );
@@ -675,8 +702,8 @@ impl Dialog {
                             left,
                             top + 39.,
                             tags("", &item.song.artist, &item.song.album),
-                            13.,
-                            0,
+                            TYPE_META,
+                            WEIGHT_REGULAR,
                             DIM,
                             limit,
                         );
@@ -685,8 +712,8 @@ impl Dialog {
                             left,
                             top + 59.,
                             &item.reason,
-                            12.,
-                            0,
+                            TYPE_NOTE,
+                            WEIGHT_REGULAR,
                             if item.exact { ACC } else { DIM },
                             limit,
                         );
@@ -696,8 +723,8 @@ impl Dialog {
                                 pos2(cell.right() - 16., top + 26.),
                                 Align2::RIGHT_CENTER,
                                 clock_text(item.song.duration),
-                                14.,
-                                0,
+                                TYPE_UI,
+                                WEIGHT_REGULAR,
                                 DIM,
                                 66.,
                             );
@@ -725,8 +752,8 @@ impl Dialog {
                 x,
                 b + 18.,
                 hint,
-                14.,
-                0,
+                TYPE_UI,
+                WEIGHT_REGULAR,
                 if !item.exact && self.checked {
                     HEART
                 } else {
@@ -759,8 +786,8 @@ impl Dialog {
                 x,
                 b + 18.,
                 "先选录音，再绑定到这一行。",
-                14.,
-                0,
+                TYPE_UI,
+                WEIGHT_REGULAR,
                 DIM,
                 w - 236.,
             );

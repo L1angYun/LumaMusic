@@ -223,6 +223,7 @@ impl App {
                     self.qq
                         .set_playback(self.deck.current_mid(), self.engine.is_playing());
                     self.qq.server_ready(self.sources.ready_versions());
+                    let current = self.selected_track().is_some();
                     if let Some(a) = self.qq.show(
                         ui,
                         body,
@@ -231,6 +232,7 @@ impl App {
                         self.glass,
                         self.reduced,
                         has_background,
+                        current,
                     ) {
                         match a {
                             qqview::Action::Play(i) => {
@@ -302,9 +304,14 @@ impl App {
                             qqview::Action::Quality => self.deck.options = true,
                         }
                     }
+                    if self.page == Page::Qq
+                        && let Some(banner) = self.qq.take_hero()
+                    {
+                        self.hero(ui, banner);
+                    }
                 }
                 Page::Server => {
-                    label(ui, x, y + 20., "个人服务器", 28., 2, FG, w);
+                    page_title(ui, x, y, "个人服务器", w);
                     self.version_return(ui, body);
                     if let Some(selection) = self
                         .sources
@@ -387,8 +394,11 @@ impl App {
         let hover = if self.reduced {
             f32::from(response.hovered())
         } else {
-            ui.ctx()
-                .animate_bool_with_time(response.id.with("hover"), response.hovered(), 0.12)
+            ui.ctx().animate_bool_with_time(
+                response.id.with("hover"),
+                response.hovered(),
+                MOTION_FAST,
+            )
         };
         let alpha = if response.is_pointer_button_down_on() {
             25
@@ -468,7 +478,7 @@ impl App {
             TITLE_Y,
             "Luma Music",
             if r.width() < 192. { 16. } else { 18. },
-            2,
+            WEIGHT_BOLD,
             FG,
             r.width() - 66.,
         );
@@ -477,7 +487,16 @@ impl App {
             (layout.library, "我的音乐"),
             (layout.playlists, "我的歌单"),
         ] {
-            label(ui, left + 12., first.top() - 18., name, 12., 1, QUIET, 90.);
+            label(
+                ui,
+                left + 12.,
+                first.top() - 18.,
+                name,
+                TYPE_NOTE,
+                WEIGHT_MEDIUM,
+                QUIET,
+                90.,
+            );
         }
         let row = |first: Rect, n: usize| first.translate(vec2(0., layout.stride * n as f32));
         self.nav(ui, layout.services, Page::Qq, "QQ 音乐", S::MusicNote);
@@ -517,8 +536,8 @@ impl App {
                 left + NAV_TEXT,
                 r.center().y,
                 "新建歌单",
-                14.,
-                0,
+                TYPE_UI,
+                WEIGHT_REGULAR,
                 tint,
                 r.width() - NAV_TEXT - 10.,
             );
@@ -634,7 +653,7 @@ impl App {
             edit,
             TextEdit::singleline(&mut self.query)
                 .id(id)
-                .font(font(14., 0))
+                .font(font(TYPE_UI, WEIGHT_REGULAR))
                 .text_color(FG)
                 .hint_text(RichText::new("搜索曲库，按回车搜 QQ 音乐").color(DIM))
                 .frame(false)
@@ -674,8 +693,8 @@ impl App {
                 key.center(),
                 Align2::CENTER_CENTER,
                 "Ctrl K",
-                11.,
-                1,
+                TYPE_TINY,
+                WEIGHT_MEDIUM,
                 DIM,
                 40.,
             );
@@ -746,7 +765,7 @@ impl App {
                 focus_outline(ui, back, 18.);
             }
             draw(ui, x + 12., y, 18., S::ChevronBackward, tint);
-            label(ui, x + 28., y, "曲库", 14., 1, tint, 40.);
+            label(ui, x + 28., y, "曲库", TYPE_UI, WEIGHT_MEDIUM, tint, 40.);
             if button.on_hover_text("返回曲库").clicked() {
                 self.page = Page::Home;
                 self.query.clear();
@@ -868,7 +887,7 @@ impl App {
             ui.ctx().animate_bool_with_time_and_easing(
                 response.id,
                 response.hovered() || response.has_focus(),
-                0.24,
+                MOTION_STANDARD,
                 |x| x * x * (3. - 2. * x),
             )
         };
@@ -913,7 +932,16 @@ impl App {
         };
         let status = if playing { ACC } else { pale(202) };
         draw(ui, x + 8., y + h * 0.15, 16., S::SoundWave, status);
-        label(ui, x + 23., y + h * 0.15, sub, 13., 1, status, 172.);
+        label(
+            ui,
+            x + 23.,
+            y + h * 0.15,
+            sub,
+            TYPE_META,
+            WEIGHT_MEDIUM,
+            status,
+            172.,
+        );
         hero_label(
             ui,
             pos2(x, y + h * 0.36),
@@ -981,7 +1009,16 @@ impl App {
             focus_outline(ui, enter, 18.);
         }
         draw(ui, enter.left() + 29., by, 17., S::ZoomInFullScreen, FG);
-        label(ui, enter.left() + 44., by, "沉浸播放", 14., 1, FG, 78.);
+        label(
+            ui,
+            enter.left() + 44.,
+            by,
+            "沉浸播放",
+            TYPE_UI,
+            WEIGHT_MEDIUM,
+            FG,
+            78.,
+        );
         if action.clicked() {
             self.open_player(true);
         }
@@ -1115,7 +1152,7 @@ impl App {
             };
             let w = (ui
                 .painter()
-                .layout_no_wrap(s.into(), font(14., 1), FG)
+                .layout_no_wrap(s.into(), font(TYPE_UI, WEIGHT_MEDIUM), FG)
                 .size()
                 .x
                 + 44.)
@@ -1142,8 +1179,8 @@ impl App {
                 t.center(),
                 Align2::CENTER_CENTER,
                 s,
-                14.,
-                1,
+                TYPE_UI,
+                WEIGHT_MEDIUM,
                 WHITE,
                 w - 22.,
             );

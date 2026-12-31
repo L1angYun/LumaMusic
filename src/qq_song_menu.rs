@@ -35,19 +35,23 @@ impl Item<'_> {
     }
 }
 
-pub(super) fn show(
+/// Same menu anchored at an explicit horizontal centre, so rows that share
+/// [`crate::design::RowMetrics`] keep their overflow button on the same
+/// vertical rail across pages.
+pub(super) fn show_at(
     ui: &mut Ui,
     bounds: Rect,
     slot: usize,
     has_queue: bool,
     item: Item<'_>,
+    menu_x: f32,
 ) -> Option<Action> {
     let (mid, artist, album, album_mid) = item.fields();
     if mid.is_empty() {
         return None;
     }
     ui.push_id(("qq-song-menu-row", slot), |ui| {
-        let area = center(bounds.right() - 20., bounds.center().y, 36., 36.);
+        let area = center(menu_x, bounds.center().y, 36., 36.);
         let button = hit(ui, area, ("qq-song-menu", slot, mid)).on_hover_text("更多操作");
         let popup = Popup::menu(&button);
         if ui.rect_contains_pointer(bounds) && ui.input(|i| i.pointer.secondary_clicked()) {
@@ -61,7 +65,7 @@ pub(super) fn show(
             ui,
             area.center().x,
             area.center().y,
-            18.,
+            ICON_BUTTON,
             S::More,
             if hot { FG } else { DIM },
         );

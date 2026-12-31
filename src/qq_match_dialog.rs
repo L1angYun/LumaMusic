@@ -97,14 +97,23 @@ impl Dialog {
                 let (_, r) = ui.allocate_space(size);
                 let x = r.left();
                 let y = r.top();
-                label(ui, x, y + 14., "更正版本", 21., 2, FG, 96.);
+                label(
+                    ui,
+                    x,
+                    y + 14.,
+                    "更正版本",
+                    TYPE_SECTION,
+                    WEIGHT_BOLD,
+                    FG,
+                    96.,
+                );
                 label(
                     ui,
                     x + 110.,
                     y + 15.,
                     format!("{}   ·   {}", entry.status(), entry.reason(tracks)),
-                    13.,
-                    0,
+                    TYPE_META,
+                    WEIGHT_REGULAR,
                     DIM,
                     r.width() - 152.,
                 );
@@ -116,8 +125,8 @@ impl Dialog {
                     x,
                     y + 52.,
                     format!("第 {} 首   ·   {}", self.row + 1, song.title),
-                    17.,
-                    1,
+                    TYPE_ROW,
+                    WEIGHT_MEDIUM,
                     FG,
                     r.width() - 80.,
                 );
@@ -126,8 +135,8 @@ impl Dialog {
                     pos2(r.right(), y + 52.),
                     Align2::RIGHT_CENTER,
                     duration(song.duration),
-                    15.,
-                    1,
+                    TYPE_ROW,
+                    WEIGHT_MEDIUM,
                     DIM,
                     76.,
                 );
@@ -136,8 +145,8 @@ impl Dialog {
                     x,
                     y + 77.,
                     metadata(&song.artist, &song.album),
-                    14.,
-                    0,
+                    TYPE_UI,
+                    WEIGHT_REGULAR,
                     DIM,
                     r.width(),
                 );
@@ -173,7 +182,7 @@ impl Dialog {
             edit,
             TextEdit::singleline(&mut self.query)
                 .id(ui.make_persistent_id(("qq-version-query", self.row)))
-                .font(font(15., 0))
+                .font(font(TYPE_ROW, WEIGHT_REGULAR))
                 .frame(false)
                 .char_limit(160)
                 .hint_text(RichText::new("在本地曲库搜索歌名、歌手、专辑或文件名").color(QUIET))
@@ -221,8 +230,8 @@ impl Dialog {
             r.left(),
             r.top() + 16.,
             heading,
-            14.,
-            1,
+            TYPE_UI,
+            WEIGHT_MEDIUM,
             FG,
             r.width() - 134.,
         );
@@ -263,8 +272,8 @@ impl Dialog {
                 area.center(),
                 Align2::CENTER_CENTER,
                 hint,
-                15.,
-                0,
+                TYPE_ROW,
+                WEIGHT_REGULAR,
                 DIM,
                 area.width(),
             );
@@ -344,8 +353,8 @@ impl Dialog {
             info.left(),
             info.center().y,
             &hint,
-            13.,
-            0,
+            TYPE_META,
+            WEIGHT_REGULAR,
             if self.unavailable { HEART } else { DIM },
             info.width(),
         );
@@ -376,8 +385,8 @@ impl Dialog {
                 } else {
                     "绑定此版本"
                 },
-                14.,
-                1,
+                TYPE_UI,
+                WEIGHT_MEDIUM,
                 QUIET,
                 confirm.width(),
             );
@@ -444,8 +453,8 @@ fn candidate(
         start,
         y - 22.,
         &t.title,
-        16.,
-        1,
+        TYPE_ROW,
+        WEIGHT_MEDIUM,
         FG,
         end - start - if current { 149. } else { 78. },
     );
@@ -455,8 +464,8 @@ fn candidate(
             pos2(end - 79., y - 22.),
             Align2::RIGHT_CENTER,
             "当前版本",
-            13.,
-            1,
+            TYPE_META,
+            WEIGHT_MEDIUM,
             ACC,
             66.,
         );
@@ -466,8 +475,8 @@ fn candidate(
         pos2(end, y - 22.),
         Align2::RIGHT_CENTER,
         duration(t.duration),
-        14.,
-        1,
+        TYPE_UI,
+        WEIGHT_MEDIUM,
         DIM,
         70.,
     );
@@ -477,8 +486,8 @@ fn candidate(
         start,
         y + 1.,
         format!("{}   ·   {file}", metadata(&t.artist, &t.album)),
-        13.,
-        0,
+        TYPE_META,
+        WEIGHT_REGULAR,
         DIM,
         end - start,
     );
@@ -487,8 +496,8 @@ fn candidate(
         start,
         y + 22.,
         reason,
-        13.,
-        0,
+        TYPE_META,
+        WEIGHT_REGULAR,
         if selected { ACC } else { DIM },
         end - start,
     );

@@ -203,8 +203,8 @@ impl MoreSongs {
                     row.left(),
                     row.center().y,
                     error,
-                    13.,
-                    0,
+                    TYPE_META,
+                    WEIGHT_REGULAR,
                     DIM,
                     rect.left() - row.left() - 8.,
                 );
@@ -275,6 +275,23 @@ pub struct QqView {
     share_list_count: usize,
     index_size: usize,
     reset_scroll: [bool; 3],
+    hero_rect: Option<Rect>,
+}
+
+/// Reserve the same now-playing banner used by the local library above the
+/// QQ 音乐 recommendation feed. It stays proportional so compact windows
+/// still show the first recommendation rows below it.
+fn hero_regions(content: Rect) -> (Rect, Rect) {
+    let height = (content.height() * 0.28 + 24.).clamp(136., 214.);
+    let banner = rect(
+        content.left(),
+        content.top(),
+        content.width(),
+        height.min(content.width() * 0.31).round(),
+    );
+    let mut feed = content;
+    feed.min.y = banner.bottom() + (banner.height() * 0.10).clamp(14., 22.);
+    (banner, feed)
 }
 
 impl QqView {
@@ -295,6 +312,12 @@ impl QqView {
             section: 4,
             ..Default::default()
         }
+    }
+    /// The banner rect reserved by the last `show` call, if the recommendation
+    /// feed is visible and a song is in focus. The shell paints the shared
+    /// now-playing hero there.
+    pub fn take_hero(&mut self) -> Option<Rect> {
+        self.hero_rect.take()
     }
     pub fn set_playback(&mut self, mid: Option<&str>, playing: bool) {
         self.playing = mid.map(|v| song_menu::Current {
@@ -415,14 +438,23 @@ impl QqView {
         };
         let compact = r.height() < 148.;
         let line = if compact { 26. } else { 32. };
-        label(ui, x, y + 15., title, 19., 2, FG, r.width());
+        label(
+            ui,
+            x,
+            y + 15.,
+            title,
+            TYPE_EMPTY_TITLE,
+            WEIGHT_BOLD,
+            FG,
+            r.width(),
+        );
         label(
             ui,
             x,
             y + 15. + line,
             format!("{kind}编号  {identifier}"),
-            14.,
-            0,
+            TYPE_UI,
+            WEIGHT_REGULAR,
             DIM,
             r.width(),
         );
@@ -498,7 +530,16 @@ impl QqView {
             }
         };
         if r.bottom() - top >= 71. {
-            label(ui, x, top + 60., detail, 14., 0, DIM, r.width());
+            label(
+                ui,
+                x,
+                top + 60.,
+                detail,
+                TYPE_UI,
+                WEIGHT_REGULAR,
+                DIM,
+                r.width(),
+            );
         }
         None
     }
@@ -601,10 +642,12 @@ impl QqView {
         glass: bool,
         reduced: bool,
         background: bool,
+        current: bool,
     ) -> Option<Action> {
         self.poll(ui.ctx());
         self.more.poll(&mut self.hits[0]);
         self.albums.poll(ui.ctx());
+        self.hero_rect = None;
         ui.scope_builder(
             UiBuilder::new()
                 .id_salt("qq-search-page")
@@ -639,20 +682,11 @@ impl QqView {
                 };
                 let tabs_y = y + if compact { 40. } else { 52. };
                 let tabs_height = if compact { 36. } else { 38. };
-                label(
-                    ui,
-                    x,
-                    y + 20.,
-                    "QQ 音乐",
-                    28.,
-                    2,
-                    FG,
-                    (title_right - 22. - x).max(0.),
-                );
+                page_title(ui, x, y, "QQ 音乐", (title_right - 22. - x).max(0.));
                 let pill_y = y + 1.;
                 if pill(
                     ui,
-                    rect(right - account_width, pill_y, account_width, 36.),
+                    rect(right - account_width, pill_y, account_width, CONTROL_HEIGHT),
                     (!compact_width).then_some(S::ContactsCircleFill),
                     match self.account.as_deref() {
                         None => "登录 QQ 音乐",
@@ -665,7 +699,7 @@ impl QqView {
                 }
                 if pill(
                     ui,
-                    rect(import_x, pill_y, action_width, 36.),
+                    rect(import_x, pill_y, action_width, CONTROL_HEIGHT),
                     (!compact_width).then_some(S::Import),
                     "导入歌单",
                     false,
@@ -675,7 +709,7 @@ impl QqView {
                 if r.width() >= 530.
                     && pill(
                         ui,
-                        rect(quality_x, pill_y, 94., 36.),
+                        rect(quality_x, pill_y, 94., CONTROL_HEIGHT),
                         Some(S::SoundWave),
                         "音质",
                         false,
@@ -720,15 +754,27 @@ impl QqView {
                     && self.detail.is_none()
                     && right - tab_rect.right() >= 192.
                 {
-                    let y = tabs_y + (tabs_height - 34.) * 0.5;
-                    if pill(ui, rect(right - 190., y, 91., 34.), None, "每日推荐", false) {
+                    let y = tabs_y + (tabs_height - CONTROL_HEIGHT_COMPACT) * 0.5;
+                    if pill(
+                        ui,
+                        rect(right - 190., y, 91., CONTROL_HEIGHT_COMPACT),
+                        None,
+                        "每日推荐",
+                        false,
+                    ) {
                         return Some(Action::Daily);
                     }
-                    if pill(ui, rect(right - 91., y, 91., 34.), None, "我的歌单", false) {
+                    if pill(
+                        ui,
+                        rect(right - 91., y, 91., CONTROL_HEIGHT_COMPACT),
+                        None,
+                        "我的歌单",
+                        false,
+                    ) {
                         return Some(Action::MyPlaylists);
                     }
                 }
-                let gap = if compact { 10. } else { 16. };
+                let gap = if compact { SPACE_12 } else { SPACE_16 };
                 let top = tabs_y + tabs_height + gap;
                 let content = rect(x, top, r.width(), r.bottom() - top);
                 if let Some(detail) = &mut self.detail {
@@ -744,6 +790,11 @@ impl QqView {
                     };
                 }
                 if self.section == 4 {
+                    if current {
+                        let (banner, feed) = hero_regions(content);
+                        self.hero_rect = Some(banner);
+                        return phone::show(ui, feed, &mut self.phone, self.playing);
+                    }
                     return phone::show(ui, content, &mut self.phone, self.playing);
                 }
                 if self.section == 3 {
@@ -756,7 +807,16 @@ impl QqView {
                 if self.section == 1 {
                     return self.collection.show(ui, content, tracks, lists);
                 }
-                let bar = rect(x, top, r.width(), if compact { 42. } else { 46. });
+                let bar = rect(
+                    x,
+                    top,
+                    r.width(),
+                    if compact {
+                        INPUT_HEIGHT_COMPACT
+                    } else {
+                        INPUT_HEIGHT
+                    },
+                );
                 self.search_bar(ui, bar, glass, reduced);
                 let top = bar.bottom() + gap;
                 let body = rect(x, top, r.width(), r.bottom() - top);
@@ -781,50 +841,53 @@ impl QqView {
             if len == 0 {
                 continue;
             }
-            let tab = rect(start, r.top(), tab_width, 33.);
+            let tab = rect(start, r.top(), tab_width, CONTROL_HEIGHT_SMALL);
             let resp = hit(ui, tab, ("qq-type", index));
             if resp.clicked() {
                 self.category = index;
             }
             let on = self.category == index;
             if on || resp.hovered() || resp.has_focus() {
-                ui.painter()
-                    .rect_filled(tab, 12., if on { OPTION_SELECTED } else { pale(13) });
+                ui.painter().rect_filled(
+                    tab,
+                    RADIUS_CARD,
+                    if on { OPTION_SELECTED } else { pale(13) },
+                );
             }
             txt(
                 ui,
                 tab.center(),
                 Align2::CENTER_CENTER,
                 format!("{kind}  {len}"),
-                14.,
-                1,
+                TYPE_UI,
+                WEIGHT_MEDIUM,
                 if on { ACC } else { DIM },
                 tab_width - 4.,
             );
-            start += tab_width + 6.;
+            start += tab_width + SPACE_8;
         }
         let index = self.category;
         let hits = &self.hits[index];
         if index == 0 {
-            let save = rect(r.right() - 96., r.top(), 96., 33.);
+            let save = rect(r.right() - 96., r.top(), 96., CONTROL_HEIGHT_SMALL);
             let matched = self.local.iter().filter(|m| m.index().is_some()).count();
             let duplicates = self
                 .local
                 .iter()
                 .filter(|m| matches!(m, LocalMatch::Ambiguous))
                 .count();
-            let mut summary_right = save.left() - 9.;
+            let mut summary_right = save.left() - SPACE_8;
             if summary_right - start >= 132.
                 && let Some(slot) = hits.iter().position(|row| valid_mid(&row.mid))
             {
-                let play = rect(summary_right - 111., r.top(), 111., 33.);
+                let play = rect(summary_right - 111., r.top(), 111., CONTROL_HEIGHT_SMALL);
                 if pill(ui, play, Some(S::PlayFill), "播放全部", true) {
                     return Some(Action::OnlineSong {
                         songs: search_songs(hits),
                         slot,
                     });
                 }
-                summary_right = play.left() - 9.;
+                summary_right = play.left() - SPACE_8;
             }
             if (matched > 0 || duplicates > 0) && summary_right - start >= 92. {
                 let summary = if duplicates > 0 && summary_right - start >= 219. {
@@ -839,8 +902,8 @@ impl QqView {
                     pos2(summary_right - 4., save.center().y),
                     Align2::RIGHT_CENTER,
                     summary,
-                    13.,
-                    0,
+                    TYPE_META,
+                    WEIGHT_REGULAR,
                     DIM,
                     summary_right - start - 8.,
                 );
@@ -866,7 +929,8 @@ impl QqView {
                 return Some(Action::Save(search_list(name, hits)));
             }
         }
-        let area = rect(r.left(), r.top() + 41., r.width(), r.height() - 41.);
+        let top = r.top() + CONTROL_HEIGHT_SMALL + SPACE_8;
+        let area = rect(r.left(), top, r.width(), r.height() - (top - r.top()));
         // A category keeps its own scroll offset until a new search completes.
         let id = [
             "qq-results-songs",
@@ -914,7 +978,7 @@ impl QqView {
         let field = rect(
             r.left(),
             r.top(),
-            r.width() - button_width - 12.,
+            r.width() - button_width - SPACE_12,
             r.height(),
         );
         let button = rect(r.right() - button_width, r.top(), button_width, r.height());
@@ -942,14 +1006,14 @@ impl QqView {
                 ui,
                 "qq-search",
                 field,
-                23.,
+                RADIUS_CAPSULE,
                 PANEL,
                 if reduced { 0. } else { 0.38 },
             );
         } else {
-            ui.painter().rect_filled(field, 23., PANEL);
+            ui.painter().rect_filled(field, RADIUS_CAPSULE, PANEL);
         }
-        draw(ui, field.left() + 24., cy, 21., S::Search, DIM);
+        draw(ui, field.left() + 24., cy, ICON_MEDIUM, S::Search, DIM);
         let edit = rect(
             field.left() + 44.,
             field.top(),
@@ -961,7 +1025,7 @@ impl QqView {
             TextEdit::singleline(&mut self.query)
                 .id(id)
                 .char_limit(2048)
-                .font(font(16., 0))
+                .font(font(TYPE_INPUT, WEIGHT_REGULAR))
                 .frame(false)
                 .margin(Margin::ZERO)
                 .vertical_align(Align::Center)
@@ -978,10 +1042,14 @@ impl QqView {
                 .desired_width(edit.width()),
         );
         let border = if input.has_focus() { ACC } else { pale(20) };
-        ui.painter()
-            .rect_stroke(field, 23., Stroke::new(1_f32, border), StrokeKind::Inside);
+        ui.painter().rect_stroke(
+            field,
+            RADIUS_CAPSULE,
+            Stroke::new(1_f32, border),
+            StrokeKind::Inside,
+        );
         if input.has_focus() {
-            crate::design::focus_ring(ui, field, 23.);
+            crate::design::focus_ring(ui, field, RADIUS_CAPSULE);
         }
         if input.changed() {
             self.discard_results();
@@ -999,7 +1067,7 @@ impl QqView {
                 ui,
                 field.right() - 22.,
                 cy,
-                18.,
+                ICON_BUTTON,
                 S::SearchBoxClear,
                 DIM,
                 "清空搜索",
@@ -1025,7 +1093,7 @@ impl QqView {
         if glass {
             crate::glass::capsule(ui, button, fill);
         } else {
-            ui.painter().rect_filled(button, 23., fill);
+            ui.painter().rect_filled(button, RADIUS_CAPSULE, fill);
         }
         txt(
             ui,
@@ -1042,8 +1110,8 @@ impl QqView {
             } else {
                 "搜索"
             },
-            15.,
-            1,
+            TYPE_ROW,
+            WEIGHT_MEDIUM,
             if enabled { BASE } else { ACC },
             button.width() - 8.,
         );
@@ -1145,8 +1213,8 @@ impl QqView {
             pos2(x, y),
             Align2::CENTER_CENTER,
             heading,
-            18.,
-            1,
+            TYPE_EMPTY_TITLE,
+            WEIGHT_MEDIUM,
             FG,
             r.width(),
         );
@@ -1155,8 +1223,8 @@ impl QqView {
             pos2(x, y + 30.),
             Align2::CENTER_CENTER,
             detail,
-            14.,
-            0,
+            TYPE_UI,
+            WEIGHT_REGULAR,
             DIM,
             r.width(),
         );
@@ -1164,7 +1232,7 @@ impl QqView {
             return None;
         }
         let n = actions.len() as f32;
-        let gap = 10.;
+        let gap = SPACE_12;
         let width = ((r.width() + gap) / n - gap).min(124.);
         let left = x - (n * (width + gap) - gap) * 0.5;
         for (i, action) in actions.iter().enumerate() {
@@ -1175,7 +1243,12 @@ impl QqView {
                 Edit => ("修改搜索", S::Search),
                 Cancel => ("停止等待", S::Close),
             };
-            let button = rect(left + i as f32 * (width + gap), y + 58., width, 36.);
+            let button = rect(
+                left + i as f32 * (width + gap),
+                y + 58.,
+                width,
+                CONTROL_HEIGHT,
+            );
             if !pill(ui, button, (width >= 108.).then_some(symbol), title, false) {
                 continue;
             }
@@ -1329,10 +1402,11 @@ fn rows<T>(
             if reset {
                 scroll = scroll.vertical_scroll_offset(0.);
             }
-            let pad = (crate::design::DOCK_CLEARANCE / 64.).ceil() as usize;
-            scroll.show_rows(ui, 64., n + pad, |ui, visible| {
+            let row_height = 54.;
+            let pad = (crate::design::DOCK_CLEARANCE / row_height).ceil() as usize;
+            scroll.show_rows(ui, row_height, n + pad, |ui, visible| {
                 for i in visible {
-                    let (_, slot) = ui.allocate_space(vec2(ui.available_width(), 64.));
+                    let (_, slot) = ui.allocate_space(vec2(ui.available_width(), row_height));
                     if i >= n {
                         continue;
                     }
@@ -1418,45 +1492,85 @@ fn result_row(
 ) -> Option<Action> {
     let song = matches!(kind, ResultKind::Song | ResultKind::Catalog(..));
     let ambiguous = matches!(kind, ResultKind::Catalog(_, true, _));
-    let mut r = r;
+    let compact = r.width() < 480.;
+    let metrics = RowMetrics::new(r, compact, RowTrailing::MenuOnly);
+    let y = r.center().y;
+    let row = metrics.row(r, r);
     let mut current = None;
-    if let ResultKind::Catalog(_, _, now) = kind
+    let menu = if let ResultKind::Catalog(_, _, now) = kind
         && !item.mid.is_empty()
     {
-        if let Some(action) =
-            song_menu::show(ui, r, index, now.is_some(), song_menu::Item::Search(item))
-        {
+        if let Some(action) = song_menu::show_at(
+            ui,
+            r,
+            index,
+            now.is_some(),
+            song_menu::Item::Search(item),
+            metrics.menu_x,
+        ) {
             return Some(action);
         }
         current = now.and_then(|playing| playing.status(&item.mid));
-        r.max.x -= 37.;
-    }
+        true
+    } else {
+        false
+    };
     let primary_online = matches!(kind, ResultKind::Catalog(..)) && !item.mid.is_empty();
     let art = match kind {
         ResultKind::Catalog(cover, _, _) | ResultKind::Album(cover) => cover,
         _ => None,
     };
-    let y = r.center().y;
-    let compact = r.width() < 480.;
-    let narrow_actions = r.width() < 700. && song;
-    let icon_link = narrow_actions || compact;
+    let right = if menu {
+        metrics.menu_x - SPACE_24
+    } else {
+        row.right() - SPACE_12
+    };
+    let external_width = if compact { 36. } else { 104. };
     let external = rect(
-        r.right() - if icon_link { 44. } else { 110. },
-        y - 18.,
-        if icon_link { 38. } else { 102. },
-        36.,
+        right - external_width,
+        y - CONTROL_HEIGHT_SMALL * 0.5,
+        external_width,
+        CONTROL_HEIGHT_SMALL,
     );
-    let cloud_icon = matches!(kind, ResultKind::Catalog(..)) && local.is_none();
-    let play_width = if cloud_icon { 40. } else { 96. };
-    let play = rect(external.left() - play_width - 4., y - 18., play_width, 36.);
-    let lyrics_width = if narrow_actions { 36. } else { 64. };
-    let lyric = rect(play.left() - lyrics_width - 6., y - 18., lyrics_width, 36.);
+    let cloud = song && local.is_none();
+    let play_width = if !song {
+        0.
+    } else if cloud {
+        36.
+    } else {
+        104.
+    };
+    let play = rect(
+        external.left() - if song { SPACE_4 } else { 0. } - play_width,
+        y - CONTROL_HEIGHT_SMALL * 0.5,
+        play_width,
+        CONTROL_HEIGHT_SMALL,
+    );
+    let lyric_width = if song {
+        if compact { 36. } else { 92. }
+    } else {
+        0.
+    };
+    let lyric = rect(
+        if song {
+            play.left() - SPACE_4 - lyric_width
+        } else {
+            external.left()
+        },
+        y - CONTROL_HEIGHT_SMALL * 0.5,
+        lyric_width,
+        CONTROL_HEIGHT_SMALL,
+    );
+    let content_right = if song { lyric.left() } else { external.left() };
     let content = rect(
-        r.left(),
-        r.top(),
-        if song { lyric.left() } else { external.left() } - r.left(),
-        r.height(),
+        row.left(),
+        row.top(),
+        (content_right - row.left()).max(0.),
+        row.height(),
     );
+    if let Some(tint) = row_highlight(false, false, ui.rect_contains_pointer(row)) {
+        ui.painter().rect_filled(row, RADIUS_ROW, tint);
+    }
     let row_action = if local.is_some() && !primary_online {
         "播放本地文件"
     } else if item.mid.is_empty() {
@@ -1468,100 +1582,74 @@ fn result_row(
     } else {
         "查看歌曲列表"
     };
-    let row = hit(ui, content, ("qq-title", index))
+    let row_hit = hit(ui, content, ("qq-title", index))
         .on_hover_text(format!("{}\n{}\n{}", item.title, item.artist, row_action));
-    let link = hit(ui, external, ("qq-link", index)).on_hover_text(if item.mid.is_empty() {
-        "在 QQ 音乐搜索"
-    } else if song {
-        "从这首歌开始播放 QQ 音乐"
+    txt(
+        ui,
+        pos2(metrics.number_x, y),
+        Align2::CENTER_CENTER,
+        format!("{:02}", index + 1),
+        TYPE_META,
+        WEIGHT_REGULAR,
+        QUIET,
+        34.,
+    );
+    let cover = metrics.cover(y);
+    if let Some(art) = art {
+        home::cover_art(ui, cover, Some(art));
     } else {
-        "复制分享链接"
-    });
-    if song {
-        let response = hit(ui, lyric, ("qq-find-lyrics", index))
-            .on_hover_text("按 QQ 歌曲标识查逐字歌词或按曲名查 LRC");
-        let color = if response.hovered() || response.has_focus() {
-            ACC
-        } else {
-            DIM
-        };
-        if narrow_actions {
-            draw(ui, lyric.center().x, y, 18., S::QuotationMarks, color);
-        } else {
-            txt(
-                ui,
-                lyric.center(),
-                Align2::CENTER_CENTER,
-                "找歌词",
-                14.,
-                0,
-                color,
-                60.,
-            );
-        }
-        if response.clicked() {
-            return Some(Action::Lyrics(item.clone(), local));
-        }
-    }
-    let button = song.then(|| hit(ui, play, ("qq-play", index)));
-    let play_hover = button
-        .as_ref()
-        .is_some_and(|b| b.hovered() || b.has_focus());
-    let focused =
-        row.hovered() || row.has_focus() || link.hovered() || link.has_focus() || play_hover;
-    if focused {
-        ui.painter().rect_filled(r, 12., pale(12));
-    }
-    let start = r.left() + if compact { 10. } else { 52. };
-    if !compact && art.is_some() {
-        home::cover_art(ui, center(r.left() + 22., y, 39., 39.), art);
-    } else if !compact {
-        txt(
+        let hue = item.mid.bytes().fold(0usize, |a, b| a + b as usize) % 5;
+        ui.painter().rect_filled(
+            cover,
+            RADIUS_SMALL,
+            Color32::from_rgb(44 + hue as u8 * 6, 55, 78 + hue as u8 * 4),
+        );
+        draw(
             ui,
-            pos2(r.left() + 22., y),
-            Align2::CENTER_CENTER,
-            format!("{:02}", index + 1),
-            13.,
-            0,
-            QUIET,
-            36.,
+            cover.center().x,
+            y,
+            metrics.cover_size * 0.51,
+            S::Music,
+            pale(168),
         );
     }
-    let album = r.width() >= 772. && !item.album.is_empty();
-    let end = if album {
-        r.left() + r.width() * 0.46
+    let text_right = content.right() - SPACE_12;
+    let text_w = (text_right - metrics.title_x).max(1.);
+    let album = text_w >= 420. && !item.album.is_empty();
+    let title_end = if album {
+        metrics.title_x + text_w * 0.44
     } else {
-        content.right()
+        text_right
     };
     label(
         ui,
-        start,
-        y - 11.,
+        metrics.title_x,
+        y - 9.,
         &item.title,
-        16.,
-        1,
+        TYPE_ROW,
+        WEIGHT_MEDIUM,
         if current.is_some() { ACC } else { FG },
-        end - start - 12.,
+        (title_end - metrics.title_x - SPACE_12).max(1.),
     );
     let artist_x = if ambiguous {
         label(
             ui,
-            start,
-            y + 12.,
+            metrics.title_x,
+            y + 10.,
             "本地有多个版本",
-            13.,
-            1,
+            TYPE_CAPTION,
+            WEIGHT_MEDIUM,
             ACC,
-            end - start - 12.,
+            (title_end - metrics.title_x - SPACE_12).max(1.),
         );
-        start + 102.
+        metrics.title_x + 104.
     } else {
-        start
+        metrics.title_x
     };
     label(
         ui,
         artist_x,
-        y + 12.,
+        y + 10.,
         if matches!(kind, ResultKind::Singer) {
             "歌手"
         } else if item.artist.is_empty() {
@@ -1569,87 +1657,124 @@ fn result_row(
         } else {
             &item.artist
         },
-        13.,
-        0,
+        TYPE_CAPTION,
+        WEIGHT_REGULAR,
         DIM,
-        end - artist_x - 12.,
+        (title_end - artist_x - SPACE_8).max(1.),
     );
     if album {
         label(
             ui,
-            end + 4.,
+            title_end + SPACE_8,
             y,
             &item.album,
-            14.,
-            0,
+            TYPE_UI,
+            WEIGHT_REGULAR,
             DIM,
-            content.right() - end - 18.,
+            (text_right - title_end - SPACE_8).max(1.),
         );
     }
-    if let Some(i) = local {
-        if play_hover {
-            ui.painter().rect_filled(play, 18., OPTION_SELECTED);
+    if song {
+        let response = if compact {
+            let r = hit(ui, lyric, ("qq-find-lyrics", index))
+                .on_hover_text("按 QQ 歌曲标识查逐字歌词或按曲名查 LRC");
+            let color = if r.hovered() || r.has_focus() {
+                ACC
+            } else {
+                DIM
+            };
+            if r.hovered() || r.has_focus() {
+                ui.painter()
+                    .rect_filled(lyric, lyric.height() * 0.5, pale(43));
+            }
+            draw(
+                ui,
+                lyric.center().x,
+                y,
+                ICON_BUTTON,
+                S::QuotationMarks,
+                color,
+            );
+            r
+        } else {
+            pill_response(ui, lyric, Some(S::QuotationMarks), "找歌词", false)
+                .on_hover_text("按 QQ 歌曲标识查逐字歌词或按曲名查 LRC")
+        };
+        if response.clicked() {
+            return Some(Action::Lyrics(item.clone(), local));
         }
-        draw(ui, play.left() + 16., y, 16., S::PlayFill, ACC);
-        label(ui, play.left() + 30., y, "本地播放", 14., 1, ACC, 64.);
-        if (!primary_online && row.clicked()) || button.is_some_and(|b| b.clicked()) {
+    }
+    if let Some(i) = local {
+        let play_hit = pill_response(ui, play, Some(S::PlayFill), "本地播放", false)
+            .on_hover_text("播放本地文件");
+        if (!primary_online && row_hit.clicked()) || play_hit.clicked() {
             return Some(Action::Play(i));
         }
     } else if song {
-        let b = button.unwrap();
-        let color = if play_hover { ACC } else { DIM };
-        if cloud_icon {
-            draw(ui, play.center().x, y, 18., S::Cloud, color);
-        } else {
-            label(ui, play.left() + 9., y, "个人曲库", 14., 0, color, 82.);
+        let play_hit =
+            hit(ui, play, ("qq-play", index)).on_hover_text("在个人服务器上按歌名和歌手查找");
+        let hot = play_hit.hovered() || play_hit.has_focus();
+        if hot {
+            ui.painter()
+                .rect_filled(play, play.height() * 0.5, pale(43));
         }
-        if b.on_hover_text("在个人服务器上按歌名和歌手查找").clicked() {
+        draw(
+            ui,
+            play.center().x,
+            y,
+            ICON_BUTTON,
+            S::Cloud,
+            if hot { ACC } else { DIM },
+        );
+        if play_hit.clicked() {
             return Some(Action::Server(item.title.clone(), item.artist.clone()));
         }
     }
-    let tint = if link.hovered() || link.has_focus() || primary_online {
-        ACC
-    } else {
-        DIM
-    };
     let copied_id = ui.make_persistent_id(("copied-result", index, &item.mid));
-    if !icon_link {
-        label(
-            ui,
-            external.left() + 6.,
-            y,
-            if item.mid.is_empty() {
-                "搜索歌曲"
-            } else if song {
-                "播放"
-            } else if copied(ui, copied_id) {
-                "已复制"
-            } else {
-                "复制分享"
-            },
-            14.,
-            0,
-            tint,
-            64.,
-        );
+    let external_text = if item.mid.is_empty() {
+        "搜索歌曲"
+    } else if song {
+        "播放"
+    } else if copied(ui, copied_id) {
+        "已复制"
+    } else {
+        "复制分享"
+    };
+    let external_icon = if item.mid.is_empty() {
+        S::Search
+    } else if current == Some(true) {
+        S::SoundWave
+    } else if song {
+        S::PlayFill
+    } else {
+        S::Copy
+    };
+    let external_hint = if item.mid.is_empty() {
+        "在 QQ 音乐搜索"
+    } else if song {
+        "从这首歌开始播放 QQ 音乐"
+    } else {
+        "复制分享链接"
+    };
+    let external_clicked = if compact {
+        let r = hit(ui, external, ("qq-link", index)).on_hover_text(external_hint);
+        let hot = r.hovered() || r.has_focus();
+        let tint = if hot || primary_online { ACC } else { DIM };
+        if hot {
+            ui.painter()
+                .rect_filled(external, external.height() * 0.5, pale(43));
+        }
+        draw(ui, external.center().x, y, ICON_BUTTON, external_icon, tint);
+        r.clicked()
+    } else {
+        pill_response(ui, external, Some(external_icon), external_text, false)
+            .on_hover_text(external_hint)
+            .clicked()
+    };
+    if row_hit.has_focus() {
+        focus_ring(ui, row, RADIUS_ROW);
     }
-    draw(
-        ui,
-        external.right() - 18.,
-        y,
-        18.,
-        if item.mid.is_empty() {
-            S::Search
-        } else if current == Some(true) {
-            S::SoundWave
-        } else if song {
-            S::PlayFill
-        } else {
-            S::Copy
-        },
-        tint,
-    );
-    if link.clicked() || ((local.is_none() || primary_online) && row.clicked()) {
+    if external_clicked || ((local.is_none() || primary_online) && row_hit.clicked()) {
         if !song && item.mid.is_empty() {
             return Some(Action::Search(item.title.clone()));
         }
@@ -1660,7 +1785,7 @@ fn result_row(
                 return Some(online_song(item, index, songs));
             }
         };
-        if row.clicked() {
+        if row_hit.clicked() {
             return Some(Action::Browse(target, item.title.clone()));
         }
         copy_share(ui, copied_id, &target);
@@ -1947,6 +2072,17 @@ mod tests {
         tracks: &[Track],
         lists: &[QqList],
     ) -> (Option<Action>, HashMap<String, Pos2>) {
+        frame_with(ctx, page, events, tracks, lists, false)
+    }
+
+    fn frame_with(
+        ctx: &Context,
+        page: &mut QqView,
+        events: Vec<Event>,
+        tracks: &[Track],
+        lists: &[QqList],
+        current: bool,
+    ) -> (Option<Action>, HashMap<String, Pos2>) {
         let area = rect(0., 0., 658., 308.);
         let mut action = None;
         let out = ctx.run(
@@ -1957,7 +2093,9 @@ mod tests {
             },
             |ctx| {
                 CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
-                    if let Some(value) = page.show(ui, area, tracks, lists, true, false, false) {
+                    if let Some(value) =
+                        page.show(ui, area, tracks, lists, true, false, false, current)
+                    {
                         action = Some(value);
                     }
                 });
@@ -2234,6 +2372,23 @@ mod tests {
             page.select_section(legacy);
             assert_eq!(page.section, 4, "legacy section {legacy}");
         }
+    }
+
+    #[test]
+    fn qq_recommendation_banner_reserves_space_only_with_a_current_song() {
+        let ctx = Context::default();
+        crate::design::setup(&ctx);
+        let mut page = QqView::landing();
+        page.phone = phone::Phone::loaded(crate::qq_catalog_port::PhoneHome { modules: vec![] });
+        let (_, labels) = frame_with(&ctx, &mut page, vec![], &[], &[], true);
+        let banner = page.hero_rect.take().expect("hero banner");
+        assert!(banner.height() >= 136., "banner = {banner:?}");
+        assert!(banner.width() > banner.height());
+        let heading = labels["为你推荐"];
+        assert!(heading.y > banner.bottom(), "feed overlaps banner");
+        let (_, labels) = frame(&ctx, &mut page, vec![], &[], &[]);
+        assert!(page.hero_rect.is_none());
+        assert!(labels["为你推荐"].y < heading.y);
     }
 
     #[test]

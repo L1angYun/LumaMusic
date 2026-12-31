@@ -129,16 +129,12 @@ pub(super) fn show(
             |ui| {
                 ui.set_clip_rect(ui.clip_rect().intersect(r));
                 ui.spacing_mut().item_spacing.y = 0.;
-                let header = rect(r.left(), r.top(), r.width(), 48.);
+                let header = rect(r.left(), r.top(), r.width(), SECTION_HEADING_HEIGHT + 4.);
                 let line = header.top() + 20.;
-                let heading =
-                    LabelLayout::single_line(ui, "为你推荐", 20., 2, FG, header.width() - 112.);
-                let used = heading.width();
-                heading.paint(ui, pos2(header.left(), line), Align2::LEFT_CENTER, FG);
-                label(
+                section_heading(
                     ui,
-                    header.left() + used + 10.,
-                    line + 1.,
+                    pos2(header.left() + 2., line),
+                    "为你推荐",
                     if loading {
                         "正在刷新来自 QQ 音乐手机端的推荐…"
                     } else if phone.error.is_some() {
@@ -146,20 +142,31 @@ pub(super) fn show(
                     } else {
                         "来自 QQ 音乐手机端的专属推荐"
                     },
-                    13.,
-                    0,
-                    DIM,
-                    (header.width() - used - 10. - 112.).max(0.),
+                    header.width() - 112.,
                 );
                 if loading {
                     Spinner::new()
                         .size(14.)
                         .color(ACC)
                         .paint_at(ui, center(header.right() - 76., line, 15., 15.));
-                    label(ui, header.right() - 57., line, "刷新中", 13., 1, DIM, 57.);
+                    label(
+                        ui,
+                        header.right() - 57.,
+                        line,
+                        "刷新中",
+                        TYPE_META,
+                        WEIGHT_MEDIUM,
+                        DIM,
+                        57.,
+                    );
                 } else if pill(
                     ui,
-                    rect(header.right() - 96., header.top() + 3., 96., 34.),
+                    rect(
+                        header.right() - 96.,
+                        header.top() + 3.,
+                        96.,
+                        CONTROL_HEIGHT_COMPACT,
+                    ),
                     Some(S::Refresh),
                     "刷新",
                     false,
@@ -197,20 +204,7 @@ fn empty(ui: &mut Ui, r: Rect, loading: bool, error: Option<&str>, phone: &mut P
             ui.set_clip_rect(ui.clip_rect().intersect(r));
             let c = r.center();
             if loading {
-                Spinner::new()
-                    .size(22.)
-                    .color(ACC)
-                    .paint_at(ui, center(c.x, c.y - 20., 24., 24.));
-                txt(
-                    ui,
-                    c + vec2(0., 17.),
-                    Align2::CENTER_CENTER,
-                    "正在加载你的 QQ 音乐推荐…",
-                    15.,
-                    1,
-                    DIM,
-                    r.width() - 24.,
-                );
+                loading_state(ui, r, "正在加载你的 QQ 音乐推荐…");
             } else {
                 draw(ui, c.x, c.y - 46., 32., S::MusicNote, QUIET);
                 txt(
@@ -218,14 +212,14 @@ fn empty(ui: &mut Ui, r: Rect, loading: bool, error: Option<&str>, phone: &mut P
                     c - vec2(0., 3.),
                     Align2::CENTER_CENTER,
                     error.unwrap_or("暂时没有可用的 QQ 音乐推荐"),
-                    15.,
-                    1,
+                    TYPE_ROW,
+                    WEIGHT_MEDIUM,
                     DIM,
                     r.width() - 24.,
                 );
                 if pill(
                     ui,
-                    center(c.x, c.y + 43., 116., 36.),
+                    center(c.x, c.y + 43., 116., CONTROL_HEIGHT),
                     None,
                     "重新加载",
                     false,
@@ -268,7 +262,7 @@ fn render_modules(
                     "new" => 6,
                     _ => 5,
                 };
-                let row_h = if compact { 43. } else { 48. };
+                let row_h = if compact { 50. } else { 54. };
                 for i in 0..songs.len().min(shown) {
                     let row = band(ui, width, row_h);
                     if let Some(chosen) = home::new_song(ui, row, i, songs, now) {
@@ -300,7 +294,7 @@ fn render_modules(
                 section_header(ui, width, title, subtitle, false, compact);
                 for (i, group) in groups.iter().enumerate() {
                     group_block(ui, width, i, group, covers, now, compact, action);
-                    ui.add_space(10.);
+                    ui.add_space(SPACE_12);
                 }
             }
             PhoneModule::Playlists {
@@ -320,7 +314,7 @@ fn render_modules(
                 podcasts_grid(ui, width, podcasts, covers, compact);
             }
         });
-        ui.add_space(18.);
+        ui.add_space(SPACE_16);
     }
 }
 
@@ -328,8 +322,9 @@ fn band(ui: &mut Ui, width: f32, height: f32) -> Rect {
     ui.allocate_space(vec2(width, height)).1
 }
 
-/// A module heading with a subtitle on the second line and an optional play
-/// button on the right.  Returns true when the play button was pressed.
+/// A module heading with its note on the shared section baseline and an
+/// optional play button on the right. Returns true when that button was
+/// pressed.
 fn section_header(
     ui: &mut Ui,
     width: f32,
@@ -342,24 +337,10 @@ fn section_header(
     let r = band(ui, width, h);
     let y = r.top() + 20.;
     let max = r.width() - if play { 112. } else { 0. };
-    let heading = LabelLayout::single_line(ui, title, 20., 2, FG, max);
-    let used = heading.width();
-    heading.paint(ui, pos2(r.left() + 2., y), Align2::LEFT_CENTER, FG);
-    if !subtitle.is_empty() {
-        label(
-            ui,
-            r.left() + used + 12.,
-            y + 1.,
-            subtitle,
-            13.,
-            0,
-            DIM,
-            (max - used - 12.).max(0.),
-        );
-    }
+    section_heading(ui, pos2(r.left() + 2., y), title, subtitle, max);
     play && pill(
         ui,
-        rect(r.right() - 106., r.top() + 3., 106., 34.),
+        rect(r.right() - 106., r.top() + 3., 106., CONTROL_HEIGHT_COMPACT),
         Some(S::PlayFill),
         "播放全部",
         false,
@@ -417,8 +398,8 @@ fn entries_grid(
                 cell.left() + 10.,
                 cell.top() + 17.,
                 &item.title,
-                13.5,
-                1,
+                TYPE_META,
+                WEIGHT_MEDIUM,
                 if hovered { ACC } else { FG },
                 cell.width() - 20.,
             );
@@ -439,8 +420,8 @@ fn entries_grid(
                     cell.left() + 10.,
                     cell.top() + 33.,
                     sub,
-                    11.,
-                    0,
+                    TYPE_TINY,
+                    WEIGHT_REGULAR,
                     DIM,
                     cell.width() - 20.,
                 );
@@ -574,8 +555,8 @@ fn exclusive_card(
         cell.left() + 7.,
         title_y,
         &card.title,
-        14.5,
-        1,
+        TYPE_CARD,
+        WEIGHT_MEDIUM,
         if hovered { ACC } else { FG },
         cell.width() - 14.,
     );
@@ -588,8 +569,8 @@ fn exclusive_card(
                     cell.left() + 7.,
                     base + i as f32 * 17.,
                     &format!("· {}", song.title),
-                    12.,
-                    0,
+                    TYPE_NOTE,
+                    WEIGHT_REGULAR,
                     DIM,
                     cell.width() - 14.,
                 );
@@ -606,8 +587,8 @@ fn exclusive_card(
                 cell.left() + 7.,
                 title_y + 17.,
                 sub,
-                12.,
-                0,
+                TYPE_NOTE,
+                WEIGHT_REGULAR,
                 DIM,
                 cell.width() - 14.,
             );
@@ -618,8 +599,8 @@ fn exclusive_card(
                 cell.left() + 7.,
                 title_y + 17.,
                 "歌单 · 点击查看",
-                12.,
-                0,
+                TYPE_NOTE,
+                WEIGHT_REGULAR,
                 DIM,
                 cell.width() - 14.,
             );
@@ -674,8 +655,8 @@ fn group_block(
             head.left() + 48.,
             head.center().y,
             &group.title,
-            15.5,
-            1,
+            TYPE_ROW,
+            WEIGHT_MEDIUM,
             FG,
             (head.width() - 48. - 108.).max(0.),
         );
@@ -782,8 +763,8 @@ fn podcasts_grid(
                     cell.left(),
                     art.bottom() + 53.,
                     &item.subtitle,
-                    11.5,
-                    1,
+                    TYPE_TINY,
+                    WEIGHT_MEDIUM,
                     DIM,
                     card_w,
                 );

@@ -60,7 +60,11 @@ impl App {
                 ui.set_width(560.);
                 ui.spacing_mut().item_spacing.y = 10.;
                 ui.spacing_mut().interact_size.y = 33.;
-                ui.label(RichText::new("找回移动的歌曲").font(font(21., 2)).color(FG));
+                ui.label(
+                    RichText::new("找回移动的歌曲")
+                        .font(font(TYPE_SECTION, WEIGHT_BOLD))
+                        .color(FG),
+                );
                 let plan = &review.plan;
                 let matched = plan.matches.len();
                 let summary = if plan.missing == 0 {
@@ -95,14 +99,23 @@ impl App {
                                     rect(row.left(), row.top() + 1., 25., 26.),
                                     Checkbox::without_text(&mut review.selected[idx]),
                                 );
-                                label(ui, x, row.top() + 14., title, 15., 1, FG, w);
+                                label(
+                                    ui,
+                                    x,
+                                    row.top() + 14.,
+                                    title,
+                                    TYPE_ROW,
+                                    WEIGHT_MEDIUM,
+                                    FG,
+                                    w,
+                                );
                                 label(
                                     ui,
                                     x,
                                     row.top() + 39.,
                                     format!("原位置   {}", entry.from.display()),
-                                    13.,
-                                    0,
+                                    TYPE_META,
+                                    WEIGHT_REGULAR,
                                     DIM,
                                     w,
                                 );
@@ -111,8 +124,8 @@ impl App {
                                     x,
                                     row.top() + 63.,
                                     format!("新位置   {}", entry.to.display()),
-                                    13.,
-                                    0,
+                                    TYPE_META,
+                                    WEIGHT_REGULAR,
                                     ACC,
                                     w,
                                 );
@@ -151,7 +164,7 @@ impl App {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let label = RichText::new(format!("更新 {n} 首"))
                                 .color(BASE)
-                                .font(font(14., 1));
+                                .font(font(TYPE_UI, WEIGHT_MEDIUM));
                             apply = ui
                                 .add_enabled(
                                     n > 0,

@@ -476,7 +476,16 @@ impl Finder {
         let w = r.width();
         let compact = w < 530.;
         let link = if compact { 78. } else { 94. };
-        label(ui, x, y + 14., "查找歌词", 22., 2, FG, w - 2. * link - 14.);
+        label(
+            ui,
+            x,
+            y + 14.,
+            "查找歌词",
+            TYPE_SECTION,
+            WEIGHT_BOLD,
+            FG,
+            w - 2. * link - 14.,
+        );
         for (offset, title, url) in [(1., "AMLL ↗", AMLL), (0., "LRCLIB ↗", LRCLIB)] {
             if pill(
                 ui,
@@ -534,7 +543,16 @@ impl Finder {
         let y = y + 99.;
         if let Some(pending) = &self.pending {
             ui.place(rect(x, y + 5., 24., 24.), Spinner::new().color(ACC));
-            label(ui, x + 34., y + 17., pending.status, 14., 0, DIM, w - 145.);
+            label(
+                ui,
+                x + 34.,
+                y + 17.,
+                pending.status,
+                TYPE_UI,
+                WEIGHT_REGULAR,
+                DIM,
+                w - 145.,
+            );
             if pill(
                 ui,
                 rect(r.right() - 99., y, 99., 35.),
@@ -621,8 +639,8 @@ impl Finder {
                 r.left(),
                 r.top() + 13.,
                 message,
-                14.,
-                0,
+                TYPE_UI,
+                WEIGHT_REGULAR,
                 HEART,
                 r.width(),
             );
@@ -651,8 +669,8 @@ impl Finder {
                 c - vec2(0., 25.),
                 Align2::CENTER_CENTER,
                 title,
-                17.,
-                1,
+                TYPE_ROW,
+                WEIGHT_MEDIUM,
                 FG,
                 inner.width(),
             );
@@ -661,8 +679,8 @@ impl Finder {
                 c + vec2(0., 9.),
                 Align2::CENTER_CENTER,
                 hint,
-                14.,
-                0,
+                TYPE_UI,
+                WEIGHT_REGULAR,
                 DIM,
                 inner.width(),
             );
@@ -671,8 +689,8 @@ impl Finder {
                 c + vec2(0., 33.),
                 Align2::CENTER_CENTER,
                 "QQ 音乐与 LRCLIB 只在点击后查询歌名和歌手。",
-                13.,
-                0,
+                TYPE_META,
+                WEIGHT_REGULAR,
                 QUIET,
                 inner.width(),
             );
@@ -706,7 +724,7 @@ impl Finder {
                         Label::new(
                             RichText::new(format!("{origin}   ·   {info}   ·   {summary}"))
                                 .color(ACC)
-                                .font(font(14., 1)),
+                                .font(font(TYPE_UI, WEIGHT_MEDIUM)),
                         )
                         .truncate(),
                     )
@@ -716,15 +734,19 @@ impl Finder {
                             ui.add(
                                 Label::new(
                                     RichText::new(format!("请核对版本 · {}", check.warning))
-                                        .font(font(14., 1))
+                                        .font(font(TYPE_UI, WEIGHT_MEDIUM))
                                         .color(HEART),
                                 )
                                 .wrap(),
                             );
                         }
                         ui.add(
-                            Label::new(RichText::new(&check.timing).font(font(13., 0)).color(DIM))
-                                .truncate(),
+                            Label::new(
+                                RichText::new(&check.timing)
+                                    .font(font(TYPE_META, WEIGHT_REGULAR))
+                                    .color(DIM),
+                            )
+                            .truncate(),
                         )
                         .on_hover_text(&check.timing);
                     }
@@ -789,11 +811,17 @@ impl Finder {
                                     } else {
                                         line.text.clone()
                                     };
-                                    ui.label(RichText::new(text).font(font(17., 1)).color(FG));
+                                    ui.label(
+                                        RichText::new(text)
+                                            .font(font(TYPE_ROW, WEIGHT_MEDIUM))
+                                            .color(FG),
+                                    );
                                     for note in [&line.translation, &line.romanization] {
                                         if !note.is_empty() {
                                             ui.label(
-                                                RichText::new(note).font(font(14., 0)).color(DIM),
+                                                RichText::new(note)
+                                                    .font(font(TYPE_UI, WEIGHT_REGULAR))
+                                                    .color(DIM),
                                             );
                                         }
                                     }
@@ -954,8 +982,8 @@ impl Finder {
                 r.left(),
                 r.center().y,
                 "可预览歌词，关联前请先导入本地歌曲",
-                14.,
-                0,
+                TYPE_UI,
+                WEIGHT_REGULAR,
                 DIM,
                 r.width(),
             );
@@ -1097,8 +1125,8 @@ fn pick(ui: &mut Ui, i: usize, title: &str, details: &str, info: &str, warning: 
         slot.left() + 7.,
         center - if details.is_empty() { 0. } else { 10. },
         title,
-        15.,
-        1,
+        TYPE_ROW,
+        WEIGHT_MEDIUM,
         FG,
         left,
     );
@@ -1108,8 +1136,8 @@ fn pick(ui: &mut Ui, i: usize, title: &str, details: &str, info: &str, warning: 
             slot.left() + 7.,
             center + 11.,
             details,
-            13.,
-            0,
+            TYPE_META,
+            WEIGHT_REGULAR,
             DIM,
             left,
         );
@@ -1119,8 +1147,8 @@ fn pick(ui: &mut Ui, i: usize, title: &str, details: &str, info: &str, warning: 
         slot.right_center() - vec2(7., 0.),
         Align2::RIGHT_CENTER,
         info,
-        13.,
-        0,
+        TYPE_META,
+        WEIGHT_REGULAR,
         if warning { HEART } else { ACC },
         right,
     );

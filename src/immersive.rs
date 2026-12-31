@@ -37,8 +37,8 @@ struct Tween {
 /// Enter and exit budgets. A reversed tween scales its duration down to the
 /// distance it still has to cover, so an interrupted entrance never replays
 /// the full trip back.
-const OPEN_SECONDS: f32 = 0.34;
-const CLOSE_SECONDS: f32 = 0.26;
+const OPEN_SECONDS: f32 = crate::design::MOTION_ENTER;
+const CLOSE_SECONDS: f32 = crate::design::MOTION_EXIT;
 
 /// Solves a CSS-style cubic Bézier timing curve for `x` in 0..=1.
 fn cubic_bezier(x: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {

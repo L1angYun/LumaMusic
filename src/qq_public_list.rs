@@ -295,7 +295,7 @@ impl Detail {
             title.center().y,
             name,
             if compact { 20. } else { 24. },
-            2,
+            WEIGHT_BOLD,
             FG,
             title.width(),
         );
@@ -327,8 +327,8 @@ impl Detail {
             x,
             art.center().y + 16.,
             metadata,
-            14.,
-            0,
+            TYPE_UI,
+            WEIGHT_REGULAR,
             DIM,
             right - x,
         );
@@ -356,8 +356,8 @@ impl Detail {
                 c,
                 Align2::CENTER_CENTER,
                 "暂无每日推荐，请稍后再试。",
-                15.,
-                1,
+                TYPE_ROW,
+                WEIGHT_MEDIUM,
                 DIM,
                 body.width() - 20.,
             );
@@ -376,7 +376,16 @@ impl Detail {
                     Origin::Works(..) => "正在加载作品…",
                     _ => "正在加载歌单…",
                 };
-                label(ui, c.x - 43., c.y, status, 15., 1, DIM, 160.);
+                label(
+                    ui,
+                    c.x - 43.,
+                    c.y,
+                    status,
+                    TYPE_ROW,
+                    WEIGHT_MEDIUM,
+                    DIM,
+                    160.,
+                );
                 return None;
             }
         };
@@ -385,8 +394,8 @@ impl Detail {
             c - vec2(0., 21.),
             Align2::CENTER_CENTER,
             message,
-            15.,
-            1,
+            TYPE_ROW,
+            WEIGHT_MEDIUM,
             DIM,
             body.width() - 20.,
         );

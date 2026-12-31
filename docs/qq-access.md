@@ -47,5 +47,5 @@ Luma 直接通过内置的 Rust QQ 音乐链路读取上游返回的原始音质
 
 ## 授权与统计范围
 
-- Luma 是第三方客户端，使用开源项目 [YAQMC/qm-api-rs](https://github.com/YAQMC/qm-api-rs/tree/0245f09606b559005835724e3af0a83b0afe5cb1)。[0.5.0 试用反馈](verification-05.md)确认了一次扫码登录、30 首每日推荐、高品质片段和一首歌的双语歌词。0.6.0 的[本机验证](verification-06.md)覆盖手机推荐完整页、我的歌单、SQ 无损、臻品母带与 5.1 声道的流式播放；0.7.0 新增歌曲下载并移除个人助手，[本机验证](verification-07.md)记录了母带下载实测；0.9.0 新增 Windows 安装程序、自定义背景与全应用液态玻璃，[本机验证](verification-08.md)记录了界面与安装复测；三种扫码方式尚未逐一验证。使用服务时请参阅[腾讯音乐服务协议](https://www.tencentmusic.com/zh-cn/protocol.html)。
+- Luma 是第三方客户端，使用开源项目 [YAQMC/qm-api-rs](https://github.com/YAQMC/qm-api-rs/tree/0245f09606b559005835724e3af0a83b0afe5cb1)。[0.5.0 试用反馈](verification-05.md)确认了一次扫码登录、30 首每日推荐、高品质片段和一首歌的双语歌词。0.6.0 的[本机验证](verification-06.md)覆盖手机推荐完整页、我的歌单、SQ 无损、臻品母带与 5.1 声道的流式播放；0.7.0 新增歌曲下载并移除个人助手，[本机验证](verification-07.md)记录了母带下载实测；0.8.0 新增 Windows 安装程序、自定义背景与全应用液态玻璃，[本机验证](verification-08.md)记录了界面与安装复测；0.9.0 重做封面进出沉浸动效并统一 QQ 音乐页排版，[本机验证](verification-09.md)记录了复测；0.9.1 统一设计令牌与歌曲行几何，[本机验证](verification-10.md)记录了逐页复核；三种扫码方式尚未逐一验证。使用服务时请参阅[腾讯音乐服务协议](https://www.tencentmusic.com/zh-cn/protocol.html)。
 - Luma 不会冒充手机端上报播放记录。收听时长是否计入 QQ 音乐好友排行和年度总结尚未验证。

@@ -219,8 +219,8 @@ impl Lineup {
             x + 5.,
             y,
             "QQ 音乐队列",
-            19.,
-            2,
+            TYPE_EMPTY_TITLE,
+            WEIGHT_BOLD,
             FG,
             (r.width() - 49.).min(115.),
         );
@@ -229,8 +229,8 @@ impl Lineup {
             x + 126.,
             y + 1.,
             format!("{} 首", self.slots.len()),
-            14.,
-            1,
+            TYPE_UI,
+            WEIGHT_MEDIUM,
             DIM,
             r.width() - 170.,
         );
@@ -244,8 +244,8 @@ impl Lineup {
                 list.center(),
                 Align2::CENTER_CENTER,
                 "队列为空",
-                15.,
-                1,
+                TYPE_ROW,
+                WEIGHT_MEDIUM,
                 DIM,
                 list.width(),
             );
@@ -332,8 +332,8 @@ fn paint_row(ui: &Ui, response: &Response, song: &QqSong, index: usize, current:
             marker,
             Align2::CENTER_CENTER,
             (index + 1).to_string(),
-            12.,
-            0,
+            TYPE_NOTE,
+            WEIGHT_REGULAR,
             DIM,
             40.,
         );
@@ -352,16 +352,25 @@ fn paint_row(ui: &Ui, response: &Response, song: &QqSong, index: usize, current:
         &song.artist
     };
     let color = if current.is_some() { ACC } else { FG };
-    label(ui, x, y - 10., title, 15., 1, color, width);
-    label(ui, x, y + 10., artist, 13., 0, DIM, width);
+    label(ui, x, y - 10., title, TYPE_ROW, WEIGHT_MEDIUM, color, width);
+    label(
+        ui,
+        x,
+        y + 10.,
+        artist,
+        TYPE_META,
+        WEIGHT_REGULAR,
+        DIM,
+        width,
+    );
     if timed {
         txt(
             ui,
             pos2(r.right() - 12., y),
             Align2::RIGHT_CENTER,
             clock_text(song.duration),
-            13.,
-            0,
+            TYPE_META,
+            WEIGHT_REGULAR,
             DIM,
             52.,
         );

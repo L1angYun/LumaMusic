@@ -337,8 +337,8 @@ fn scene_label(
             r.left() + 9.,
             r.top() + 11.,
             key.name(),
-            11.,
-            1,
+            TYPE_TINY,
+            WEIGHT_MEDIUM,
             if selected { WHITE } else { DIM },
             14.,
         );
@@ -394,7 +394,7 @@ fn scene_label(
         Align2::CENTER_CENTER,
         name,
         size,
-        1,
+        WEIGHT_MEDIUM,
         WHITE,
         r.width() - 8.,
     );
@@ -459,8 +459,8 @@ fn intensity_slider(ui: &mut Ui, r: Rect, value: &mut f32, cursor: &mut Cursor) 
         pos2(x, r.top() + 8.),
         Align2::CENTER_CENTER,
         "强度",
-        13.,
-        1,
+        TYPE_META,
+        WEIGHT_MEDIUM,
         FG,
         r.width(),
     );
@@ -481,8 +481,8 @@ fn intensity_slider(ui: &mut Ui, r: Rect, value: &mut f32, cursor: &mut Cursor) 
         pos2(x, r.bottom() - 8.),
         Align2::CENTER_CENTER,
         format!("{:.0}%", *value * 100.),
-        12.,
-        1,
+        TYPE_NOTE,
+        WEIGHT_MEDIUM,
         if active { WHITE } else { pale(212) },
         r.width(),
     );
