@@ -1,7 +1,12 @@
 use egui::*;
 pub use miuix::Symbol as S;
 use miuix::typography::{self, FontWeight};
-use std::{borrow::Cow, path::PathBuf, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::VecDeque,
+    path::PathBuf,
+    sync::{Arc, Weak},
+};
 pub const FG: Color32 = Color32::from_rgb(245, 247, 251);
 pub const DIM: Color32 = Color32::from_rgb(166, 174, 191);
 pub const QUIET: Color32 = Color32::from_rgb(132, 143, 162);
@@ -234,6 +239,9 @@ pub const MOTION_STANDARD: f32 = 0.24;
 pub const MOTION_ENTER: f32 = 0.34;
 /// Cover return from the immersive page.
 pub const MOTION_EXIT: f32 = 0.26;
+/// Desktop lyrics cadence: the overlay repaints at 30 Hz even when the main
+/// window runs at the display refresh rate.
+pub const OVERLAY_FRAME_MS: u64 = 33;
 
 /// Which trailing controls a song row reserves space for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -471,9 +479,36 @@ pub(crate) fn warm_clock_glyphs(ctx: &Context) {
 }
 
 /// Keep measurement, ellipsis placement and painting on the same shaped text.
+#[derive(Clone)]
 pub(crate) struct LabelLayout {
     galley: Arc<Galley>,
     platform_offset: Option<Vec2>,
+}
+
+// egui caches a galley only after we've built a LayoutJob. For desktop
+// type this still means resolving the face, shaping runs and computing the
+// baseline on every frame. Keep a few screens of short labels without
+// retaining placement or hit boxes. UVs belong to the original font atlas.
+#[derive(Clone, Default)]
+struct LabelCache {
+    atlas: Weak<epaint::mutex::Mutex<epaint::TextureAtlas>>,
+    lines: IdMap<LabelLayout>,
+    order: VecDeque<Id>,
+}
+
+impl LabelCache {
+    const CAPACITY: usize = 384;
+
+    fn insert(&mut self, key: Id, line: LabelLayout) {
+        if self.lines.insert(key, line).is_none() {
+            self.order.push_back(key);
+            if self.order.len() > Self::CAPACITY
+                && let Some(old) = self.order.pop_front()
+            {
+                self.lines.remove(&old);
+            }
+        }
+    }
 }
 
 impl LabelLayout {
@@ -498,14 +533,36 @@ impl LabelLayout {
         } else {
             Cow::Borrowed(s)
         };
-        Self::layout(
-            ui,
-            text,
-            size,
-            w,
-            color,
-            text::TextWrapping::truncate_at_width(max),
-        )
+        let wrap = text::TextWrapping::truncate_at_width(max);
+        let platform = typography::uses_platform_metrics(ui);
+        // Untrusted file tags can be arbitrarily long. Don't retain them.
+        if text.len() > 256 {
+            return Self::layout(ui, text, size, w, color, wrap, platform);
+        }
+        let key = Id::new((&text, size.to_bits(), w, color, max.to_bits(), platform));
+        // Desktop lyrics may be on a different monitor from the player.
+        let cache_id = Id::new(("single-line-labels", ui.ctx().viewport_id()));
+        let atlas = ui.fonts(|fonts| fonts.texture_atlas());
+        let cached = ui.data_mut(|data| {
+            let cache = data.get_temp_mut_or_default::<LabelCache>(cache_id);
+            // A weak reference prevents address reuse after a DPI change,
+            // font replacement or egui rebuilding a full atlas.
+            if !std::ptr::eq(cache.atlas.as_ptr(), Arc::as_ptr(&atlas)) {
+                cache.atlas = Arc::downgrade(&atlas);
+                cache.lines.clear();
+                cache.order.clear();
+            }
+            cache.lines.get(&key).cloned()
+        });
+        if let Some(line) = cached {
+            return line;
+        }
+        let line = Self::layout(ui, text, size, w, color, wrap, platform);
+        ui.data_mut(|data| {
+            data.get_temp_mut_or_default::<LabelCache>(cache_id)
+                .insert(key, line.clone());
+        });
+        line
     }
 
     fn layout(
@@ -515,8 +572,9 @@ impl LabelLayout {
         w: u8,
         color: Color32,
         wrap: text::TextWrapping,
+        platform: bool,
     ) -> Self {
-        let style = typography::uses_platform_metrics(ui).then(|| {
+        let style = platform.then(|| {
             let style = typography::TextStyle::new(size);
             match w {
                 2 => style.bold(),
@@ -640,11 +698,16 @@ pub fn two_line_title(ui: &Ui, r: Rect, s: &str, color: Color32) {
         max_rows: 2,
         ..Default::default()
     };
-    LabelLayout::layout(ui, text, TYPE_CARD, WEIGHT_MEDIUM, color, wrap).paint_at(
-        &ui.painter_at(r),
-        r.min,
+    LabelLayout::layout(
+        ui,
+        text,
+        TYPE_CARD,
+        WEIGHT_MEDIUM,
         color,
-    );
+        wrap,
+        typography::uses_platform_metrics(ui),
+    )
+    .paint_at(&ui.painter_at(r), r.min, color);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1031,6 +1094,81 @@ pub fn slider(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn labels_reuse_layout_when_scrolled_back_and_follow_style_and_font_changes() {
+        let ctx = Context::default();
+        setup_native(&ctx);
+        let frame = |scale, color, width, title: &str| {
+            let mut input = RawInput::default();
+            input
+                .viewports
+                .get_mut(&ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(scale);
+            let mut line = None;
+            let _ = ctx.run(input, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    line = Some(
+                        LabelLayout::single_line(ui, title, TYPE_ROW, WEIGHT_MEDIUM, color, width)
+                            .galley,
+                    );
+                });
+            });
+            line.unwrap()
+        };
+        let song = "A track that scrolls off screen";
+        let first = frame(1., FG, 320., song);
+        for _ in 0..3 {
+            frame(1., FG, 320., "Another song");
+        }
+        let back = frame(1., FG, 320., song);
+        assert!(Arc::ptr_eq(&first, &back));
+        assert!(!back.elided);
+        assert!(frame(1., FG, 40., song).elided);
+        assert_eq!(frame(1., ACC, 320., song).job.sections[0].format.color, ACC);
+        let scaled = frame(1.5, FG, 320., song);
+        assert_eq!(scaled.pixels_per_point, 1.5);
+        assert!(!Arc::ptr_eq(&scaled, &back));
+        let mut fonts = player_fonts(&[]);
+        fonts
+            .families
+            .insert(FontFamily::Name("test-stack".into()), vec![]);
+        ctx.set_fonts(fonts);
+        let replaced = frame(1.5, FG, 320., song);
+        assert!(!Arc::ptr_eq(&scaled, &replaced));
+        assert_eq!(replaced.text(), song);
+    }
+
+    #[test]
+    fn scrolling_a_large_library_drops_old_and_oversized_labels() {
+        let ctx = Context::default();
+        ctx.set_fonts(player_fonts(&[]));
+        let mut old = Weak::new();
+        let mut oversized = Weak::new();
+        let mut recent = Weak::new();
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let line = |text: &str| {
+                    let layout =
+                        LabelLayout::single_line(ui, text, TYPE_ROW, WEIGHT_MEDIUM, FG, 80.);
+                    Arc::downgrade(&layout.galley)
+                };
+                old = line("first");
+                for index in 0..LabelCache::CAPACITY {
+                    recent = line(&format!("Song {index}"));
+                }
+                oversized = line(&"many words ".repeat(100));
+            });
+        });
+        // Let egui release its own one-frame layout cache.
+        for _ in 0..3 {
+            let _ = ctx.run(RawInput::default(), |_| {});
+        }
+        assert!(old.upgrade().is_none());
+        assert!(oversized.upgrade().is_none());
+        assert!(recent.upgrade().is_some());
+    }
 
     #[test]
     fn a_short_recording_qualifier_survives_truncation() {

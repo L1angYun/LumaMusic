@@ -557,13 +557,9 @@ fn pump_native(
         let ext = ext.ok_or(BAD_AUDIO)?;
         // A complete short body is probed before handoff so a signature
         // followed by garbage is refused without disturbing playback.
-        let mut decoder = rodio::Decoder::builder()
-            .with_data(reader.clone())
-            .with_byte_len(total)
-            .with_hint(ext)
-            .build()
-            .map_err(|_| BAD_AUDIO)?;
-        decoder.next().ok_or(BAD_AUDIO)?;
+        if !crate::audio::probe_complete_stream(&reader, ext) {
+            return Err(BAD_AUDIO);
+        }
         publish(pending, &reader, ext)?;
     }
     Ok(())
@@ -733,13 +729,9 @@ fn pump(
     if pending.is_some() {
         // A complete short body can be probed without blocking the producer.
         // Reject a signature followed by garbage before changing playback.
-        let mut decoder = rodio::Decoder::builder()
-            .with_data(reader.clone())
-            .with_byte_len(total)
-            .with_hint(ext)
-            .build()
-            .map_err(|_| BAD_AUDIO)?;
-        decoder.next().ok_or(BAD_AUDIO)?;
+        if !crate::audio::probe_complete_stream(&reader, ext) {
+            return Err(BAD_AUDIO);
+        }
         publish(pending, &reader, ext)?;
     }
     Ok(())

@@ -1,5 +1,9 @@
 //! Native lyric layout, clock-driven highlighting and manual browsing.
-use std::{cell::RefCell, sync::Arc, time::Duration};
+use std::{
+    cell::RefCell,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
 use egui::{
     Color32, CursorIcon, FontFamily, FontId, Galley, Painter, Pos2, Rect, Sense, Ui, pos2,
@@ -62,7 +66,16 @@ pub struct Karaoke {
     // Latest explicit end among the rows preceding the current group.
     covered: usize,
     held_until: f32,
+    // Shaped rows outlive a frame: epaint flushes its galley cache after
+    // every frame, so a long verse would re-run the balanced two-row search
+    // for every visible line over and over. UVs belong to the atlas they
+    // were shaped against, so a replaced atlas drops the whole cache.
+    shaped: Vec<(usize, Arc<Galley>)>,
+    shaped_atlas: Option<Weak<egui::epaint::mutex::Mutex<egui::epaint::TextureAtlas>>>,
+    shaped_geometry: (u32, u32),
 }
+
+const SHAPED_ROWS: usize = 96;
 
 impl Karaoke {
     /// Scrubbing, including a short scrub inside the current verse, always
@@ -172,19 +185,6 @@ impl Karaoke {
                 size * 0.9
             };
         let width = rect.width() - size * 0.72;
-        // Scrolling and drawing revisit the same few lines. Keep shaped rows
-        // for this frame only: font atlas coordinates can change at any frame.
-        let visible = RefCell::new(Vec::<(usize, Arc<Galley>)>::with_capacity(12));
-        let layout = |index: usize| {
-            let mut visible = visible.borrow_mut();
-            if let Some((_, galley)) = visible.iter().find(|(i, _)| *i == index) {
-                return galley.clone();
-            }
-            let galley = layout_line(&painter, &lines[index], size, width);
-            visible.push((index, galley.clone()));
-            galley
-        };
-        let pitch = |index| layout(index).size().y + gap;
         let response = ui.interact(rect, ui.id().with("karaoke"), Sense::click_and_drag());
         let elapsed = position - self.previous_time;
         let jump = !(-0.025..=0.8).contains(&elapsed) || (!playing && elapsed.abs() > 0.025);
@@ -237,6 +237,37 @@ impl Karaoke {
         let wait = cue.wait.filter(|_| !browsing);
         let slot = wait.map_or(0.0, |w| w.visibility(position, reduced) * size * 0.56);
         let extra_gap = |i: usize| if i + 1 == active { slot } else { 0.0 };
+        // Scrolling and drawing revisit the same few lines. Keep their shaped
+        // rows for the whole lyric, not just this frame: `layout_line` runs
+        // `layout_job` (and the balanced two-row search) for every visible
+        // row on every frame otherwise. The atlas is rebuilt when nearly full
+        // or when the DPI/fonts change, and its UVs move with it: drop the
+        // cache as soon as the atlas object is replaced.
+        let atlas = ui.fonts(|fonts| fonts.texture_atlas());
+        let geometry = (size.to_bits(), width.to_bits());
+        let same_atlas = self
+            .shaped_atlas
+            .as_ref()
+            .is_some_and(|stored| std::ptr::eq(stored.as_ptr(), Arc::as_ptr(&atlas)));
+        if !same_atlas || self.shaped_geometry != geometry {
+            self.shaped.clear();
+            self.shaped_atlas = Some(Arc::downgrade(&atlas));
+            self.shaped_geometry = geometry;
+        }
+        let shaped = RefCell::new(std::mem::take(&mut self.shaped));
+        let layout = |index: usize| {
+            let mut shaped = shaped.borrow_mut();
+            if let Some((_, galley)) = shaped.iter().find(|(i, _)| *i == index) {
+                return galley.clone();
+            }
+            let galley = layout_line(&painter, &lines[index], size, width);
+            if shaped.len() >= SHAPED_ROWS {
+                shaped.remove(0);
+            }
+            shaped.push((index, galley.clone()));
+            galley
+        };
+        let pitch = |index| layout(index).size().y + gap;
         if browsing {
             // Re-base on the next visible line instead of accumulating a
             // potentially large absolute offset for the whole song.
@@ -490,6 +521,7 @@ impl Karaoke {
         }
         // Latch on press so a moving line cannot turn a click into a seek to
         // its neighbour. A drag, discarded press, or replaced file cancels it.
+        self.shaped = shaped.into_inner();
         if pressed {
             self.pressed_time = pointed_time;
         }

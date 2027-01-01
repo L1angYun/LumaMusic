@@ -1100,7 +1100,7 @@ impl App {
             && self.engine.is_playing()
             && !self.lines.is_empty()
         {
-            pacing::after(ctx, Duration::from_millis(33));
+            pacing::after(ctx, Duration::from_millis(crate::design::OVERLAY_FRAME_MS));
         }
         match self.cadence(ctx) {
             pacing::Cadence::Idle => {}
@@ -1253,74 +1253,87 @@ impl eframe::App for App {
             self.sources.deactivate();
         }
         self.tick(ctx);
-        let can_drag = !self.full
-            && !self.reveal.lifting()
-            && !Popup::is_any_open(ctx)
-            && self.finder.is_none()
-            && self.lyric_editor.is_none()
-            && !self.versions.open()
-            && !self.library_action_open()
-            && self.relocation.is_none()
-            && !self.updates.reviewing()
-            && (self.page != Page::Qq || self.deep || !self.qq.dialog_open());
-        window_drag::begin_layout(ctx.pixels_per_point(), can_drag);
-        if !self.account.visible() && !self.deck.options {
-            self.shortcuts(ctx);
-        }
         if let Some((open, banner)) = self.capture.as_ref().and_then(Capture::player_request) {
             self.deep = open;
             self.reveal.from_banner = banner;
         }
-        CentralPanel::default()
-            .frame(Frame::NONE.fill(BASE))
-            .show(ctx, |ui| {
-                if self.reduced {
-                    ui.style_mut().animation_time = 0.;
-                }
-                let r = ui.max_rect();
-                let amount = self.reveal.advance(
-                    self.deep,
-                    self.reduced || !self.fx.supports_lenses(),
-                    ui.input(|i| i.unstable_dt),
-                );
-                if self.reveal.lifting() && ui.input(|i| i.viewport().minimized != Some(true)) {
-                    ui.ctx().request_repaint();
-                }
-                // Skip the desktop while the scene still covers the frame
-                // opaquely on the way out too, so the first exit frame does
-                // not pay for a desktop redraw hidden behind the scene.
-                if amount < 1.
-                    && !self.reveal.entering()
-                    && !(self.reveal.lifting() && amount > 0.995)
-                {
-                    let mut desk = ui.new_child(UiBuilder::new().id_salt("desktop").max_rect(r));
-                    if self.reveal.lifting() {
-                        // Keep the desktop underneath the crossfade so leaving
-                        // the immersive view never cuts back with a flash. Hits
-                        // are disabled without egui's instant dimming.
-                        desk.disable();
-                        desk.set_opacity(1.);
+        // A minimized window shows nothing: rebuilding the desktop, the
+        // immersive scene and the dialogs merely burns UI time, even while the
+        // desktop lyrics keep their own 30 Hz beat below. Only the media sync
+        // and the capture report still run in that state.
+        if ctx.input(|i| i.viewport().minimized == Some(true)) {
+            window_drag::begin_layout(ctx.pixels_per_point(), false);
+        } else {
+            let can_drag = !self.full
+                && !self.reveal.lifting()
+                && !Popup::is_any_open(ctx)
+                && self.finder.is_none()
+                && self.lyric_editor.is_none()
+                && !self.versions.open()
+                && !self.library_action_open()
+                && self.relocation.is_none()
+                && !self.updates.reviewing()
+                && (self.page != Page::Qq || self.deep || !self.qq.dialog_open());
+            window_drag::begin_layout(ctx.pixels_per_point(), can_drag);
+            if !self.account.visible() && !self.deck.options {
+                self.shortcuts(ctx);
+            }
+            CentralPanel::default()
+                .frame(Frame::NONE.fill(BASE))
+                .show(ctx, |ui| {
+                    if self.reduced {
+                        ui.style_mut().animation_time = 0.;
                     }
-                    self.desktop(&mut desk, r);
-                }
-                if amount > 0. {
-                    self.immersive(ui, r, amount);
-                } else {
-                    self.transition = Default::default();
-                    self.rain = Default::default();
-                    self.pure = false;
-                }
-                if let Some(c) = self.capture.as_mut() {
-                    c.player_applied(ctx.cumulative_frame_nr(), amount, self.reveal.lifted_banner);
-                }
-                self.edges(ui, r);
-                self.overlays(ui, r);
-            });
-        self.lyric_dialog(ctx);
-        self.lyrics_window(ctx);
-        self.version_dialog(ctx);
-        self.qq_options(ctx);
-        self.account_window(ctx);
+                    let r = ui.max_rect();
+                    let amount = self.reveal.advance(
+                        self.deep,
+                        self.reduced || !self.fx.supports_lenses(),
+                        ui.input(|i| i.unstable_dt),
+                    );
+                    if self.reveal.lifting() {
+                        ui.ctx().request_repaint();
+                    }
+                    // Skip the desktop while the scene still covers the frame
+                    // opaquely on the way out too, so the first exit frame does
+                    // not pay for a desktop redraw hidden behind the scene.
+                    if amount < 1.
+                        && !self.reveal.entering()
+                        && !(self.reveal.lifting() && amount > 0.995)
+                    {
+                        let mut desk =
+                            ui.new_child(UiBuilder::new().id_salt("desktop").max_rect(r));
+                        if self.reveal.lifting() {
+                            // Keep the desktop underneath the crossfade so leaving
+                            // the immersive view never cuts back with a flash. Hits
+                            // are disabled without egui's instant dimming.
+                            desk.disable();
+                            desk.set_opacity(1.);
+                        }
+                        self.desktop(&mut desk, r);
+                    }
+                    if amount > 0. {
+                        self.immersive(ui, r, amount);
+                    } else {
+                        self.transition = Default::default();
+                        self.rain = Default::default();
+                        self.pure = false;
+                    }
+                    if let Some(c) = self.capture.as_mut() {
+                        c.player_applied(
+                            ctx.cumulative_frame_nr(),
+                            amount,
+                            self.reveal.lifted_banner,
+                        );
+                    }
+                    self.edges(ui, r);
+                    self.overlays(ui, r);
+                });
+            self.lyric_dialog(ctx);
+            self.lyrics_window(ctx);
+            self.version_dialog(ctx);
+            self.qq_options(ctx);
+            self.account_window(ctx);
+        }
         self.sync_media(ctx, frame);
         self.snapshot(ctx);
     }

@@ -1,18 +1,19 @@
 [package]
 name = "luma-music"
-version = "0.9.2"
+version = "0.10.0"
 edition = "2024"
 license = "GPL-3.0-only"
 
 [workspace]
-members = ["crates/luma-core", "crates/luma-installer", "crates/luma-installer/uninstaller"]
-default-members = [".", "crates/luma-core"]
+members = ["crates/luma-core", "crates/luma-codec", "crates/luma-installer", "crates/luma-installer/uninstaller"]
+default-members = [".", "crates/luma-core", "crates/luma-codec"]
 exclude = ["vendor/miuix"]
 resolver = "3"
 
 [dependencies]
 miuix = { path = "vendor/miuix" }
 luma-core = { path = "crates/luma-core" }
+luma-codec = { path = "crates/luma-codec" }
 roxmltree = "0.20"
 tempfile = "3"
 egui = "0.32.3"

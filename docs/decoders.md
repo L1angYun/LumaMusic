@@ -1,6 +1,6 @@
 # Luma 自研音频解码器设计文档（AC-4 / DTS 家族）
 
-> **状态**：设计草案（仅设计，尚未实施代码改动）  
+> **状态**　M0 容器探针、M1 播放接线已完成。M2/M3 已支持多帧率 AC-4 声道式呈现至 5.1，含 QQ `4000` 的 IMS 立体声和 5.1 下混。A-CPL 仅经合成验证。M6 已支持 QQ `3000` 对应的 DTS-UHD Profile 2 声道式 5.1 MP4（分配模型 0–5，模型 3/5 与 22 带仅经合成向量验证），默认下混立体声；`dtsy` 与其他 DTS-UHD Profile 会被识别并明确拒绝；高分辨 VQ 仅有边界单测。M4 已接通 DTS Core、XCh、XXCh、X96 与 XBR，本机合成向量达到误差目标。M5 已支持 DTS-HD MA 的定点 Core 残差、多声道集、双频带至 192 kHz、可伸缩低位与跨包延迟。空间对象渲染尚未实现。实测和复测方法见 §2.2 与 §6。
 > **目标版本**：Luma Music 0.9+  
 > **核心路线**：纯 Rust 自研解码器（独立工作区 crate `crates/luma-codec`），彻底消除对系统外置解码器 / 外部 `ffmpeg` 进程的依赖，并保持 Luma Music `GPL-3.0-only` 与离线构建体系的一致性。
 
@@ -33,43 +33,21 @@ Luma Music 当前在 [`Cargo.toml`](../Cargo.toml) 第 21 行引入 `rodio = { v
 | 音频解码 | `symphonia-bundle-flac`、`symphonia-bundle-mp3`、`symphonia-codec-aac`、`symphonia-codec-alac`、`symphonia-codec-vorbis`、`symphonia-codec-pcm`、`symphonia-codec-adpcm` | FLAC、MP1/MP2/MP3、AAC-LC、ALAC、Vorbis、LPCM、ADPCM |
 | 外部转码兜底 | [`src/transcode.rs`](../src/transcode.rs) | **仅限本地**非加密 MP4 中的 `ac-3`/`ec-3`，调用 PATH 中的 `ffprobe`/`ffmpeg` 转为 48 kHz 立体声 16-bit WAV（上限 256 MiB） |
 
-**当前完全不支持内置解码的格式**：Dolby AC-4（`ac-4`）、DTS Coherent Acoustics（`dtsc`）、DTS-HD（`dtsh`/`dtsl`/`dtse`）、DTS-UHD / DTS:X（`dtsx`）、在线流中的 AC-3/E-AC-3（`ac-3`/`ec-3`），以及 QQ 专有 AICodec（`nac`）。
+[luma-codec](../crates/luma-codec/src/lib.rs) 在 Rodio 前处理 AC-4 单声道至 5.1 和 DTS-UHD Profile 2 声道式 5.1 MP4。还可播放裸流 `.dts`、RIFF/WAVE 内嵌 DTS 和 MP4 的 `dtsc`、`dtsh`、`dtsl`。实际解码层由首个访问单元确定。有 XLL 的轨道按 §3.3.3 解码，遇到不支持的 MA 配置会明确报错。无 XLL 时可播放兼容 Core 及有损扩展。`dtse`（LBR）、DTS-UHD Profile 3（`dtsy`）与其他未实现配置仍会明确报错。在线 AC-3/E-AC-3 和 QQ AICodec（`nac`）尚无内置解码器。
 
-### 1.2 在线 MP4 流的完整链路与精确拒绝点
+### 1.2 QQ 在线 MP4 的处理路径
 
-以 QQ 音乐高规格流为例，码流从解析到被拒绝经过以下 5 个关键位置（所有行号均基于当前仓库快照）：
-
-1. **音质码映射与前置降级门控** — [`src/qq_phone_stream.rs`](../src/qq_phone_stream.rs)：
-   - `spec()`（L53–L82）定义上游文件名前缀与扩展名：
-     - `3000`：`("DT03", ".mp4", Some(("DTM3", ".mmp4")))`，媒体槽位 `vs[30]`（L132），映射为 `Quality::Dts`（「DTS:X」，`playing_code()` L632，容器提示 `&["m4a"]`）。
-     - `4000`：`("D008", ".mp4", Some(("D0M8", ".mmp4")))`，媒体槽位 `vs[35]`（L135），映射为 `Quality::Dolby`（「杜比全景声」，`playing_code()` L623，描述 `"Dolby Atmos AC-4"`，容器提示 `&["m4a"]`）。
-     - 注：[`src/qq_native.rs`](../src/qq_native.rs) L265–L334 中，用户面对的档位名称区分了 `Quality::Dolby`（「杜比全景声」，覆盖原始码 `4000/4100/4200/4300`，含 AC-4 与 E-AC-3）与 `Quality::Galaxy`（「臻品全景声」，覆盖 `4500/5200/5300`，为 FLAC 空间音频或 Vorbis 714/916）。本文聚焦 **`4000`（Dolby Atmos AC-4）** 与 **`3000`（DTS:X）**，并兼顾本地 `.m4a`/`.mp4`/`.dts`/`.ac4` 文件。
-   - **前置降级门控**：`compatibility()`（[`src/qq_phone_stream.rs`](../src/qq_phone_stream.rs) L246–L251）在环境变量 `QQMUSIC_NATIVE_SPATIAL != "1"`（L41–L44）时，会在 `candidate_codes()`（L287–L350）里将 `4000/4100/4200/4300` 自动前置降级为 `[5500, 4500, 700]`；而 `3000`（DTS:X）不自动降级，若用户手选则直接拿到 `DTM3`/`DT03` 流进入解码器并报错。
-
-2. **边下边解与容器签名识别** — [`src/qq_stream.rs`](../src/qq_stream.rs)：
-   - `fetch_native()` / `pump_native()`（L463–L571）通过 `Qmc2Map` / `Qmc2Rc4` 按绝对字节偏移解密 QMCv2 流，逐块写入 `luma_core::progressive::Writer`（单曲内存上限 512 MiB，64 KiB 分块存储，见 [`crates/luma-core/src/progressive.rs`](../crates/luma-core/src/progressive.rs) L12–L13）。
-   - `identify()`（[`src/qq_stream.rs`](../src/qq_stream.rs) L614–L644）检验前 16 字节：只要偏移 4..8 为 `b"ftyp"` 且 major brand 为 `M4A `/`isom`/`iso2`/`iso5`/`iso6`/`dash`/`mp41`/`mp42` 等，即返回扩展名提示 `"m4a"`。单元测试 `nac_and_dtsx_containers_are_recognized`（L814–L825）已记录真实 `DTM3` 样本前 16 字节为 `00 00 00 1c 'f' 't' 'y' 'p' 'i' 's' 'o' 'm' 00 00 02 00`。
-   - **短体探针卡点 1**：若整个音频体在发布前即接收完毕（`< 32 KiB`），`pump_native()` L560 与 `pump()` L736 直接调用 `rodio::Decoder::builder().with_data(...).build()`，非 Symphonia 编码会在此返回 `BAD_AUDIO`；OpenSubsonic 路径同理见 [`src/provider.rs`](../src/provider.rs) L811。
-
-3. **Symphonia MP4 解封装拒绝点**（根因）：
-   - `rodio::Decoder::builder().build()` 内部调用 `rodio::decoder::symphonia::SymphoniaDecoder::init()`（`rodio 0.21.1`），通过 `symphonia::default::get_probe().format()` 进入 `symphonia-format-isomp4 0.5.5`。
-   - 在 `symphonia-format-isomp4/src/atoms/stsd.rs` L48–L75 中，`StsdAtom::read()` 仅匹配 `Mp4a`、`Alac`、`Flac`、`Opus`、`Mp3`、`Lpcm` 等已知音频 SampleEntry；遇到 `ac-4`、`dtsc`、`dtsh`、`dtsl`、`dtse`、`dtsx`、`ac-3`、`ec-3` 时，一律落入 `_ => SampleEntry::Other`，导致该轨 `codec_params.codec` 保持 `CODEC_TYPE_NULL`。
-   - 随后 `rodio` 在 `SymphoniaDecoder::init()`（`rodio-0.21.1/src/decoder/symphonia.rs` L84–L90）查找首个 `codec != CODEC_TYPE_NULL` 的音轨失败，抛出 `Error::Unsupported("No track with supported codec")`，转换为 `DecoderError::UnrecognizedFormat`。
-
-4. **Luma 播放器报错出口** — [`src/audio.rs`](../src/audio.rs)：
-   - **在线流**：`open_stream()`（L842–L881）先用 `Decoder::builder()` 探测；若为 non-fast-start MP4（`moov` 在文件尾），L868–L871 调用 `reader.wait_finished()` 等待完整接收后重试。重试仍失败时，在 **L875–L876** 命中拒绝分支：
-     ```rust
-     } else if matches!(extension, Some("m4a" | "mp4")) {
-         "音频编码不受支持（DTS:X、AC-4、E-AC-3 等需外置解码），或文件已损坏".into()
-     }
-     ```
-   - **本地文件**：`stream_track()`（L1025–L1039）先调用 `transcode::prepare_cancellable()`（仅当 PATH 有 `ffprobe`+`ffmpeg` 且编码为 `ac-3`/`ec-3` 时转临时 WAV），AC-4/DTS 均返回 `Ok(None)`，随后 `open_file()`（L821–L839）直接交给 `rodio::Decoder` 并报错 `"音频格式不受支持或文件已损坏 (...)"`。
+1. [候选档位](../src/qq_phone_stream.rs)中，`Quality::Dts` 直接选择 `3000`（`DT03` / `DTM3`，`vs[30]`）。`Quality::Dolby` 优先考虑 `4000`（`D008` / `D0M8`，`vs[35]`）。两者均无前置降级，`4100/4200/4300` 仍先尝试 `5500/4500/700`。
+2. [QQ 传输层](../src/qq_stream.rs)识别 MP4 后以 `m4a` 提示发布。两处 QQ 短体检查和 [OpenSubsonic](../src/provider.rs) 共用 `audio::probe_complete_stream`，通过配置和帧头区分可识别的 AC-4/DTS 与损坏的音频。播放前另行检查配置是否支持。
+3. [音频引擎](../src/audio.rs)对相关流先调用 `PcmStream`。普通 AAC/ALAC 等返回 `UnsupportedFormat`，从零位置交给 Rodio。在 AC-4、DTS Core、DTS-HD 和 DTS-UHD 的支持范围内直接解码为 PCM，无需外部转码器。受保护的文件、已知但未实现的编码、解码或传输错误分别上报。
+4. `5000` 在 `spec()` 中对应 `Q001.flac` / `Q0M1.mflac`、`vs[4]`，维持 5.1 FLAC 的原有选择策略。此次没有调整 QQ 档位。
+5. 本地文件按内容分派。只有普通格式回退才可能进入原有的 AC-3/E-AC-3 转码路径。详见 §5.2–5.4。
 
 ### 1.3 当前 PCM 输出格式与下游契约
 
 `src/audio.rs` 对任何解码器的输出契约极其清晰，完全不耦合特定编解码器：
 
-- **样本类型**：`Iterator<Item = f32>`，归一化浮点范围 `[-1.0, 1.0]`，多声道采用**交错排列（interleaved）**（如立体声 `[L0, R0, L1, R1, ...]`，5.1 为 `[FL, FR, FC, LFE, BL, BR, ...]`）。
+- **样本类型**：`Iterator<Item = f32>`，归一化浮点范围 `[-1.0, 1.0]`，多声道采用**交错排列（interleaved）**（如立体声 `[L0, R0, L1, R1, ...]`，5.1 为 `[FL, FR, FC, LFE, SL, SR, ...]`）。
 - **元信息与校验**：`audio_format(decoder: &impl Source)`（[`src/audio.rs`](../src/audio.rs) L985–L992）读取 `sample_rate()` 与 `channels()`，要求 `rate ∈ [1_000, 768_000]`、`channels ∈ [1, 32]`；`total_duration()` 用于 [`reached_end()`](../src/audio.rs)（L975–L983）写入总时长；`try_seek(Duration)` 用于 [`prepare_stream()`](../src/audio.rs)（L894）与 [`stream_track()`](../src/audio.rs)（L1052）。
 - **下游消费**：
   - [`Buffer`](../src/audio.rs)（L1168–L1242）按起播时锁定的 `(rate, channels)` 分配最多 200 ms（且不超过 `1_048_576 / channels` 帧）的原子无锁环形缓冲；
@@ -89,25 +67,85 @@ Luma Music 当前在 [`Cargo.toml`](../Cargo.toml) 第 21 行引入 `rodio = { v
 
 ### 2.2 QQ 音乐实测样本的关键研判（开工前必做核验）
 
-在投入 DSP 编码之前，仓库现有代码已经暴露了一条极其关键的实测线索：
+[QQ 音质映射](../src/qq_phone_stream.rs)中记录的 `3000` 文件大小与手头的 6,249,726 字节向量相符。判断具体编码时同时检查 `stsd`、配置盒和帧头。本机已确认该向量为 `dtsx` + `udts` 的 DTS-UHD Profile 2，不能用 DTS Core 解码器代替。
 
-- 在 [`src/qq_phone_stream.rs`](../src/qq_phone_stream.rs) L747–L752 的实测注释中，Dua Lipa《Break My Heart》（时长约 3 分 41 秒 ≈ 221 秒）的 `3000`（`DT03`/`DTM3`）档位 `size_new[9] = 6_249_726` 字节（约 6.25 MiB），折算平均码率仅约 **226 kbps**。
-- 对比几种 DTS 编码的典型码率：
-  - **DTS-HD Master Audio（无损 `dtsh`/`dtsl` + XLL）**：5.1 48 kHz/24-bit 通常为 2,000–4,500 kbps（单曲 55–120 MiB），明显与 6.25 MiB 不符。
-  - **DTS Coherent Acoustics Core（`dtsc`）**：常见 768 kbps 或 1,536 kbps（单曲 20–40 MiB），仍高于 226 kbps。
-  - **DTS-UHD Profile 2（`dtsx` + `udts`，ETSI TS 103 491）** 或 **DTS-HD LBR / Express（`dtse`）**：流媒体优化档位，5.1 / 沉浸式常见码率恰在 **192–512 kbps** 区间！
-- 同理，QQ `4000`（`D008`/`D0M8`，Dolby Atmos AC-4）常见流媒体码率为 256–384 kbps（AC-4 IMS / A-JOC 5.1+对象），而 `4300`（`D005`/`D0M5`）通常为 E-AC-3 JOC（448/768 kbps）。
+#### M0 实测与复测
 
-**结论**：**M0 阶段必须先写一个只读容器探针（CLI/单测），对本地抓包/下载的真实 QQ `D008`（4000）与 `DT03`（3000）明文 `.mp4` 样本 dump `ftyp`、`moov/trak/mdia/minf/stbl/stsd` 的 FourCC、配置盒（`dac4`/`ddts`/`udts`）及前 3 个 sample 的前 32 字节**，以 100% 确认 `3000` 究竟是 `dtsx`（ETSI TS 103 491）、`dtsc`/`dtsh`（ETSI TS 102 114）还是 `dtse`。不要盲目先写无损 XLL 结果发现线上 3000 全是 DTS-UHD！
+在项目根目录按 [构建指南](build.md) 设置离线 Cargo 缓存与临时目录。下面的命令只读取本机文件，支持多个路径，按内容识别 MP4、AC-4 和 DTS 裸流。
 
-### 2.3 分期覆盖范围
+```powershell
+$env:CARGO_HOME = "$PWD\checks\cargo"
+$env:CARGO_NET_OFFLINE = "true"
+$env:TEMP = "$PWD\checks\tmp"
+$env:TMP = $env:TEMP
+$env:TMPDIR = $env:TEMP
+cargo run --offline -p luma-codec --bin luma-probe -- checks/codec-vectors/local/sample.mp4
+cargo test --offline -p luma-codec
+
+# 可选，逐帧核对本机目录内的明文 MP4 样本和同步标记
+$env:LUMA_CODEC_VECTORS_DIR = "$PWD\checks\codec-vectors\local"
+cargo test --offline -p luma-codec scan_local_vectors -- --ignored --nocapture
+```
+
+报告列出每条音轨的 `stsd` 原始标签、配置、前 10 个访问单元和前 3 个单元各至多 32 字节的十六进制前缀。`pts` 和 `duration` 按该轨的 `timescale` 计量。总时长为各包时长之和，尚未应用 `elst` 裁剪。裸流仅预览，不推算全曲时长。逐帧测试用于含准确同步表、包时长与编码一致的本地向量。检查报告含媒体前缀，应留在 `checks/` 下。
+
+| 本机明文样本 | 容器和信令 | 全帧核对 |
+| --- | --- | --- |
+| 6,600,424 字节 | `mp42`、`ac-4`、`dac4` v1，48 kHz，双声道。v2 具有 [IMS 和 Atmos 信令](https://ott.dolby.com/OnDelKits/AC-4_Online_Delivery_Kit_1.6/Documentation/Dolby_AC4_spec/help_files/topics/c_signaling_ac4_in_iso.html)，v1 提供立体声兼容描述 | 4,815 帧，每帧 2,048 个采样，201 个关键帧，205.440 秒 |
+| 6,249,726 字节 | `isom`、`dtsx`、`udts`，DTS-UHD Profile 2，48 kHz，声道掩码 `0x3f`，FTOC 指示完整声道混音 | 10,398 帧，每帧 1,024 个采样，222 个同步帧，221.824 秒 |
+
+另外四个同尺寸 MP4 分别写有 `dtsc`、`dtsh`、`dtsl`、`mp4a`，除这四字节外与表中 DTS 样本完全相同。探针保留各自的标签，用配置盒和实际帧头判定分支。这些副本只算一个独立向量。文件名、大小与档位线索不足以证明来源，仍需带档位记录的 `D008` 和 `DT03` 明文样本复核。
+
+[容器索引](../crates/luma-codec/src/container/mp4.rs)跳过 `mdat` 主体并保留绝对偏移。单个 `moov` 或 `moof` 上限 32 MiB，累计元数据上限 64 MiB，整文件最多 200 万个采样，默认单包上限 4 MiB。[只读探针](../crates/luma-codec/src/probe.rs)与[播放入口](../crates/luma-codec/src/source.rs)共享格式和配置解析，播放时按需读取压缩包。
+
+#### QQ 4000 的 PCM 回归
+
+在仓库根目录运行上面的离线环境设置，再执行以下命令。输入为本机已有的 6,600,424 字节 MP4，WAV 输出必须位于已忽略的 `checks/` 内。常规 `cargo test --offline` 使用纯 Rust 合成 MP4，无需这些文件。
+
+```powershell
+$env:LUMA_AC4_INPUT = "$PWD\checks\tmp\shinian-4000.bin"
+$env:LUMA_AC4_WAV = "$PWD\checks\tmp\shinian-4000-dec.wav"
+cargo test --release --offline -p luma-codec --test ac4_local -- --ignored --nocapture
+cargo test --offline -p luma-music ac4_file_and_progressive_replacement -- --ignored --nocapture
+```
+
+[全曲检查](../crates/luma-codec/tests/ac4_local.rs)逐包核对 PTS、长度、有限值、幅度及接缝，导出未额外调节响度的 32 位浮点 WAV，并将 57 个定位点与顺序解码对照。一次本机 release 运行共 4,815 帧，每帧 42.6667 ms，每声道 9,861,120 个采样，205.440 秒。双声道 RMS 为 0.067406（−23.43 dBFS），峰值 0.405052（−7.85 dBFS），无触顶。按每帧双声道 RMS ≤ −80 dBFS 计，80 帧静音（1.6615%），分布在曲首与曲尾。本轮一次顺序读取和 PCM 收集耗时 0.867349 秒（每帧约 0.1801 ms），不计打开索引、写盘、统计和 seek。帧边界相邻样本差值的 RMS 为全曲相邻差值 RMS 的 0.986 倍。本轮 57 个定位点与连续解码的最大采样差按八位小数显示为 0.00000000。
+
+另用同曲的本地 `4300` 文件做内容核对。两份音频转为单声道后，AC-4 相对该下混约晚 2,082 个采样（43.375 ms）。按此偏移对齐后，波形相关系数为 0.859，100 ms RMS 包络相关系数为 0.963。两种编码和混音不同，该结果只用于检查音乐内容与时序，不作为标准参考 PCM，也不据此强制裁剪。
+
+桌面回归用同一文件模拟已知和未知总长度的下载，只送达前 32 KiB 时即验证起播和 40 ms 缓冲，随后验证 63.25 秒处的切换。该测试无需声卡或 QQ 网络服务，未覆盖真实 CDN、设备输出或主观听音。
+
+#### QQ 3000 的 PCM 回归
+
+在项目根目录设置本节开头的离线环境。下列[全曲测试](../crates/luma-codec/tests/dts_local.rs)默认输出 32 位浮点立体声 WAV。`LUMA_DTS_SURROUND` 额外验证六声道，省略时只测立体声。所有输入和导出文件均留在 `checks/tmp`，默认测试使用[纯 Rust 合成 MP4](../crates/luma-codec/src/probe_tests/dts_pcm.rs)。
+
+```powershell
+$env:LUMA_DTS_INPUT = "$PWD\checks\tmp\dtsx-plain.bin"
+$env:LUMA_DTS_WAV = "$PWD\checks\tmp\dtsx-plain-dec.wav"
+$env:LUMA_DTS_SURROUND = "1"
+cargo test --offline --release -p luma-codec --test dts_local -- --ignored --nocapture
+cargo test --offline -p luma-music dts_file_and_progressive_replacement -- --ignored --nocapture
+```
+
+| 检查 | 本机结果 |
+| --- | --- |
+| 容器与输出 | 10,398 包，222 个同步点，每包每声道 1,024 点（21.333333 ms），输出每声道 10,647,552 点，221.824 秒，包含最后一次 flush |
+| 立体声 | RMS 0.14577320（−16.73 dBFS），峰值 0.68607408（−3.27 dBFS），无触顶或非有限值，53 包双声道 RMS ≤ −80 dBFS（0.5097%） |
+| 连续性与定位 | 包边界差分 RMS / 全曲差分 RMS 为 0.999839。75 处定位与连续输出的最大绝对误差为 0，包含同步点两侧、末包和精确 EOF |
+| 六声道 | 原始合成峰值 1.3167353，统一预留 3.01 dB 后峰值 0.93107241，无触顶。LFE 在 188 Hz 以下的能量占比为 99.9957% |
+| 本机 release 耗时 | 1.187624 秒（每包约 0.1142 ms），含顺序读包与立体声 PCM 收集，不含打开索引、写盘、统计、seek 和第二次六声道解码 |
+| 桌面端 | 已知和未知总长度均在收到前 64 KiB 时通过 40 ms 预热。完整下载后验证 63.25 秒处的音质切换和最后 10 ms 的读取 |
+
+用 [almirus/DTSX_decoder 75edfa09](https://github.com/almirus/DTSX_decoder/tree/75edfa09) 的独立 5.1 输出交叉核验。Luma 去掉一包预读延迟并补齐尾包，较该渲染器输出提前 1,312 点（27.333 ms）。仅在对照时对齐这一固定偏移，六路波形相关系数为 0.99915–0.99983。立体声下混和限幅策略不同，左右波形相关系数均约 0.9703。对照程序采用 [PolyForm Noncommercial 1.0.0](https://github.com/almirus/DTSX_decoder/blob/75edfa09/LICENSE)，仅在独立研究环境核对行为。Luma 源码、构建、播放和回归均不依赖该项目或诊断文件。以上测试未使用官方一致性向量、QQ CDN 或真实声卡。
+
+### 2.3 分期覆盖范围（规划，当前进度见 §6.1）
 
 | 分期 | 目标格式与规范 | 输出声道策略 | 覆盖场景 |
 | :--- | :--- | :--- | :--- |
 | **Phase 1（首版可用）** | **容器**：自研轻量 ISO BMFF 解封装（`ac-4`/`dtsc`/`dtsh`/`dtsl`/`dtse`/`dtsx`）<br>**AC-4**：ETSI TS 103 190-1/-2 立体声、5.1 声道（ASF/SSF、A-CPL、A-SPX）+ A-JOC 对象解码与立体声/双耳（Binaural）下混 | 默认输出 48 kHz（或 44.1 kHz）立体声 `f32` PCM，可选 5.1 多声道直通 | QQ 4000「杜比全景声」（`D008`/`D0M8`）与本地 `.m4a`/`.ac4` |
 | **Phase 2（DTS 5.1 Core）** | **DTS Core**：ETSI TS 102 114 Core（16-bit/14-bit BE/LE）+ 5.1 声道 + XCh（6.1）+ X96（96 kHz）+ XXCh（7.1） | 立体声下混（ITU-R BS.775）或 5.1/7.1 直通 | 本地 `.dts`/`.mp4`（`dtsc`/`dtsh`）及兼容 Core 层的流媒体 |
 | **Phase 3（DTS-HD MA / XLL）** | **DTS-HD MA**：ETSI TS 102 114 ExSS（`0x64582025`）+ XLL（`0x41A29547`）无损残差重构（Band 0/1、24-bit/48–192 kHz） | 无损直出 `f32`（24-bit 完整精度）或立体声下混 | 本地无损 DTS-HD MA（`dtsh`/`dtsl`）与蓝光提取音轨 |
-| **Phase 4（DTS-UHD / DTS:X 对象渲染）** | **DTS-UHD（ETSI TS 103 491）** Profile 2（`dtsx` + `udts`）及 DTS:X MDA 对象/床层混合（I/S 声道 + 动态 3D 对象元数据 → 扬声器 VBAP / 耳机 HRTF 双耳渲染） | 立体声 / 耳机双耳 / 多声道床层 | QQ 3000「DTS:X」（若 M0 确认 `3000` 为 `dtsx`，则将 DTS-UHD Profile 2 **提前至 Phase 2** 与 DTS Core 互换优先级） |
+| **Phase 4（DTS-UHD / DTS:X）** | ETSI TS 103 491 Profile 2（`dtsx` + `udts`）及后续空间渲染 | 当前支持 Profile 2 立体声和 5.1（分配模型 0–5）；Profile 3（`dtsy`）已识别并拒绝，双耳与对象渲染待实现 | QQ `3000` 的声道式混音优先于 M4 实施 |
 | **可选扩展（Out of Scope for v1）** | E-AC-3（`ec-3`，QQ 4300 `D005`）内置纯 Rust 解码，彻底移除 [`src/transcode.rs`](../src/transcode.rs) 的外部 `ffmpeg` 路径 | 立体声 / 5.1 | QQ 4300 及本地 Dolby Digital Plus 文件 |
 
 ---
@@ -171,7 +209,7 @@ File / Progressive Reader
     - 若 `!= 0xFFFF`，即 `raw_ac4_frame` 字节数；
     - 若 `== 0xFFFF`，续读后续 3 字节（24 bit BE）作为扩展 `frame_size`（`+4..7`）。
   - 载荷：`raw_ac4_frame`（长度 = `frame_size` 字节）。
-  - 尾部（仅 `sync_word == 0xAC41`）：2 字节 `crc_word`，使用 **IBM CRC-16**（多项式 $x^{16} + x^{15} + x^2 + 1$，正向多项式 `0x8005`，初值 `0x0000`；校验覆盖范围包含 `frame_size` 与 `raw_ac4_frame`；需对照 ETSI TS 103 190-1 Annex G 核实初值与是否含 `sync_word`）。
+  - 仅 `0xAC41` 带 2 字节 `crc_word`。按 ETSI TS 103 190-1 G.4.2 使用多项式 `0x8005`，初值 `0x0000`，不反射、不做最终异或。校验覆盖包含扩展尺寸的 `frame_size` 与 `raw_ac4_frame`，排除 `sync_word`。
 - **ISO BMFF（MP4 `ac-4` 轨道，ETSI TS 103 190-2 Annex E）**：
   - 每个 MP4 sample **直接就是一个 `raw_ac4_frame`**（不含 `0xAC40`/`0xAC41` 与外层 `frame_size`），但解封装层仍应做防御性检查：若前 2 字节恰好为 `0xAC40`/`0xAC41` 且尺寸匹配，则自动剥离 sync 头。
   - 配置信息位于 `stsd/ac-4/dac4`（`AC4SpecificBox`，承载 `ac4_dsi_v1`）：
@@ -223,67 +261,68 @@ raw_ac4_frame()
 └── emdf_container() (可选)                 // 动态响度、对白增强、对象 OAMD 元数据
 ```
 
-**表 3.2-1：`fs_index` 与 `frame_rate_index` 对应帧长（ETSI TS 103 190-1 表 76 / TS 103 190-2）**：
+**表 3.2-1：`fs_index` 与 `frame_rate_index` 对应帧长（ETSI TS 103 190-1 表 83、84、87 / TS 103 190-2 表 47、E.1）**：
 
 | `fs_index` | 采样率 | 常见 `frame_rate_index` | 帧率 (fps) | 每帧 PCM 样本数（单声道） |
 | :--- | :--- | :--- | :--- | :--- |
-| `0` | 44,100 Hz | `13` | 43.0664 (`44100/1024`) | `1024`（或 `2048`，视倍帧） |
+| `0` | 44,100 Hz | `13` | 21.5332 (`44100/2048`) | `2048` |
 | `1` | 48,000 Hz | `0` / `1` | 23.976 / 24 | `2002` / `2000` |
-| `1` | 48,000 Hz | `2` / `3` / `4` | 25 / 29.97 / 30 | `1920` / `1601.6`（序列 1602/1601）/ `1600` |
+| `1` | 48,000 Hz | `2` / `3` / `4` | 25 / 29.97 / 30 | `1920` / `1601.6`（见下方相位序列）/ `1600` |
 | `1` | 48,000 Hz | `5` / `6` / `7` / `8` / `9` | 47.95 / 48 / 50 / 59.94 / 60 | `1001` / `1000` / `960` / `800.8` / `800` |
-| `1` | 48,000 Hz | `13` | 46.875 (`48000/1024`) | `1024`（音乐流媒体极常见，21.33 ms/帧） |
+| `1` | 48,000 Hz | `10` / `11` / `12` | 100 / 119.88 / 120 | `480` / `400.4` / `400` |
+| `1` | 48,000 Hz | `13` | 23.4375 (`48000/2048`) | `2048`（42.67 ms/帧） |
 
-*(注：`frame_rate_index` 10–12、14–15 及 `frame_rate_fraction` / `n_wait_frames` 的精确采样数序列需对照 ETSI TS 103 190-1 Clause 4.3.3.2.5 核实。)*
+上表列出基准采样率下每个访问单元的输出长度。索引 14、15 保留。48 kHz 下，索引 3、8、11 分别按 `[1601,1602,1601,1602,1602]`、`[800,801,801,801,801]`、`[400,400,401,400,401]` 循环。初始相位取 `sequence_counter % 5`，拼接标记 0 延续上一包的下一相位。96/192 kHz 在分数时长上先乘 2/4 再按相邻累计值之差取整。MP4 的 240,000 和 48,000 时间基分别校验原始时长，定位后从预滚包恢复相位。
 
-#### 3.2.3 AC-4 核心信号处理与 PCM 重建流水线
+#### 3.2.3 AC-4 核心信号处理与 PCM 重建
 
-```text
-raw_ac4_frame
-  │
-  ▼
-[1. TOC 解析 & Presentation 选择]
-  ├─ 按输出目标选择最佳 Presentation（优先主音乐 Presentation；无须解码其余语言/解说子流）
-  ├─ 依据 substream_index_table 定位目标 substream 切片
-  │
-  ▼
-[2. Substream 频谱前端（SSF / ASF）]
-  ├─ 时域结构解析：短窗/长窗切换、瞬态定位、TNS / 噪声填充参数
-  ├─ 熵解码（AC-4 专用多维 VLC / 算术/分组码本）与反量化（标度因子 + 指数/尾数）
-  ├─ Companding / 频谱修整
-  ├─ 高级声道耦合（A-CPL）：低频核心声道间的幅度/相位参数化立体声重建
-  │
-  ▼
-[3. 逆变换与混合滤波组]
-  ├─ IMDCT + 窗函数叠加（OLA）得到基带时域或复数 QMF 子带信号
-  ├─ 若启用 A-SPX（Advanced Spectral Extension）：
-  │   ├─ 进入 64 通道复数 QMF 分析滤波组（Complex QMF）
-  │   ├─ 按 A-SPX 参数执行高频搬移（patching）、包络整形、噪声与正弦分量注入
-  │   └─ 输出全频带 64-band QMF 系数
-  │
-  ▼
-[4. 沉浸式对象重建与元数据（IMS / IMD / A-JOC）]
-  ├─ A-JOC（Advanced Joint Object Coding，Dolby Atmos 流媒体核心）：
-  │   ├─ 以解码得到的 5.1/5.0/2.0 下混床层（downmix signals）为输入
-  │   ├─ 在复数 QMF 域构建去相关信号（All-pass decorrelator）
-  │   ├─ 解析时频网格上的 JOC 混合矩阵（wet/dry 系数）恢复 N 个床层+对象信号（如 12/16 对象）
-  ├─ EMDF / OAMD（Object Audio Metadata）：读取对象 3D 坐标 (x,y,z)、大小、增益与动态范围（DRC/Dialnorm）
-  │
-  ▼
-[5. 渲染、下混与 QMF 综合]
-  ├─ 输出模式 A（Stereo 2.0）：应用标准下混矩阵（或直接输出原生 2.0 presentation / A-JOC 2.0 混合）
-  ├─ 输出模式 B（Binaural 耳机双耳，面向 Atmos 空间感）：在 QMF 域对重建对象施加轻量 HRTF/ITD/ILD 滤波器（可复用公开 KEMAR/SOFA 简化滤波器组），大幅降低时域卷积开销
-  ├─ 输出模式 C（5.1 / 7.1.4 多声道直通）：输出标准声道排列
-  └─ 64 通道复数 QMF 综合滤波组 → 交错 f32 PCM
+解码依据 ETSI TS 103 190-1 V1.4.1 和 TS 103 190-2 V1.3.1。以下范围适用于 `Ac4Decoder` 和以它播放的 MP4。测试直接从本地 TS 取包，播放器没有新增通用 TS 或裸 `.ac4` 解封装。
+
+| 能力 | 支持范围 | 覆盖情况 |
+| :--- | :--- | :--- |
+| 帧率和采样率 | `fri` 0–13，44.1 kHz 仅 13，48 kHz 全部，96/192 kHz 的 SIMPLE 与 HSF 扩展。表 87 允许时每包 1、2 或 4 个核心帧。多核心共用单个 HSF 索引，按表 17 的字节边界连续取块 | 实流为 48 kHz 的 3、13。其余帧率、倍频、打包及 HSF 由合成帧覆盖 |
+| 声道式呈现 | 模式 0–4 分别为单声道、双声道、3.0、5.0、5.1。v2 IMS 的两种特殊码字解析为预渲染立体声 | QQ 4000、believer、三组 ATSC 3.0 实流和合成 MP4 |
+| ASF 与 A-SPX | SIMPLE、ASPX，含 5_X 四种编码配置、LFE、M/S、SAP、反压扩及高频重建 | 实流 5.1 全为编码配置 0，其他配置有合成测试 |
+| A-CPL | 双声道 ASPX_ACPL_1/2，5_X ASPX_ACPL_1/2/3。24 本 Huffman 码表、频率与时间差分、反量化、平滑和阶跃插值、去相关、瞬态衰减、重建 | **仅合成验证**，包括 744 个码字和五种模式的完整帧。无真实 A-CPL 码流或权威参考 PCM |
+| 输出 | `StereoDownmix` 默认双声道，`MultichannelPassthrough` 保留原声道数，六声道交错顺序为 FL、FR、FC、LFE、SL、SR | 对照声道独立激励及实流逐点重混 |
+
+**呈现选择与诊断**　探针按 DSI 的主呈现模式解释声道数，单独保存表 E.14 的核心模式。播放按首包 TOC 选择单组、单音频子流的独立呈现，允许 MP4 样本项写 2 而实际为 5.1。指定 `preferred_presentation` 时按呈现 ID 选择，缺省 ID 用从零开始的序号。未指定时立体声输出优先双声道，多声道输出优先声道数较多的可用呈现。多呈现自动选择时用独立状态试解候选首包，可以跳过仅在音频载荷中标明的 SSF。显式 ID 优先于同值序号，选定后不会合并不同呈现。SSF、A-JOC、对象、7.x/9.x/22.2、多组或多子流混合、对话增强混合、双耳渲染、旧版多声道及旧版 A-CPL、跨访问单元的 `frame_rate_fraction` 拆包均不支持。错误包含呈现编号及原因，SSF 在读取实际音频前端时报告。损坏的长度、索引和相位单独报错。
+
+**频谱与时钟**　表 37 仅在基准帧长至少 1,536 时读取长帧位，变换长度字段为 2 位。按表 100–108 和附录 B 选择窗组、标度因子带与位宽。先解谱线、噪声填充和声道预测，再按表 178–181 的矩阵重建，使用相邻窗长度进行 KBD 加窗和重叠相加。8 种基准帧长的对齐参数如下，单位依次是 PCM 样本和核心帧。
+
+| 基准帧长 | 2048 | 1920 | 1536 | 1024 | 960 | 768 | 512 | 384 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `d_pcm` | 352 | 288 | 96 | 1056 | 960 | 672 | 1312 | 864 |
+| `d_ctrl` | 1 | 1 | 1 | 2 | 2 | 2 | 4 | 4 |
+
+**扩展与输出**　A-SPX 分组读取前置、环绕及中置的包络和交越频带。64 带 QMF 采用 6 或 3 个时隙的历史。压扩、A-CPL 和下混控制按核心帧排队，LFE 与直接编码的低频边带保留相同的时间对齐。按 §6.2.17.4 和表 217、218 使用 Lo/Ro 或 Lt/Rt 系数，默认中置及同侧环绕为 1/√2，默认不混入 LFE，码流指定增益时按元数据处理。最后按 25/24、15/16 或 25/24 × 1001/1000 做有历史的 96 抽头窗化 sinc 重采样，延迟 48 个输入样本。索引 13 直接输出，不经过重采样。
+
+**电平与限制**　使用本机广播样本校准 A-SPX 直通频带及 LFE 的 16 位满幅，保留原压扩路径及 SIMPLE 的 24 位满幅。没有按曲目或帧做响度归一化。该换算、动态配置切换和绝对时延尚未对照授权参考解码器。A-SPX 在首个配置帧到来前仅输出低频，A-CPL 需要先取得配置。不同 A-SPX 分组间的模式切换重建滤波历史，未验证无缝衔接。暂不应用完整 DRC、对象渲染和编辑列表裁剪。
+
+**本机回归**　QQ 4000 的 4,815 帧包含 4,162 个长窗和 653 个短窗或混合窗，believer 的 4,805 帧走 SIMPLE。每声道分别为 9,861,120 和 9,840,640 个采样。两份交错 f32le 与改前逐字节相同。以下各行的帧数、每声道样本数按 0x32（5.1）和 0x33（双声道）列出。下混与另一音轨在 ±100 ms 内搜索偏移后比较，未调整增益。频带功率取 5.1 的前两路，单位 dBFS。
+
+| TS | 帧数 | 每声道采样 | 初相 | 对齐偏移（采样） | Pearson / RMSE | 19–20 kHz 开启 / 旁路高频生成 |
+| :--- | :--- | :--- | ---: | ---: | :--- | :--- |
+| KDAF | 900 / 900 | 1,441,440 / 1,441,440 | 0 | −282 | 0.050126 / 0.060742 | −123.03 / −141.79 |
+| WJCT | 869 / 870 | 1,391,790 / 1,393,392 | 0 | +1,374 | 0.992742 / 0.018885 | −92.85 / −136.72 |
+| atsc3-aspx-num-env | 1,349 / 1,350 | 2,160,559 / 2,162,160 | 3 | −3,257 | 0.876361 / 0.019848 | −94.87 / −139.80 |
+
+三组共 6,238 个完整包逐帧通过，另对 3,118 个 5.1 包下混。跳过首秒，按原生六声道独立重混与解码器双声道结果的最大绝对差为 1.79×10⁻⁷。KDAF 两轨相关性不足以作同内容参考。WJCT 的 FC、LFE、SL、SR 在全部 869 帧均未编码有效 ASF 频带，LFE 静音，另三路仅有极低扩展噪声。atsc3 从非 I 帧开始，前两帧无高频配置，0x32 末尾仅到达 722/794 字节，未计入完整帧。不同 PID 的编码和混音独立，上述相关性仅检查内容与时序。
+
+按 §2.2 设置离线环境及 QQ 样本路径后复测。基线目录需包含改前导出的 `ac4-qq-before.f32` 与 `ac4-believer-before.f32`，均为交错双声道小端浮点数据。
+
+```powershell
+$env:LUMA_AC4_TS_DIR = "$env:TEMP\vectors\ac4"
+$env:LUMA_AC4_BELIEVER = "$env:LUMA_AC4_TS_DIR\believer.mp4"
+$env:LUMA_AC4_BASELINE_DIR = $env:TEMP
+cargo test --offline --release -p luma-codec --test ac4_ts -- --ignored --nocapture
+cargo test --offline --release -p luma-codec --test ac4_regression -- --ignored --nocapture
 ```
-
-> **工程关键洞察**：对于 A-JOC 编码的 Atmos 流，其传输的基带本身就是一套高质量下混（常见 5.1 或 2.0）。因此 Phase 1 可以**两步走**：
-> 1. 先打通 **基带声道解码（SSF + A-CPL + A-SPX + QMF）+ 标准下混**，此时 QQ 4000 AC-4 已经能无失真出声！
-> 2. 再叠加上 **A-JOC 矩阵上混 + EMDF/OAMD + QMF 域双耳渲染**，兑现真正的空间音频体验。
 
 #### 3.2.4 AC-4 同步帧与 TOC 解析伪代码（Rust 风格）
 
 ```rust
-/// IBM CRC-16 (poly 0x8005, init 0x0000); 校验范围需对照 TS 103 190-1 Annex G 核实
+/// IBM CRC-16 (poly 0x8005, init 0x0000), ETSI TS 103 190-1 G.4.2
 fn ac4_crc16(data: &[u8]) -> u16 {
     let mut crc: u16 = 0x0000;
     for &b in data {
@@ -357,7 +396,7 @@ fn parse_ac4_toc_header(br: &mut BitReader<'_>) -> Result<Ac4TocHeader, CodecErr
     let fs_index = br.read_u32(1)? as u8; // 0 = 44.1 kHz, 1 = 48 kHz
     let frame_rate_index = br.read_u32(4)? as u8;
     let iframe_global = br.read_bool()?;
-    let single_substream = br.read_bool()?;
+    let single_presentation = br.read_bool()?;
     Ok(Ac4TocHeader {
         bitstream_version,
         sequence_counter,
@@ -365,7 +404,7 @@ fn parse_ac4_toc_header(br: &mut BitReader<'_>) -> Result<Ac4TocHeader, CodecErr
         fs_index,
         frame_rate_index,
         iframe_global,
-        single_substream,
+        single_presentation,
     })
 }
 ```
@@ -379,7 +418,7 @@ DTS 家族在 MP4 容器中存在两大技术分支，**必须区分清楚**：
 | 分支 | 标准文档 | MP4 `stsd` FourCC | 配置 Box | 典型形态 |
 | :--- | :--- | :--- | :--- | :--- |
 | **DCA / DTS-HD 家族** | ETSI TS 102 114 | `dtsc`（Core）<br>`dtsh`（Core+ExSS/HD）<br>`dtsl`（无 Core 纯 XLL）<br>`dtse`（LBR/Express） | `ddts` (`DTSSpecificBox`) | 传统 5.1 Core、6.1/7.1、96 kHz、DTS-HD MA 无损、蓝光 DTS:X（XLL 内嵌对象/高度） |
-| **DTS-UHD / DTS:X 流媒体** | ETSI TS 103 491 | `dtsx` | `udts` (`DtsUhdSpecificBox`) | 流媒体沉浸式（Profile 2，声道/对象/Ambisonics 混合），**高度疑似 QQ `3000` (`DT03`/`DTM3`) 形态** |
+| **DTS-UHD / DTS:X 流媒体** | ETSI TS 103 491 | `dtsx`、`dtsy` | `udts` (`DtsUhdSpecificBox`) | 本机 `3000` 向量使用 Profile 2 完整 5.1 声道混音；Profile 3（`dtsy`）只识别不播放 |
 
 #### 3.3.1 MP4 配置盒：`ddts` 与 `udts`
 
@@ -391,8 +430,8 @@ DTS 家族在 MP4 容器中存在两大技术分支，**必须区分清楚**：
   - `FrameDuration`（2b：`0=512`, `1=1024`, `2=2048`, `3=4096` 样本）
   - `StreamConstruction`（5b：标识 Core / XCh / X96 / XXCh / XLL / LBR 组合）
   - `CoreLFEPresent`（1b）、`CoreLayout`（6b）、`CoreSize`（14b）、`StereoDownmix`（1b）、`RepresentationType`（3b）、`ChannelLayout`（16b）、`MultiAssetFlag`（1b）、`LBRDurationMod`（1b）、`ReservedBoxPresent`（1b）、`Reserved`（5b）。
-- **`udts` (`DtsUhdSpecificBox`)**（ETSI TS 103 491 Annex C）：
-  - 包含 `DecoderProfileCode`（6b，Profile 2 标识）、`FrameDurationCode`（2b）、`MaxPayloadCode`（3b）、`NumPresentationsCode`（5b）、`ChannelMask`（32b）、`BaseSamplingFrequencyCode`（1b）、`SampleRateMod`（2b）、`RepresentationType`（3b）、`StreamConstruction` 等（**具体字节打包位宽需对照 ETSI TS 103 491 Annex C 核实**）。
+- **`udts` (`DtsUhdSpecificBox`)**（ETSI TS 103 491 B.2.2.3）
+  - 包含 `DecoderProfileCode`（6b，0 对应 Profile 2）、`FrameDurationCode`（2b）、`MaxPayloadCode`（3b）、`NumPresentationsCode`（5b）、`ChannelMask`（32b）、`BaseSamplingFrequencyCode`（1b）、`SampleRateMod`（2b）、`RepresentationType`（3b）、`StreamIndex`（3b）、扩展盒标记和可选 presentation ID。
 
 #### 3.3.2 DTS Coherent Acoustics Core（ETSI TS 102 114）逐层拆解
 
@@ -408,6 +447,7 @@ DTS 家族在 MP4 容器中存在两大技术分支，**必须区分清楚**：
 | `0x5A5A5A5A` | `SYNC_XCH` | XCh 扩展（6.1 后中置声道） |
 | `0x1D95F262` | `SYNC_X96` | X96 扩展（96 kHz 高频子带扩展） |
 | `0x47004A03` | `SYNC_XXCH` | XXCh 扩展（7.1 及更多离散声道） |
+| `0x655E315E` | `SYNC_XBR` | XBR 扩展码率子带残差 |
 | `0x41A29547` | `SYNC_XLL` | XLL 无损扩展（DTS-HD Master Audio） |
 | `0x0A801921` | `SYNC_LBR` | LBR 低码率扩展（DTS Express） |
 | `0x40411BF2` | `SYNC_UHD_FTOC_SYNC` | DTS-UHD（ETSI TS 103 491）Sync Frame FTOC |
@@ -419,7 +459,7 @@ DTS 家族在 MP4 容器中存在两大技术分支，**必须区分清楚**：
 | :--- | :--- | :---: | :--- |
 | 0 | `SYNC` | 32 | `0x7FFE8001`（若为 14-bit/LE 先经流重组器转为标准大端比特流） |
 | 32 | `FTYPE` | 1 | `1` = 正常帧，`0` = 结束帧（termination frame） |
-| 33 | `SHORT` | 5 | 结束帧缺少的样本块数（正常帧为 `31`） |
+| 33 | `SHORT` | 5 | 结束帧的补齐量为 `SHORT + 1` 个 PCM 采样，正常帧填 `31` |
 | 38 | `CPF` | 1 | CRC 存在标志（`1` = 存在 16-bit `HCRC`，多项式 CRC-CCITT `0x1021`） |
 | 39 | `NBLKS` | 7 | 每帧 PCM 样本块数 = `NBLKS + 1`（每块 32 样本；常见 `NBLKS = 15` → 512 样本/帧，或 `31` → 1024） |
 | 46 | `FSIZE` | 14 | Core 帧总字节数 = `FSIZE + 1`（合法范围 `95..=16383` → 96..=16384 字节） |
@@ -431,81 +471,50 @@ DTS 家族在 MP4 容器中存在两大技术分支，**必须区分清楚**：
 | 77 | `TIMEF` | 1 | 内嵌时间戳标志 |
 | 78 | `AUXF` | 1 | 辅助数据标志 |
 | 79 | `HDCD` | 1 | HDCD 源标志 |
-| 80 | `EXT_AUDIO_ID` | 3 | 扩展音频类型（`0`=XCh、`2`=X96、`6`=XXCh 等；需对照 TS 102 114 表 5.4 核实） |
+| 80 | `EXT_AUDIO_ID` | 3 | 扩展音频类型（`0`=XCh、`2`=X96、`6`=XXCh 等，见表 5-11） |
 | 83 | `EXT_AUDIO` | 1 | 是否包含帧内扩展音频 |
 | 84 | `ASPF` | 1 | 音频同步字插入标志 |
 | 85 | `LFF` | 2 | 低频效果声道（LFE）标志：`0`=无、`1`=128x 插值、`2`=64x 插值（最常见） |
 | 87 | `HFLAG` | 1 | 预测器历史标志（`0` = 清零历史，可用于随机访问/seek 恢复） |
-| 88 | `HCRC` | 0/16 | 仅 `CPF == 1` 时存在，校验帧头与主音频头 |
+| 88 | `HCRC` | 0/16 | 仅 `CPF == 1` 时读取。§5.4.2 明确要求忽略其校验结果 |
 | +0 | `FILTS` | 1 | 多速率插值器切换（`0`=非完美重构 FIR，`1`=完美重构 PR FIR，决定 512 阶 QMF 系数表） |
 | +1 | `VERNUM` | 4 | 编码器修订号（`6`/`7` 常见） |
 | +5 | `CHIST` | 2 | 复制历史 |
 | +7 | `PCMR` | 3 | 源 PCM 位深与 ES 矩阵环绕标志（16/20/24-bit） |
 | +10 | `SUMF` / `SUMS` | 1+1 | 前置/环绕和差编码标志 |
-| +12 | `DIALNORM` / `DNG` | 4 | 对白归一化增益（取决于 `VERNUM`，需对照 TS 102 114 Clause 5.3.1 核实） |
+| +12 | `DIALNORM` / `DNG` | 4 | 由 `VERNUM` 决定的对白归一化信息，默认不施加增益 |
 
-##### C. Core 子帧解码与 32 子带 QMF 综合流水线
+##### C. Core 子帧解码与合成
 
-```text
-Core Frame Payload
-  ├── Primary Audio Coding Header (PACH)
-  │   ├── SUBS (4b): 子帧数量 = SUBS + 1
-  │   ├── PCHS (3b): 主声道数 = PCHS + 1（5.1 为 5 个全频声道 + 1 个独立 LFE）
-  │   ├── SUBBAND_ACTIVITY[ch] (5b): 每声道活跃子带数 (2..=32)
-  │   ├── VQ_START_SUBBAND[ch] (5b): 矢量量化起始高频子带
-  │   ├── JOINT_INTENSITY_INDEX[ch] (3b): 联合强度编码源声道
-  │   ├── TRANSIENT_MODE_CODE_BOOK[ch] (2b), SCALE_FACTOR_CODE_BOOK[ch] (3b)
-  │   ├── BIT_ALLOCATION_QUANTIZER[ch] (3b), QUANTIZATION_INDEX_CODEBOOK[ch][1..10]
-  │   └── SCALE_FACTOR_ADJUSTMENT[ch][1..10] + 可选 AUX/XCh/X96/XXCh 扩展
-  │
-  └── for sf in 0..SUBS: Subframe
-      ├── Subframe Header:
-      │   ├── SUBSUBFRAMES (2b): 子子帧数 (1..=4)
-      │   ├── PARTIAL_SUBSUBFRAMES (3b)
-      │   ├── PREDICTION_MODE[ch][sb] (1b) & PREDICTION_VQ_INDEX (12b) ──► 4 阶 ADPCM 预测系数
-      │   ├── BIT_ALLOCATION (ABITS[ch][sb]): Huffman/定长查表，确定每子带量化位宽 (0..=26)
-      │   ├── TRANSITION_MODE (瞬态窗口切换位置)
-      │   ├── SCALE_FACTORS[ch][sb] (6-bit/7-bit RMS 查表，支持 Huffman 差分)
-      │   └── JOINT_SUBBAND_SCALE_FACTOR, DYNAMIC_RANGE_COEFF, EMBEDDED_DOWNMIX
-      │
-      ├── for ssf in 0..SUBSUBFRAMES: Subsubframe（每 subsubframe 固定 8 个子带样本）
-      │   ├── ABITS == 0 ──► 置零（或高频 VQ 查表）
-      │   ├── ABITS == 1 ──► 1024 项 32-样本矢量量化表（VQ）
-      │   ├── ABITS in 2..=10 ──► Huffman / 块打包反量化（TMODE / 3-level / 5-level / 7-level / 9-level 等）
-      │   ├── ABITS >= 11 ──► 定长有符号整数反量化
-      │   ├── 乘以 SCALE_FACTOR，必要时执行 4 阶 ADPCM 逆预测
-      │   └── 联合强度声道（Joint Intensity）按源声道子带样本 × 联合尺度因子复制
-      │
-      ├── LFE 通道解码（每帧 NBLKS/2 个样本）→ 64 阶 FIR（64x/128x）插值至主采样率
-      └── 32 子带 QMF 综合滤波组（Polyphase Synthesis Filterbank）：
-          每通道 512 样本滑动窗口 + 32 点余弦调制变换（可用 32 点快速 DCT/FFT 优化）→ 32 个时域 PCM 样本
-```
+1. [sync.rs](../crates/luma-codec/src/dts/sync.rs) 解析 16/14 位大小端帧头。14 位流的物理长度为 `ceil((FSIZE + 1) × 8 / 14) × 2` 字节。[core.rs](../crates/luma-codec/src/dts/core.rs) 复用解包缓冲区。内部 `nblks` 已加一，通常 16 块，每块输出 32 点，即每帧每声道 512 点。X96 每块输出 64 点。终止帧按声明的块数输出，末尾不完整的子子帧在内部按 8 块处理。
+2. 主音频头按字段跨声道读取活动带数、VQ 起点、联合强度源和码本。子帧侧信息控制位分配、过渡位置、比例因子和四阶预测。低频使用 Huffman、四值分组基数码或二补码。高频 VQ 每个索引提供 32 个值。反量化和预测使用 24 位带符号子带采样，再恢复联合强度与前后和差声道。
+3. [qmf.rs](../crates/luma-codec/src/dts/qmf.rs) 用余弦基矩阵和 16 槽多相延迟线合成 32 带 PR/NPR 或 64 带 X96。LFE 以 64 或 128 倍插值。默认不应用 DRC、对白增益或 HDCD 扩展。Core 头没有单独的去加重滤波选择位。
+4. [core_layout.rs](../crates/luma-codec/src/dts/core_layout.rs) 支持 AMODE 0–9。多声道按 WAVE 顺序输出 `FL FR FC LFE BL BR BC SL SR` 中实际存在的声道。默认按 BS.775 的 Lo/Ro 比例下混，前左右为 1，中置和同侧环绕为 1/√2，单后中置向两侧各送 0.5，双环绕对每侧各取 0.5。忽略 LFE，左右同增益归一化，防止相干叠加过载。
+5. `strict_crc` 检查 ExSS 与支持的扩展头及 XLL 声明的校验段。旧版 Core 的 HCRC、AHCRC、SICRC、OCRC 按 §5.4–5.7 读过，规范明确禁止验证这四个字段。DSYNC、长度、保留值和声道边界始终检查。
 
-#### 3.3.3 ExSS（`0x64582025`）与扩展层（XCh / X96 / XXCh / XLL）
+码表来源见源码注释。Annex D.5 的 62 组 Huffman 码本用 V1.2.1 交叉核对 D65 和 D129。QMF、LFE 来自 D.8/D.9。D.10 只列结构和定点格式，缺失的 4,096 组四阶 ADPCM 系数和 1,024 组高频 VQ 通过本机合成激励与参考 PCM 测量获得，详见 [core_vq.rs](../crates/luma-codec/src/dts/core_vq.rs)。构建和播放都不需要 FFmpeg。
 
-- **ExSS Header**：紧跟 Core 帧（或作为无 Core 帧独立存在，如 `dtsl`），同步字 `0x64582025`，携带 `nExtSSIndex`、扩展帧字节长（16b 或 20b）、静态/动态资产描述符（`AssetDescriptor`），精确指出本帧内各扩展负载（Core、XCh、X96、XXCh、XLL、LBR）的字节偏移与长度。
-- **XCh（`0x5A5A5A5A`）**：复用 Core 语法解码单个扩展后中置声道（Cs），叠加回 5.1 形成 6.1。
-- **X96（`0x1D95F262`）**：复用 Core 语法解码高频段子带（32..64），配合 64 子带 QMF 综合将 48 kHz 核心重建为 96 kHz。
-- **XXCh（`0x47004A03`）**：ExSS 内的多声道扩展，支持 7.1（Lss/Rss/Lsr/Rsr）及去矩阵化（decoupling）还原独立声道。
-- **XLL（`0x41A29547`，DTS-HD Master Audio 无损核心）**：
-  - **Common Header**：`nVersion`、`nHeaderSize`、`nBits4FrameFsize`、`nLLFrameSize`、`nNumChSetsInFrame`、`nSegmentsInFrame`、`nSmplInSeg`、`nBits4SSize`、`nBandDataCRCEn`、`bScalableLSBs`、`nBits4ChMask`。
-  - **Channel Set Sub-Header（每个声道组）**：声道数 `nChSetLLChannel`、残差编码标志 `bResidualEncode`（`1` 表示编码的是相对 Core 的残差，`0` 表示直接无损编码）、有效位深 `nBitResolution`、原始位深 `nBitWidth`、采样率、声道去相关阶数与系数（`nChSetDownmixType` / `nNumChSetsInFrame`）、高频段（Band 1，用于 96/192 kHz）标志。
-  - **NAVI（Navigation Table）**：给出每个 Segment × 每个 Band × 每个 Channel Set 的精确字节大小，便于错误隔离与跳转。
-  - **无损解码核心（整数精确运算，不可引入浮点舍入！）**：
-    1. 每个 Segment 内对每个声道读取 Rice/Golomb 参数 `k`（或固定位宽逃逸），解码整数预测残差；
-    2. 按阶数 `0..=15` 执行定点自适应线性预测（LPC）或固定阶差分预测（1/2/3 阶）；
-    3. 按声道对执行可逆去相关逆变换（整数提升/移位矩阵）；
-    4. 若 `bResidualEncode == 1`：将定点重建的 Core 信号（需与 ETSI TS 102 114 规定的定点 Core 综合对齐，否则会有极小 LSB 偏差！）与 XLL 残差逐样本相加，再左移补齐 `ScalableLSBs`；
-    5. 最终归一化除以 $2^{\text{bit\_width}-1}$ 输出 `f32` PCM。
+#### 3.3.3 ExSS、声道扩展和 XLL
 
-#### 3.3.4 DTS:X 与 DTS-UHD（ETSI TS 103 491）对象音频
+- [exss.rs](../crates/luma-codec/src/dts/exss.rs) 按 §7 的演示、资产、描述符和组件长度定位默认演示的主资产。可使用 Core 后随 ExSS 或 ExSS 内嵌的兼容 Core（重映射同步字 `0x02B09261`）。首包选择解码层，避免播放途中改变声道数或采样率。
+- XCh 增加后中置并可撤销 ES 环绕矩阵。XXCh 支持一个扩展声道集、合计最多 8 声道和相应矩阵还原。XBR 叠加额外子带残差。X96 解析帧内或 ExSS 高频数据，含低带残差和噪声填充。本机实测 X96 修订号 1 和 8。DTS-HD High Resolution 的有损扩展不能据此认定为 MA。
+- [xll.rs](../crates/luma-codec/src/dts/xll.rs) 和 [frame.rs](../crates/luma-codec/src/dts/xll/frame.rs) 按 §8 解析公共头、最多 3 个同格式的层级声道集（每集最多 8 声道）、NAVI 和分段 CRC。支持扬声器一一映射、定长与 Rice/混合 Rice 编码、预测、成对去相关和声道置换。存储位深为 16、20 或 24 位，PCM 位深可更低。
+- [synthesis.rs](../crates/luma-codec/src/dts/xll/synthesis.rs) 在 Band 0 为残差标志为 0 的声道叠加[定点 Core](../crates/luma-codec/src/dts/core_fixed.rs)，标志为 1 的声道直接编码。Band 1 独立滤波。各频带拼接固定或可变低位、调整位宽并还原层级下混，再用历史样本合成双频带。192 kHz 帧的每带 1,024 点合成每声道 2,048 点。原生 `decode_i32` 输出与 `pcm_s32le` 一致的左对齐整数，`f32` 由该整数除以 2³¹ 得到。
+- 有 Core 时按 ExSS 的同步偏移和初始延迟重组 PBR，每包输出一帧。未取得首个完整 XLL 帧时输出 Core，已有 XLL 参数时用 Core 恢复，冷启动的多集残差首帧也按恢复帧处理。reset 清除缓存和滤波历史，已识别分包的流从头预解码以精确定位。恢复期不保证还原编码前的原始 PCM。
+- XLL 段尾允许 2 字节 trailer 与最多 3 字节 dword 对齐填充，内容不要求为零（与 FFmpeg `dca_xll.c` 的处理一致）；更长尾部扩展数据报 `UnsupportedFeature`。
+- 无 Core 的 XLL 要求每包一帧完整的直接编码数据。暂不支持四频带、定点 LFF=1、自定义扬声器映射、替换集、不同步的 Core 和 XLL 或 DTS:X 对象扩展。仅 Core 的 M4 浮点路径保持不变。
 
-- **蓝光形态（DTS-HD MA + DTS:X）**：在 XLL 通道组之外附加扩展资产（包含高度声道床层或专有 MDA 动态对象元数据；其中床层高度声道如 7.1.4 的 Ltf/Rtf/Ltr/Rtr 在开源世界已有明确映射，而专有 MDA 动态对象流未完全公开在 TS 102 114 中，详见第 7、8 节风险说明）。
-- **流媒体形态（DTS-UHD，`dtsx`，ETSI TS 103 491）**：
-  - 帧结构由 **FTOC（Frame Table of Contents）** 引导：32-bit `unSyncWord` 为 `0x40411BF2`（Sync Frame，携带完整音频对象表/声道配置，支持随机 seek）或 `0x71C442E8`（Non-Sync Frame）。
-  - 载荷划分为 **Navigation Table** + 多个 **Chunk**（元数据 Chunk：对象 3D 坐标/包络/渲染提示；音频载荷 Chunk：基于 MDCT/子带滤波组的感知编码或无损扩展，支持声道床层、独立对象及 HOA Ambisonics）。
-  - 解码渲染时统一将床层与对象送入 **空间渲染器（Renderer）**：双声道耳机走轻量 HRTF/双耳下混，立体声扬声器走 ITU 2.0 折叠，多声道设备走 VBAP 空间平移。
-  - **关键确认点**：待 M0 实测 QQ `DT03`/`DTM3` 样本后，若确认 `stsd` 为 `dtsx`，则依据 ETSI TS 103 491 公开 PDF 完整展开 Chunk 语法与 MDCT 频谱解码表（**具体码本索引与窗型参数需对照 ETSI TS 103 491 原文核实**）。
+#### 3.3.4 DTS-UHD Profile 2 的 ACE 解码
+
+当前入口要求单音轨 `dtsx` + `udts`、单呈现、`channel_mask=0x3f`、48 kHz、每包 1,024 点。仅处理完整声道混音的单个 0x01 音频块和组合码 2。分配模型 0–5 全部接通：模型 3、5 按 TS 103 491 表 9-52/9-63..9-69 实现（模型 3 的 `compute_unmasked_levels` 规范只调用不定义，沿用现有 21 带经验斜率），22 带模式只对不走掩蔽估计的模型 1/4/5 开放，模型 0/2/3 与 22 带组合仍报 `UnsupportedFeature`。Profile 3（`dtsy`）及其他未定义 Profile 在进入 Profile 2 约束前就返回明确错误；44.1 kHz 与非 1,024 帧长同样报错。DTS-HD MA 的 XLL、蓝光 DTS:X 扩展和空间对象渲染属于其他路径。
+
+1. **FTOC 与 ACE 头**　按 TS 103 491 V1.2.1 §6.4 读取同步帧配置、CRC、元数据和音频长度。非同步帧继承音频块 ID。按 §§9.3–9.6 定界各流，实测同步位后没有额外保留位，集数量和 ID 采用带转义的 VLC。先按各流字节数定位尾部，再校验填充长度。所有流的位读取器独立限长。
+2. **预测和预算**　读取 LTS 启用位，绝对滞后量为 `ReadUniform(1020)+3`，预测时复用位为 1 表示沿用系数。按 §9.9 的时间和频率预测恢复 Q10 频带能量，再读块数、立体声标志、分配和两轮精化。样本中的 31,194 个非 LFE 流分别使用模型 0、1、2、4 共 30,127、916、141、10 次。实测绝对斜率有 21 种，预测增量使用一元码。M/S 单向量频带数的取值包含两个端点。
+3. **谱线与合成**　按 §§9.10.2–9.10.8 进行逐带预算结转、左右或中侧重建、递归分裂、金字塔向量解码、稀疏向量重整、谱孔和时间空洞填充。按频带进行 Haar 变换，使用 FFT 实现正交 DCT-IV 和重叠窗。每个主声道保留独立的五抽头 LTS 反馈和去加重历史。样本有 2,028 个短变换流，所有流均为低分辨率 VQ，SHF 均开启，短帧 THF 均开启。高分辨率分支只在阈值与分裂深度边界单测中验证，尚无本地整曲样本。
+4. **低频**　按 §§9.7、9.11 处理绝对、预测、降分辨率和合成四种模式。每包 16 个低速采样经表 10-20 的对称 1,024 抽头 FIR 作 64 倍插值。保留前 7 个低速输入补偿与主声道之间的 448 点偏移。
+5. **输出**　按 `FL FR FC LFE SL SR` 交错。主声道按 32,768 满幅换算，补偿折叠 MDCT 的极性。LFE 插值后已是线性电平。可选六声道统一预留 3.01 dB 余量。默认 Lo/Ro 两路各采用 `(本侧前置 + 0.7071 × 中置 + 0.7071 × 本侧环绕 + 0.3162 × LFE) / 3`。附录 F 要求立体声输出，具体 LFE 比例和固定余量是播放器的选择。保留非有限值检查和最终限幅。
+
+**规范缺口与核对方式**　两个可用版本均未给出 §9.9.13.11 引用的完整掩蔽估算函数和 LFE 预测器量化表。当前以本地数据的双向频带包络差推导 21 带掩蔽斜率，以有符号对数面积比和二阶预测恢复 LFE。这些步骤经过行为对照，仍需更多独立向量确认。常量表 10-4、10-6 至 10-20 按公开规范整理。随机填充使用按时间戳和流索引初始化的确定性序列。
 
 #### 3.3.5 DTS 帧头同步与分支探测伪代码
 
@@ -593,54 +602,33 @@ pub fn parse_dts_core_header(br: &mut BitReader<'_>) -> Result<DtsCoreHeader, Co
   2. 独立提供 feature 开关（`ac4`、`dts-core`、`dts-xll`、`dts-uhd`、`binaural`、`simd`）；
   3. 与 `luma-core` 平级交叉编译到 Windows/macOS/Linux/Android/iOS；
   4. 独立对接 `cargo-fuzz` 与离线合规测试向量。
-- **工程配套登记项（未来实施时需同步更新）**：
+- **工程配套登记项**
   - [`Cargo.toml`](../Cargo.toml) `[workspace] members` & `default-members` 加入 `"crates/luma-codec"`，`[dependencies]` 加入 `luma-codec = { path = "crates/luma-codec" }`；
   - [`tools/notices.py`](../tools/notices.py) L19 `FIRST_PARTY` 登记 `"luma-codec": "crates/luma-codec/Cargo.toml"`（许可固定为 `GPL-3.0-only`）；
-  - [`tools/package.py`](../tools/package.py) L74 `PUBLIC_DIRECTORIES` 加入 `"crates/luma-codec/src": {".rs"}` 及子目录。
+  - [`tools/package.py`](../tools/package.py) 登记 `crates/luma-codec` 的源文件、集成测试和第三方许可文件。
 - **离线 Cargo 依赖约束**：`crates/luma-codec` 尽量**零新增外部 crate**；若需要 FFT（加速 QMF/MDCT），直接复用当前离线缓存中已有的 `rustfft = "6"`（[`Cargo.lock`](../Cargo.lock) 已锁定 `rustfft 6.4.1`，MIT/Apache-2.0）。
 
 ### 4.2 模块划分
 
-```text
-crates/luma-codec/
-├── Cargo.toml                  # license = "GPL-3.0-only", edition = "2024"
-└── src/
-    ├── lib.rs                  # #![forbid(unsafe_code)]（simd 特性外）, 公开 API 重导出
-    ├── error.rs                # CodecError 分层错误定义
-    ├── bitstream.rs            # 高性能零拷贝大端 BitReader（64-bit 位缓存）+ 14-bit/LE 流适配器
-    ├── crc.rs                  # IBM CRC-16 (AC-4), CRC-CCITT (DTS Core/XLL)
-    ├── probe.rs                # 容器与裸流格式探测（MP4 stsd / AC-4 sync / DTS sync）
-    ├── container/
-    │   ├── mod.rs              # Demuxer trait, TrackInfo, SamplePacket
-    │   └── mp4.rs              # 音频专用 ISO BMFF 解封装（moov/stbl + fMP4 moof/trun + dac4/ddts/udts）
-    ├── dsp/
-    │   ├── mod.rs
-    │   ├── mdct.rs             # IMDCT / 混合窗 OLA（基于 rustfft 或纯 Rust Split-Radix）
-    │   ├── qmf.rs              # 64-band 复数 QMF（AC-4）+ 32/64-band 实数 QMF（DTS）
-    │   ├── downmix.rs          # ITU-R BS.775 5.1/7.1 → 2.0 标准下混、峰值保护限幅
-    │   └── binaural.rs         # QMF 域轻量双耳渲染器（HRTF / ITD / ILD，用于 Atmos / DTS:X 耳机模式）
-    ├── ac4/
-    │   ├── mod.rs              # Ac4Decoder（实现 AudioDecoder）
-    │   ├── sync.rs             # 0xAC40/0xAC41 帧同步与 CRC 校验
-    │   ├── dsi.rs              # MP4 dac4 box 解析
-    │   ├── toc.rs              # ac4_toc / presentation v1/v2 / substream_group / index_table
-    │   ├── tables.rs           # ETSI TS 103 190 量化、VLC、窗系数与频带表
-    │   ├── ssf.rs              # 频谱前端（SSF/ASF）熵解码、反量化、IMDCT
-    │   ├── acpl.rs             # Advanced Channel Coupling (A-CPL)
-    │   ├── aspx.rs             # Advanced Spectral Extension (A-SPX)
-    │   ├── ajoc.rs             # Advanced Joint Object Coding (A-JOC) 上混与去相关
-    │   └── ims.rs              # EMDF / OAMD 元数据、响度与对白增强
-    ├── dts/
-    │   ├── mod.rs              # DtsDecoder / DtsUhdDecoder（实现 AudioDecoder）
-    │   ├── sync.rs             # Core/ExSS/XLL/UHD 同步字识别与 14-bit 解包
-    │   ├── dsi.rs              # MP4 ddts / udts box 解析
-    │   ├── tables.rs           # ETSI TS 102 114 Huffman、VQ、ADPCM、512 阶 QMF 系数表
-    │   ├── core.rs             # Core 帧头、PACH、子帧解码、LFE 插值、32-band QMF
-    │   ├── exss.rs             # ExSS 资产表、XCh (6.1)、X96 (96kHz)、XXCh (7.1)
-    │   ├── xll.rs              # XLL 无损残差解码器（全定点整数链路）
-    │   └── uhd.rs              # ETSI TS 103 491 DTS-UHD FTOC、Chunk、对象/床层解码
-    └── source.rs               # 统一解码迭代器 PcmStream<R>（供 Luma src/audio.rs 适配 rodio::Source）
-```
+| 模块 | 当前职责 |
+| --- | --- |
+| [lib.rs](../crates/luma-codec/src/lib.rs)、`error.rs`、`bitstream.rs`、`crc.rs` | 公共接口、错误类型、MSB 位读取、CRC |
+| `container/{boxes,mp4,sample_table,fragments}.rs` | 受限索引、完整文件与前置索引的渐进读取 |
+| `probe.rs`、`report.rs`、`bin/luma-probe.rs` | MP4 和裸流检查、报告和命令行入口 |
+| [source.rs](../crates/luma-codec/src/source.rs) | `PcmStream` 的格式分派、跨帧迭代、预热、定位与错误传播 |
+| `ac4/{sync,dsi,toc,groups,selection,fs}.rs` | 同步、配置、呈现和子流定位 |
+| [ac4/decoder.rs](../crates/luma-codec/src/ac4/decoder.rs)、`asf/`、`sap.rs`、`swb.rs`、`huffman.rs`、`tables.rs` | `Ac4Decoder`、谱线重建、多声道矩阵和码表 |
+| `ac4/{imdct,qmf,qmf_window,compand}.rs`、[aspx.rs](../crates/luma-codec/src/ac4/aspx.rs) 及其子模块 | 长短窗合成、QMF、反压扩和高频重建 |
+| `ac4/acpl.rs` 及其子模块、`ac4/{downmix,resample}.rs` | A-CPL、呈现下混、连续重采样 |
+| `source/raw_dts.rs`、`probe/wave.rs` | 裸流与 DTS-WAV 的帧索引、渐进读取和定位 |
+| `dts/{core,core_layout,core_lfe,huffman,core_tables,qmf}.rs` 及配套表 | Core 反量化、预测、滤波与混音 |
+| `dts/{exss,xxch,x96,xbr,xll,xll_entropy,xll_predict,core_fixed,core_fixed_tables,dmix}.rs`、`dts/xll/` | DTS-HD 资产定位、扩展、定点 Core 与 XLL 重构 |
+| `dts/{sync,dsi,uhd,ace_header,ace_bits}.rs` | DTS 同步和配置、DTS-UHD 导航、ACE 头与位读取 |
+| [dts/decoder.rs](../crates/luma-codec/src/dts/decoder.rs)、`ace.rs`、`norm.rs`、`alloc.rs`、`bands.rs` | 逐流状态、预算、频带、声道映射与下混 |
+| `dts/{vq,vq_tables,transform,lts,lfe,lfe_filter}.rs` | 向量反量化、合成、历史滤波和低频插值 |
+| `src/probe_tests/{ac4_pcm,dts_pcm}.rs`、`ac4/synthetic.rs`、`tests/{ac4_local,ac4_regression,ac4_ts,dts_local}.rs` | 合成 MP4 和可选私有向量回归 |
+
+变换复用离线锁定的 `rustfft 6.4.1`。既有 ASF Huffman、部分频带和噪声表、QMF 系数及部分 A-SPX 表取自 MIT 许可的 OxideAV/oxideav-ac4 0.0.11，保留[完整许可](../crates/luma-codec/LICENSE-oxideav-ac4.txt)，由 [notices.py](../tools/notices.py) 写入发行声明。本轮新增频带、SAP 与 A-CPL 参数按规范整理，A-CPL 码字来自 [ETSI 规范电子附件](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p0.zip)。无需安装 `oxideav-core`，构建也不会读取 `checks/tmp/ref-ac4`。
 
 ### 4.3 公开 Rust API 设计
 
@@ -653,8 +641,9 @@ pub enum CodecKind {
     Ac4,
     DtsCore,
     DtsHd,       // Core + ExSS (XCh/X96/XXCh/XLL)
-    DtsLossless, // 无 Core 纯 XLL (dtsl)
+    DtsLossless, // DTS-HD MA，含带 Core 的 XLL 和纯 XLL
     DtsUhd,      // ETSI TS 103 491 (dtsx)
+    DtsExpress,  // DTS-HD LBR (dtse)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -712,6 +701,9 @@ pub trait AudioDecoder: Send {
     fn codec(&self) -> CodecKind;
     fn sample_rate(&self) -> u32;
     fn channels(&self) -> u16;
+    /// DTS-UHD 需预读一包，首包无输出，末包由 flush 提交。
+    fn needs_lookahead(&self) -> bool { false }
+    fn flush(&mut self, _out: &mut PcmBuffer) -> Result<(), CodecError> { Ok(()) }
     /// 解码一个访问单元，将交错 f32 PCM 追加写入 `out`（调用前由调用方 clear）
     fn decode_packet(&mut self, packet: &Packet<'_>, out: &mut PcmBuffer) -> Result<(), CodecError>;
     /// Seek 或遇到不连续时清空滤波组/MDCT/预测器历史状态
@@ -725,6 +717,8 @@ impl<R: Read + Seek> PcmStream<R> {
     /// 快速探测并打开受支持的 AC-4/DTS 流；若非本 crate 负责的格式，返回 `Err(CodecError::UnsupportedFormat)`，
     /// 调用方可 rewind 后回退给 `rodio::Decoder`（Symphonia）。
     pub fn open(reader: R, byte_len: Option<u64>, config: DecodeConfig) -> Result<Self, CodecError>;
+    /// byte_len 为最终长度，未知传 None。尾置索引返回 NeedCompleteStream。
+    pub fn open_progressive(reader: R, byte_len: Option<u64>, config: DecodeConfig) -> Result<Self, CodecError>;
     pub fn info(&self) -> &StreamInfo;
     pub fn total_duration(&self) -> Option<Duration>;
     pub fn try_seek(&mut self, pos: Duration) -> Result<(), CodecError>;
@@ -747,6 +741,8 @@ pub enum CodecError {
     EncryptedStream,
     /// 需要更多字节（如 non-fast-start MP4 的 moov 位于尾部，上层可 wait_finished 后重试）
     NeedCompleteStream,
+    /// 当前包或位字段尚缺数据
+    NeedMoreData,
     /// 同步字无效或丢失
     InvalidSync,
     /// 码流语法/范围非法（含静态定位描述，不泄露敏感信息）
@@ -754,7 +750,7 @@ pub enum CodecError {
     /// CRC-16 校验失败
     ChecksumMismatch,
     /// 遇到尚未实现的规范子特性（如早期版本尚未覆盖的离散对象/Profile）
-    UnsupportedFeature(&'static str),
+    UnsupportedFeature(std::borrow::Cow<'static, str>),
     /// Seek 失败（越界或源不可寻址）
     SeekFailed(&'static str),
     /// 底层 Read/Seek I/O 错误（含 progressive::Reader 的中断/超时/传输失败）
@@ -769,10 +765,7 @@ pub enum CodecError {
 - **线程模型**：解码器自身为**纯单线程、无锁状态机**（仅要求 `Send`，不自建后台线程）。运行时直接复用 Luma 现有线程架构：
   - 本地文件：运行在 `Luma audio` 工作线程（[`src/audio.rs`](../src/audio.rs) L257）；
   - 在线渐进流：运行在 `Luma stream decoder` 作用域生产者线程（[`src/audio.rs`](../src/audio.rs) L1085），与 `Render` 实时音频回调通过现有的原子环形 `Buffer` 完全解耦。
-- **零热路径堆分配**：
-  - `Mp4Demuxer` 维护一个可复用的 `packet_buf: Vec<u8>`（上限 `max_packet_bytes`，默认 4 MiB），每帧 `read_exact` 复用该缓冲区；
-  - `AudioDecoder` 内部的所有 QMF 历史缓冲（如 64×640 复数状态）、MDCT 重叠窗、XLL 整数残差数组均在构造时一次分配完毕，帧间零 `malloc/free`；
-  - 典型单实例内存占用估算：AC-4 5.1+A-JOC 约 **1.5–3 MiB**，DTS-HD MA 7.1 XLL 约 **2–4 MiB**，远低于单曲 512 MiB 流缓冲。
+- **内存复用**　索引只构建一次，压缩包和输出 PCM 在帧间复用。FFT 计划和码表按需初始化后共享，重叠窗、QMF 历史及预测器按流持有。TOC、窗组、频谱和 A-SPX 包络仍有逐帧分配。
 - **安全上限校验**：
   - `moov` 大小上限 32 MiB（对齐 [`src/transcode.rs`](../src/transcode.rs) L121）；
   - `stsz`/`stco` 项数上限 `2_000_000`（足以覆盖 >10 小时 48 kHz 音频，防止恶意样本表耗尽内存）；
@@ -791,76 +784,33 @@ pub enum CodecError {
 | 维度 | 方案 A：扩展 Symphonia（自定义 `FormatReader` + `Codec`） | 方案 B（推荐）：在 `src/audio.rs` 增加薄包装枚举 `MediaDecoder<R>` |
 | :--- | :--- | :--- |
 | 与 `rodio 0.21.1` 耦合度 | `rodio` 在 `rodio-0.21.1/src/decoder/symphonia.rs` L76、L99 **硬编码**调用 `symphonia::default::get_probe()` 与 `get_codecs()`，不对外暴露自定义 `Probe`/`CodecRegistry`，必须 fork `rodio` 或绕开 `rodio::Decoder` | **零 fork `rodio`、零改 `symphonia`**，保留现有所有 FLAC/MP3/AAC/Vorbis/WAV 零改动路径 |
-| MP4 容器控制力 | 需修改 `symphonia-format-isomp4` 的 `StsdAtom` 枚举与全局 `CODEC_TYPE_*` | 自研 `Mp4Demuxer` 原生支持 `dac4`/`ddts`/`udts`、I-frame/Sync Frame 精确 seek、`elst` gapless |
+| MP4 容器控制力 | 需修改 `symphonia-format-isomp4` 的 `StsdAtom` 枚举与全局 `CODEC_TYPE_*` | 自研索引已支持 `dac4`/`ddts`/`udts`，AC-4 可从同步帧预热并精确定位。`elst` 裁剪待实现 |
 | 错误信息与状态机掌控 | Symphonia 错误会被 `rodio` 压缩为 `DecoderError::UnrecognizedFormat` | `CodecError` 可直接向 UI 输出精确提示（如加密拒绝、CRC 异常、Profile 信息） |
 | 实施改动量 | 高（需维护第三方 fork，破坏 `tools/notices.py` 源校验） | **极低**（仅替换 `src/audio.rs` 内 `Decoder<R>` 为 `MediaDecoder<R>`，外加 3 处短体探针） |
 
 **决策**：采用 **方案 B**。
 
-### 5.2 统一解码器适配层（位于 `src/audio.rs`）
+### 5.2 统一解码器适配层
 
-```rust
-// 建议在 src/audio.rs 新增（或拆为 src/decoder.rs）
-struct LumaRodioSource<R: std::io::Read + std::io::Seek>(luma_codec::PcmStream<R>);
+[`MediaDecoder<R>`](../src/audio.rs) 包含 `Rodio(Decoder<R>)` 和 `Luma(LumaRodioSource<R>)` 两个分支，统一实现 `Iterator<Item = f32>` 和 `rodio::Source`。后者将声道数、采样率、总时长和 `try_seek` 转发给 `PcmStream`。`check_decode()` 在缓冲填充和切换验证后提取底层解码错误，避免将失败报告成正常 EOF。
 
-impl<R: std::io::Read + std::io::Seek> Iterator for LumaRodioSource<R> {
-    type Item = f32;
-    #[inline]
-    fn next(&mut self) -> Option<f32> {
-        self.0.next()
-    }
-}
+### 5.3 接线点
 
-impl<R: std::io::Read + std::io::Seek> rodio::Source for LumaRodioSource<R> {
-    fn current_span_len(&self) -> Option<usize> { None }
-    fn channels(&self) -> u16 { self.0.info().output_channels }
-    fn sample_rate(&self) -> u32 { self.0.info().sample_rate }
-    fn total_duration(&self) -> Option<Duration> { self.0.total_duration() }
-    fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
-        self.0.try_seek(pos).map_err(|_| rodio::source::SeekError::NotSupported {
-            underlying_source: "luma_codec",
-        })
-    }
-}
+| 入口 | 行为 |
+| --- | --- |
+| `open_file`、`stream_track`、`CachedDecoder` | 按内容尝试 Luma。文件副本共用位置，回退前显式 rewind。支持的 AC-4 与 DTS 家族直接进入缓存，不启动 ffprobe/ffmpeg。 |
+| `open_stream`、`prepare_stream` | 使用独立游标按内容探测，扩展名只作提示。仅 `UnsupportedFormat` 交给 Rodio，`NeedCompleteStream` 等待完成并重试。 |
+| `play_progressive`、`verify_replacement_core` | 沿用 40 ms 预热、目标位置试解、生产者线程、10 ms 分批发布和已有的音频格式校验。 |
+| `qq_stream::{pump_native,pump}`、`provider` | 短体统一调用 `audio::probe_complete_stream`，以独立游标检查 AC-4/DTS 帧头或试解普通格式。 |
+| `qq_phone_stream::compatibility` | `3000` 和 `4000` 均直接选择。`4100/4200/4300` 仍保留前置降级。 |
 
-enum MediaDecoder<R: std::io::Read + std::io::Seek> {
-    Rodio(Decoder<R>),
-    Luma(LumaRodioSource<R>),
-}
-// MediaDecoder<R> 透明转发 Iterator<Item = f32> 与 rodio::Source 的全部方法
-```
+### 5.4 渐进读取与 seek
 
-### 5.3 精确插入点与逐文件改动清单
-
-| 文件与精确行号 | 现有签名 / 逻辑 | 集成后变化 |
-| :--- | :--- | :--- |
-| [`src/audio.rs:821-839`](../src/audio.rs) `open_file` | `fn open_file(path: &Path) -> Result<Decoder<File>, String>` | 返回 `Result<MediaDecoder<File>, String>`：对于 `.m4a`/`.mp4`/`.dts`/`.ac4` 先调用 `luma_codec::PcmStream::open`（轻探头）；返回 `UnsupportedFormat` 时 `file.rewind()` 后走原有 `Decoder::builder()` |
-| [`src/audio.rs:842-881`](../src/audio.rs) `open_stream` | `fn open_stream(reader: &Reader, extension: Option<&str>) -> Result<Decoder<Reader>, String>` | 返回 `Result<MediaDecoder<Reader>, String>`：当 `matches!(extension, Some("m4a" \| "mp4" \| "dts" \| "ac4") \| None)` 时，先用 `luma_codec` 探测；若返回 `NeedCompleteStream`（non-fast-start MP4），复用 `reader.wait_finished()` 后以完整长度重试；返回 `UnsupportedFormat` 则 rewind 交 `rodio::Decoder`。同步更新 **L876** 文案（去除已内置支持的格式名称） |
-| [`src/audio.rs:883-922`](../src/audio.rs) `prepare_stream` | `Result<Option<Decoder<Reader>>, String>` | 返回类型改为 `Result<Option<MediaDecoder<Reader>>, String>`；内部 `try_seek`、逐帧快进兜底、`audio_format` 全部零逻辑改动 |
-| [`src/audio.rs:953-973`](../src/audio.rs) `verify_replacement_core` | 调用 `prepare_stream` + `audio_format` + 试解 40 ms | **零逻辑改动**，天然支持中途切换至 AC-4 / DTS:X 时的无缝位置核验 |
-| [`src/audio.rs:985-992`](../src/audio.rs) `audio_format` | `fn audio_format(decoder: &impl Source) -> Result<(u32, u16), String>` | 无需修改（`MediaDecoder` 实现 `Source`） |
-| [`src/audio.rs:994-1000`](../src/audio.rs) `CachedDecoder` | `decoder: Decoder<File>` | 改为 `decoder: MediaDecoder<File>` |
-| [`src/audio.rs:1001-1064`](../src/audio.rs) `stream_track` | 本地文件先 `transcode::prepare_cancellable`，再 `open_file` | 若本地文件经 `luma_codec::probe` 确认为 AC-4/DTS，直接跳过 `transcode::prepare_cancellable`（不再唤起 `ffprobe`） |
-| [`src/audio.rs:1066-1113`](../src/audio.rs) `play_progressive` | `decoder: &mut Decoder<Reader>` | 改为 `decoder: &mut MediaDecoder<Reader>`（或泛型 `S: Source + Send`），其余 40 ms 预热、作用域线程、10 ms 批量发布、`Buffer`/`Render`/`Analyzer` 全部保持不变 |
-| [`src/qq_stream.rs:560`](../src/qq_stream.rs), [`src/qq_stream.rs:736`](../src/qq_stream.rs), [`src/provider.rs:811`](../src/provider.rs) | 短体直接调 `rodio::Decoder::builder()` 探针 | 抽取统一 `crate::audio::probe_complete_stream(reader, len, ext)`，确保短 AC-4/DTS 样本也能通过校验 |
-| [`src/qq_phone_stream.rs:41-44, 246-251`](../src/qq_phone_stream.rs) | `compatibility()` 强制将 `4000` 降级至 `5500/4500/700` | Phase 1 完成后移除 `4000` 的降级规则（保留 `4100/4200/4300` 直至确认编码或完成 E-AC-3 支持）；`3000` 在对应 DTS 阶段完成后直接可播 |
-
-### 5.4 渐进流式读取、Seek 与采样率/声道一致性保障
-
-1. **渐进流（Fast-Start vs Non-Fast-Start）**：
-   - `Mp4Demuxer::open` 仅顺序扫描顶层 box 头（每步读 8/16 字节）。若 `moov` 在 `mdat` 之前，读完 `moov`（通常数 KiB–数十 KiB）即刻起播，不触碰文件尾，完美契合 `progressive::Reader` 的边下边播。
-   - 若先遇到 `mdat` 而未见 `moov`：当 `byte_len` 已知且未就绪时返回 `CodecError::NeedCompleteStream`，触发 `open_stream` 调用 `reader.wait_finished()` 等待尾部 `moov` 到达后重试（中断旗标 `track.cancelled` 随时可唤醒取消，见 [`crates/luma-core/src/progressive.rs`](../crates/luma-core/src/progressive.rs) L263–L279）。
-2. **精确 Seek 状态机**：
-   - 给定目标时间 $t$，结合 `elst` 偏移换算为媒体时间戳 $T = \lfloor t \cdot \text{timescale} \rfloor$；
-   - 在 `stts` 中二分定位目标 sample 序号 $k$；
-   - **关键帧/预热回退（Pre-roll）**：
-     - AC-4：向前回溯至最近的 I-frame（`stss` 或 `b_iframe_global == 1`），若无 `stss` 则默认回退 2 帧预热滤波组；
-     - DTS Core/XLL：向前回退 1–2 帧（清零历史后预热 QMF 512 阶窗与 ADPCM 预测器）；
-     - DTS-UHD：回溯至最近的 `0x40411BF2` Sync Frame；
-   - 调用 `decoder.reset()` → 从预热帧开始解码并丢弃多余样本，直至精确到达目标样本点 $T$，杜绝 seek 爆音。
-3. **采样率/声道动态变化处理**：
-   - 在 `DecodeConfig::output_mode` 为 `StereoDownmix` 或 `BinauralHeadphone` 时，无论流内子流或 presentation 声道数如何变化（如 5.1 ↔ 2.0），输出端恒定为 `2 ch`；
-   - 若极少数流发生跨帧采样率跳变（如 48 kHz ↔ 96 kHz），解码器通过 `CodecError::InvalidData` 拒绝对话级非法跳变或在输出边界按首帧采样率重采样，保障 [`src/audio.rs`](../src/audio.rs) 的 `Buffer` 与 `Analyzer` 契约永不破坏。
+- **裸流和 DTS-WAV**　完整文件按声明的物理帧长预建索引，渐进流按需追加并在 EOF 确定时长。Core 与随后的 ExSS 共用时间戳。定位预留四帧再回找同步点。X96 每秒记录一个噪声种子，环形缓存最多 4,096 条，未命中时可能从头回放。
+- **前置索引**　`open_progressive` 只读到第一个 `mdat` 头，不请求文件尾。已知总长度及未知长度均可用。尾置 `moov`、分片或需要后续 `mdat` 的索引等待 `reader.wait_finished()` 后再按完整文件打开。读取与等待沿用取消信号。
+- **定位**　按轨道时间戳换算出目标 PCM 采样，二分定位访问单元。AC-4 根据 `d_ctrl`、PCM 对齐、滤波历史和每包核心帧数计算预滚量，再找不晚于该位置的同步帧。DTS-UHD 找到不晚于目标的同步点，并在可用时多预热前一组以还原重叠和长时预测历史。重置滤波器和预测器，延迟到下次读时解码，丢弃目标之前的整帧和帧内偏移。时长按容器采样表计算，尚未应用非零 `elst` 编辑或额外的无缝裁剪。
+- **一帧延迟**　`PcmStream` 保存待输出的包索引。DTS-UHD 第一次解码只填入历史，解到第 T+1 包时把 PCM 归到第 T 包，按 T 的 PTS 计算帧内丢弃量。EOF 时用零延伸完成末包一次，重新定位会清空待输出状态。AC-4 仍逐包即时输出。
+- **稳定输出**　按各包声明核对 PCM 长度、声道和采样率。AC-4 按帧率与相位确定包长，QQ 4000 每声道 2,048 点，广播样本 1,601 或 1,602 点。DTS-UHD 每声道 1,024 点。这些实测配置默认输出 48 kHz 立体声。Core 和 XLL 使用码流采样率与实际帧长。
 
 ---
 
@@ -870,15 +820,39 @@ enum MediaDecoder<R: std::io::Read + std::io::Seek> {
 
 | 里程碑 | 核心交付物 | 输入 → 输出 | 可量化验收标准 |
 | :--- | :--- | :--- | :--- |
-| **M0：容器探针与真机样本测绘** | `crates/luma-codec` 骨架、`bitstream.rs`、`crc.rs`、`container/mp4.rs`、`ac4/dsi.rs`、`ac4/toc.rs`、`dts/sync.rs`、`dts/dsi.rs` | 输入：本地及 QQ 实测 `D008`（4000）、`DT03`（3000）明文 `.mp4`、合成 MP4<br>输出：结构化 JSON/文本报告（`stsd` FourCC、box 字段、前 10 帧头/时间戳/时长） | 1. 100% 明确 QQ `4000` 与 `3000` 实际编码档位；<br>2. 准确解析 fast-start / non-fast-start / fMP4；<br>3. 拒绝 CENC 加密流；<br>4. 畸形 MP4 模糊测试 0 panic |
-| **M1：管线接线与占位验证** | `src/audio.rs` `MediaDecoder<R>` 适配层 + 3 处探针替换 + `tools/notices.py`/`package.py` 登记 | 输入：现有全套 FLAC/MP3/AAC/WAV/Ogg 测试 + 合成 LumaSource<br>输出：完整音频管线回放与 seek | 现有 724+ 单元与集成测试全部通过；`cargo test --offline` 零回归；`tools/notices.py` 与 `test_release_boundary.py` 通过 |
-| **M2：AC-4 基带解码（立体声 / 5.1）** | `ac4/{sync,ssf,acpl,aspx,tables}` + `dsp/{mdct,qmf,downmix}` | 输入：ETSI TS 103 190 合成/采集的 2.0 与 5.1 AC-4（MP4 与裸 `.ac4`）<br>输出：48/44.1 kHz 立体声 `f32` PCM | 与参考解码 WAV 对比：RMS 误差 ≤ `-60 dBFS`（目标 ≤ `-70 dBFS`），时长误差 ≤ 1 帧；48 kHz 单帧解码耗时 < 2 ms；支持精准 seek 与边下边播 |
-| **M3：AC-4 A-JOC + 双耳渲染（QQ 4000 正式上线）** | `ac4/{ajoc,ims}` + `dsp/binaural` + 放开 `qq_phone_stream.rs` 对 `4000` 降级门控 | 输入：QQ `4000`（Dolby Atmos AC-4）在线流与本地 Atmos `.m4a`<br>输出：立体声 / 耳机双耳空间音频 PCM | 实测播放 QQ 4000 流首帧起播 < 1 s、拖动进度条无爆音、中途在 SQ/母带/杜比间切换通过 `verify_replacement_native`；A-JOC 声像能量分布与参考一致 |
-| **M4：DTS 5.1 Core + XCh/X96/XXCh** | `dts/{core,exss,tables}` + 32/64-band 实数 QMF | 输入：DTS 5.1 Core（16-bit BE/LE、14-bit）、6.1 XCh、96 kHz X96、7.1 XXCh（`.dts` 与 `dtsc`/`dtsh` MP4）<br>输出：立体声下混 / 多声道 `f32` PCM | 与 FFmpeg `dca` 参考输出对比：5.1 Core RMS 误差 ≤ `-72 dBFS`（16-bit 等效合规），96 kHz X96 频响延伸至 48 kHz；全流程零堆重分配 |
-| **M5：DTS-HD MA Lossless（XLL）** | `dts/xll.rs`（全定点残差重构） | 输入：16/24-bit 48/96/192 kHz `dtsh`/`dtsl` DTS-HD MA 样本<br>输出：无损 `f32` PCM（及单测用 `i32` 整数接口） | 与 FFmpeg `dca` 参考解码逐样本整数对比 **bit-exact（0 LSB 误差）**，覆盖 2.0 / 5.1 / 7.1 与 Band 0/1 |
-| **M6：DTS-UHD（ETSI TS 103 491）/ DTS:X 渲染（QQ 3000 正式上线）** | `dts/uhd.rs`（若 M0 确认 QQ 3000 为 `dtsx`，**此项与 M4 调换顺序优先实施**）+ 空间对象渲染接入 `dsp/binaural` | 输入：QQ `3000`（`DT03`/`DTM3`）在线流与 DTS:X 样本<br>输出：立体声 / 双耳 / 多声道 `f32` PCM | 实测播放 QQ 3000 流完整通关（起播、暂停、seek、音质切换、下载后本地回放均不依赖外置解码） |
+| **M0 已完成本机向量测绘** | MP4 / 裸流探针及合成测试 | AC-4 IMS 与 DTS-UHD Profile 2 | 本机两个独立 MP4 向量已逐帧检查。更多曲目和上游档位记录仍需补充。 |
+| **M1 已完成** | `MediaDecoder`、统一短体探针、渐进索引、错误传播、发行声明 | 原有 Rodio 路径与 Luma 路径 | 已验证前置索引起播、尾置索引重试、40 ms 预热、seek 和替换验证。 |
+| **M2 声道式至 5.1** | ASF、SAP、IMDCT/OLA、反压扩、QMF、A-SPX、A-CPL、重采样 | 帧率索引 0–13，44.1/48/96/192 kHz，立体声下混或原生声道 | 覆盖范围见 §3.2.3。A-CPL 仅合成验证，尚缺 SSF、裸流播放与权威参考 PCM 对照。 |
+| **M3 部分完成** | 选择单一声道式呈现，支持 QQ `4000` IMS | 声道式至 5.1，IMS 直接输出立体声 | 暂无 A-JOC 对象重建、HRTF 双耳渲染或在线真机播放验收。 |
+| **M4 已接线，合成向量达标** | `DtsCoreDecoder`、ExSS、XCh、XXCh、X96、XBR | 14/16 位大小端裸流、DTS-WAV、`dtsc` / `dtsh` 以及带兼容层的 `dtsl`，立体声或多声道 | 24 个输入逐样本通过，5.1 Core 的两组 RMS 误差为 −165.92 / −101.36 dBFS，目标 ≤ −72 dBFS。X96 在 47–48 kHz 有可测能量。本地输入打开后连续播放测得零堆重分配。未测公开实流。 |
+| **M5 声道式合成向量达标，公开样本逐样本一致** | `DtsXllDecoder`、定点残差、1–3 个声道集、Band 0/1、低位与 PBR | 裸流、`dtsl` 和 `dtsh`，已测 16/20/24 位、48/96/192 kHz、最多 10 声道 | 原有 15 组和新增 32 组合计 2,568,192 个声道采样值与本机 FFmpeg 一致，最大误差 0 LSB。另用 4 个公开 DTS-HD MA 样本（5.1/24/48、5.1/16/48、5.0/24/96、7.1/24/48）逐样本 0 LSB 验证，未测商业 MA 音轨。 |
+| **M6 部分完成** | DTS-UHD Profile 2，已接通 QQ `3000`；分配模型 0–5、Profile 3 识别、22 带守卫调整 | 48 kHz 声道式 5.1，输出立体声或六声道 | 单曲完整解码与渐进切换已验证，模型 3/5 与 22 带模型 1/4/5 有合成单测；未覆盖 Profile 3 解码、对象、双耳渲染、22 带真实样本或真实在线设备。 |
 
 ### 6.2 测试向量存放规范与获取方式
+
+#### DTS 本机回归记录
+
+`checks/tmp/vectors/dts/manifest.json` 与 `xll-manifest.json` 保存字节数、SHA-256 前 16 位、采样率、声道和帧数。下列输入均为本地生成的非音乐测试信号，包含同一音频的不同封装。未下载或验证公开 DTS/MA 音频。参考由本机 FFmpeg `dca` 生成，按原生采样率和原生声道顺序逐样本比较，不平移、裁剪或调整增益。峰值差为归一化 PCM 绝对值。完整结果在本机 `checks/tmp/dtscore-report.md`。
+
+| 代表输入 | 秒 | RMS 误差 dBFS | 最大绝对误差 | SNR dB |
+| --- | ---: | ---: | ---: | ---: |
+| 48 kHz 5.1 Core NPR，16 位源 | 8.000 | −165.916 | 5.9605e−8 | 134.960 |
+| 48 kHz 5.1 Core PR，24 位源，含 dtsc 封装 | 8.000 | −101.361 | 6.8106e−5 | 70.386 |
+| 48 kHz 6.1 XCh，24 位源 | 8.000 | −100.562 | 7.8889e−5 | 70.369 |
+| 48 kHz 7.1 XXCh，含 ExSS 和 dtsh | 0.682667 | −102.563 | 6.1025e−5 | 74.296 |
+| 48 kHz 5.1 XBR | 0.682667 | −101.276 | 6.9318e−5 | 70.374 |
+| 96 kHz 5.1 X96，帧内及 ExSS | 2.048 | −164.986 | 5.2154e−8 | 134.717 |
+| XLL 单集直接编码，11 个裸流、3 个 dtsl 和 1 个 dtsh | 各 0.128 | −∞ | 0 | +∞ |
+| XLL 补充测试，32 个裸流，含 Core 残差、层级下混、192 kHz、可伸缩低位与 PBR | 各 0.128 | −∞ | 0 | +∞ |
+| 公开 DTS-HD MA 样本 4 个：5.1/24/48、5.1/16/48、5.0/24/96、7.1/24/48 | 35.072、80.384、9.365、10.304 | −∞ | 0 | +∞ |
+
+- 24 个 M4 输入共 4,918 帧，269 个定位点与连续解码完全一致。PR 滤波器匹配分析/合成的冲激重构误差小于 `1e-5`。96 kHz 输出按 1,024 点 Hann 窗积分，5.1 的 47–48 kHz 频段测得 −44.608 dBFS，2.0 为 −43.258 dBFS，和参考一致。该测量验证高频信号保留，未测整段通带平坦度。
+- 常用 LFF=2 的 64 倍插值在主矩阵中通过。另做的 LFF=1 极端低频压力测试与本机 FFmpeg 的默认 SIMD 路径有差异，禁用该参考的 CPU 优化后相同。
+- 独立的分配计数程序在 `PcmStream` 打开后至 EOF 记录调用。39 个内存输入分别测普通与渐进读取、下混与原生声道，共 156 次，都没有堆分配或重分配。测试不含打开阶段、宿主播放队列或底层网络。超出预留空间的长渐进流或更大包仍可触发扩容。
+- 设置 `LUMA_DTS_CORE_INPUT` 与 `LUMA_DTS_CORE_REF`（同层原生交错 `f32le`），运行 `cargo test --offline --release -p luma-codec --test dts_core_local -- --ignored --nocapture`。MA 兼容层比较时，参考也须只解兼容层。
+- 设置 `LUMA_DTS_XLL_DIR` 指向合成输入目录，每个 `xll-*.dts` 或 `xll-*.mp4` 文件名后追加 `.s32` 和 `.f32` 存放参考。运行 `cargo test --offline --release -p luma-codec --test xll_local -- --ignored --nocapture`。除普通和渐进读取外，裸流还直接检查整数接口。原有 15 组和新增 32 组分别指定 `checks/tmp/vectors/dts` 与其 `m5` 子目录。新增清单为 `m5/xll-manifest.json`，逐组结果见 `checks/tmp/m5-report.md`。
+
+#### 存放规则与后续测试计划
 
 > **仓库打包硬约束**：[`tools/package.py`](../tools/package.py) L92–L97 的 `PRIVATE_EXTENSIONS` 明确禁止在 Git 仓库中提交 `.mp4`、`.m4a`、`.dts`、`.ac3`、`.eac3`、`.wav`、`.flac` 等二进制音频文件，否则发布构建会直接失败。
 
@@ -890,7 +864,7 @@ enum MediaDecoder<R: std::io::Read + std::io::Seek> {
    - 存放本机合法获取的真实测试样本与离线参考 WAV/SHA-256 基准清单（`manifest.json`）：
      - 公开标准参考样本：ETSI / Dolby 官方开发者公开测试流（如 [Dolby AC-4 Test Streams](https://ott.dolby.com/) / DASH-IF 公开测试流）、开源编解码器社区（如 FFmpeg FATE 公开 DTS 测试向量，仅取样本文件与校验哈希）；
      - 本机实测 QQ 样本：通过 Luma 已有的「下载当前歌曲」功能保存自己账号有权播放的 `4000` 与 `3000` 解密 `.mp4` 至 `checks/codec-vectors/local/`（绝不入库）。
-   - 测试入口统一通过 `#[ignore]` + 环境变量 `LUMA_CODEC_VECTORS_DIR=E:\CodeX\LumaMusic\checks\codec-vectors` 显式运行（与 [`README.md`](../README.md) 中 `LUMA_TEST_DIR` 约定完全一致）。
+   - 批量探测用 `LUMA_CODEC_VECTORS_DIR`。整曲 PCM 回归用 `LUMA_AC4_INPUT` / `LUMA_DTS_INPUT` 和对应的 WAV 变量，见 §2.2。
 3. **回归与模糊测试矩阵**：
    - **正确性回归**：每阶段对照参考 PCM 断言 `max_abs_err`、`rms_db`、`snr_db`、精确样本总数；
    - **流式/边界回归**：模拟 `progressive::Reader` 按 137 字节随机分片喂入、中途断网（确认返回传输错误而非提前 EOF）、播中取消（确认 < 50 ms 退出）、连续 50 次随机 seek；
@@ -918,7 +892,7 @@ Luma Music 自身声明为 **`GPL-3.0-only`**（见 [`Cargo.toml`](../Cargo.toml
 
 | 外部项目许可证 | 能否链接/合入 `GPL-3.0-only`？ | 在 `crates/luma-codec` 中的工程规则 |
 | :--- | :---: | :--- |
-| MIT / BSD / Apache-2.0 / ISC | 兼容 | 若引入 crate 或派生代码，必须在 `Cargo.lock` 与 `THIRD_PARTY_NOTICES.txt` 完整署名并附许可全文 |
+| MIT / BSD / Apache-2.0 / ISC | 兼容 | 依赖 crate 在 `Cargo.lock` 中锁定。复用或派生的代码与数据表保留原版权和许可全文，并由 `tools/notices.py` 纳入 `THIRD_PARTY_NOTICES.txt` |
 | MPL-2.0 | 兼容（文件级弱著佐权） | 同上；修改原 MPL-2.0 文件须保持该文件 MPL-2.0 并公开修改 |
 | LGPL-2.1-or-later / GPL-2.0-or-later / GPL-3.0-or-later | 兼容（可单向升级至 GPL-3.0） | **严禁直接逐行复制/翻译 C 代码并冒充纯原创**；若确实参考衍生，必须仿照 [`docs/qm-api-notices.md`](../docs/qm-api-notices.md) 明确记录上游提交、版权人与改动清单，且优先坚持 Clean-Room 按 ETSI 规范编写 |
 | **GPL-2.0-only** | **不兼容（禁止）** | 绝对禁止复制、翻译或链接 |
@@ -947,9 +921,9 @@ Luma Music 自身声明为 **`GPL-3.0-only`**（见 [`Cargo.toml`](../Cargo.toml
 
 ### 8.2 主要技术风险与缓解策略
 
-1. **风险 1（最高）：QQ `3000`（`DT03`/`DTM3`）实际编码形态与预期不符**
-   - *表现*：基于 `6.25 MiB` 样本推断其很可能是 DTS-UHD Profile 2（`dtsx`）或 DTS-HD LBR（`dtse`），而非无损 DTS-HD MA（`dtsh`/`dtsl`）。
-   - *缓解*：把 **M0 样本容器探针** 作为绝对前置关卡，未看清真实 `stsd` FourCC 前不写一行 DTS DSP 代码；按探针结果动态重排 M4/M5/M6 顺序。
+1. **风险 1（高）　QQ `3000` 的其他曲目可能启用不同配置**
+   - 本机只验证了一个独立的 5.1 Profile 2 向量；分配模型 3/5、22 带模式与高分辨 VQ 仅有合成或边界单测。仅改写 `stsd` 的副本不能增加编码覆盖。
+   - 继续采集不同曲目的合法向量，按配置、工具和分配模型分类。未实现的路径应返回明确的格式错误。
 2. **风险 2（高）：AC-4 规范体量庞大（ETSI TS 103 190-1/-2 合计超千页），实现周期拉长**
    - *表现*：AC-4 同时包含多版本 TOC、ASF/SSF、A-CPL、A-SPX、Companding、A-JOC、ISF、EMDF 等十余个工具模块，且存在大量易错的变长位域与码本表。
    - *缓解*：严格坚持 **MVP 切片**——先只实现 M0 实测样本实际启用的 Profile 子集（例如 `bitstream_version == 2`、`fs_index == 1`、`frame_rate_index == 13`、基带 5.1 + A-SPX），把未命中的罕见广播特性（如多语言解说混音、22.2 声道、44.1 kHz 特殊帧率）显式返回 `UnsupportedFeature`，按需增量补齐；同时以 `OxideAV/oxideav-ac4`（MIT）和公开测试向量作为行为交叉核对基准。
@@ -958,7 +932,7 @@ Luma Music 自身声明为 **`GPL-3.0-only`**（见 [`Cargo.toml`](../Cargo.toml
    - *缓解*：区分两种承载——对于 **DTS-UHD（`dtsx`）**，遵循公开的 ETSI TS 103 491 规范完整解码；对于 **DTS-HD MA（`dtsh`/`dtsl`）**，优先确保 Core + XLL 无损床层（含 5.1/7.1 及已知高度声道）100% 可播，不强求逆向未公开的专有 MDA 扩展。
 4. **风险 4（中）：XLL 无损与 Core 残差叠加时的定点精度不一致**
    - *表现*：DTS-HD MA 的 XLL 编码的是“原始 PCM − 定点参考 Core”的残差；如果 Core QMF 用浮点计算，叠加 XLL 后会产生 1–2 LSB 的细微误差，无法达成 bit-exact。
-   - *缓解*：在 M4 设计 `dts/core.rs` 时即区分定点子带状态或预留 `i32` 定点 QMF 路径，确保 M5 接入 XLL 时可达成逐比特精确重构。
+   - *缓解*：M5 用独立的整数 IMDCT、QMF 和 LFE 合成 Core 预测值，以本机 FFmpeg `-cpuflags 0` 逐样本验证。新增位深、布局或滤波模式时继续检查原生整数输出。
 5. **风险 5（中）：复杂空间渲染造成 CPU 占用过高影响 240 Hz 液态玻璃帧率**
    - *表现*：Luma 桌面空闲 CPU 预算极严（[`docs/verification-08.md`](verification-08.md) 实测约 0.44 核）。
    - *缓解*：双耳渲染坚持在 **QMF 子带域**完成（直接乘复数 HRTF 权重而非长时域 FIR 卷积），复用 `rustfft` 计算变换，并把单帧解码耗时纳入基准测试红线（48 kHz 下 < 1.5 ms/帧）。
@@ -968,7 +942,7 @@ Luma Music 自身声明为 **`GPL-3.0-only`**（见 [`Cargo.toml`](../Cargo.toml
 - [ ] **实测样本确认**：采集至少 3 首不同歌曲的 QQ `4000`（`D008`/`D0M8`）与 `3000`（`DT03`/`DTM3`）明文 `.mp4`，确认 `stsd` FourCC、`dac4`/`ddts`/`udts` 具体版本与启用的工具集（是否启用 A-SPX / A-CPL / A-JOC / LBR / Profile 2）。
 - [ ] **输出模式 UI 入口**：是否在设置页「播放设备」或音质面板提供「空间音频输出：立体声 / 耳机双耳（Binaural）/ 多声道直通」开关？默认推荐 `StereoDownmix` 或 `BinauralHeadphone`？
 - [ ] **E-AC-3（4300 `D005`）优先级**：是否将纯 Rust E-AC-3（ATSC A/52 Annex E）纳入 `crates/luma-codec` 后续里程碑，以最终彻底移除 [`src/transcode.rs`](../src/transcode.rs)？
-- [ ] **是否允许零依赖之外复用 `oxideav-ac4`（MIT）作为初期对照/基准**：需确认产品定位是“100% 独立原创 Clean-Room”，还是允许在严守 MIT 署名条件下吸收/对照其部分纯 Rust 表定义以加速首版交付。
+- [x] **参考实现归属**　已采用 OxideAV/oxideav-ac4 0.0.11 中的数值表并登记 MIT 声明，见 §4.2。
 
 ---
 
@@ -995,7 +969,7 @@ Luma Music 自身声明为 **`GPL-3.0-only`**（见 [`Cargo.toml`](../Cargo.toml
 
 ### 9.3 本仓库关联源码与文档
 
-- 音频引擎与拒绝点：[`src/audio.rs`](../src/audio.rs)（`open_file` L821、`open_stream` L842、L876 报错、`prepare_stream` L883、`audio_format` L985、`CachedDecoder` L994、`play_progressive` L1066）
+- [音频引擎](../src/audio.rs)中的 `MediaDecoder`、`open_file`、`open_stream`、`prepare_stream`、`CachedDecoder` 和 `play_progressive`
 - QQ 音质码与流媒体：[`src/qq_phone_stream.rs`](../src/qq_phone_stream.rs)、[`src/qq_stream.rs`](../src/qq_stream.rs)、[`src/qq_native.rs`](../src/qq_native.rs)
 - 渐进式共享缓冲：[`crates/luma-core/src/progressive.rs`](../crates/luma-core/src/progressive.rs)
 - 本地外置转码路径：[`src/transcode.rs`](../src/transcode.rs)

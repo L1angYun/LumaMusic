@@ -1,0 +1,10 @@
+[package]
+name = "luma-codec"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+description = "ISO BMFF, multi-rate AC-4 through 5.1 with A-SPX and A-CPL, DTS Core, DTS-HD extensions, single-set XLL and DTS-UHD Profile 2 playback for Luma Music"
+
+[dependencies]
+rustfft = "6"

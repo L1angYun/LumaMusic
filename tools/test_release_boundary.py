@@ -15,8 +15,18 @@ class ReleaseBoundaryTests(unittest.TestCase):
     def test_public_sources(self):
         for path in (*package.PUBLIC_FILES, *package.VISUAL_SOURCES, *package.QQ_SOURCES,
                      *package.INSTALLER_SOURCES,
+                     "crates/luma-codec/Cargo.toml", "crates/luma-codec/src/lib.rs",
+                     "crates/luma-codec/src/ac4/toc.rs", "crates/luma-codec/src/dts/sync.rs",
+                     "crates/luma-codec/src/ac4/acpl/huffman.rs", "crates/luma-codec/src/ac4/asf/layout.rs",
+                     "crates/luma-codec/tests/ac4_ts.rs", "crates/luma-codec/src/ac4/swb.rs",
+                     "crates/luma-codec/src/probe/wave.rs", "crates/luma-codec/src/source/raw_dts.rs",
+                     "crates/luma-codec/src/ac4/aspx/tables.rs", "crates/luma-codec/tests/ac4_local.rs",
+                     "crates/luma-codec/src/ac4/aspx/hf/noise.rs", "crates/luma-codec/src/probe_tests/ac4_pcm.rs",
+                     "crates/luma-codec/src/container/mp4.rs", "crates/luma-codec/src/bin/luma-probe.rs",
+                     "crates/luma-codec/src/dts/xll/frame.rs",
                      "src/session.rs", "crates/luma-core/src/lib.rs", "docs/verification-05.md",
                      "src/background.rs", "src/lyric_layer.rs", "docs/verification-08.md", "docs/verification-09.md", "docs/verification-10.md", "docs/verification-11.md",
+                     "docs/verification-12.md",
                      "build.rs", "DESIGN.md", "resources/luma.ico", "resources/luma-1024.png"):
             package.check_source_path(package.ROOT, path)
         for path in package.INSTALLER_SOURCES:
@@ -43,6 +53,12 @@ class ReleaseBoundaryTests(unittest.TestCase):
                      "crates/luma-installer/resources/luma.ico", "crates/luma-installer/notes.txt",
                      "crates/luma-installer/src/data.json", "crates/luma-installer/tools/build.rs",
                      "crates/luma-installer/uninstaller/build.log",
+                     "crates/luma-codec/tests/audio.wav", "crates/luma-codec/tests/stream.mp4",
+                     "crates/luma-codec/src/probe/sample.wav", "crates/luma-codec/src/source/input.dts",
+                     "crates/luma-codec/src/source/input.dts.rs", "crates/luma-codec/src/probe/scan.py",
+                     "crates/luma-codec/other.txt", "crates/luma-codec/src/ac4/aspx/input.bin",
+                     "crates/luma-codec/src/ac4/acpl/etsi.zip", "crates/luma-codec/src/ac4/asf/input.ts",
+                     "crates/luma-codec/src/dts/xll/input.bin", "crates/luma-codec/src/dts/xll/notes.txt",
                      "resources/luma-icon.py", "resources/other.png", "resources/notes.txt"):
             with self.subTest(path=path), self.assertRaises(ValueError):
                 package.check_source_path(package.ROOT, path)
@@ -83,20 +99,37 @@ class ReleaseBoundaryTests(unittest.TestCase):
         files = {f"vendor/miuix/{path}": f"committed {path}".encode()
                  for path in notices.MIUIX_NOTICES}
         files[notices.QM_NOTICE] = b"YAQMC/qm-api-rs GPL-3.0-or-later"
+        files[notices.AC4_NOTICE] = (notices.ROOT / notices.AC4_NOTICE).read_bytes()
         files["vendor/miuix/licenses/local.log"] = b"unapproved"
         with patch.object(notices, "dependencies", return_value=({"version": "1"}, [miuix])), \
                 patch.object(Path, "read_text", side_effect=AssertionError("working tree read")):
             text, _, _, _, missing = notices.generate(source_files=files)
             self.assertFalse(missing)
             self.assertNotIn("unapproved", text)
+            self.assertIn("OxideAV/oxideav-ac4", text)
+            self.assertIn("oxideav-ac4 0.0.11", text)
+            self.assertIn("ETSI TS 103 190-1 V1.4.1", text)
+            self.assertIn("ts_10319001v010401p0.zip", text)
+            self.assertIn("ETSI TS 102 114 V1.6.1", text)
+            self.assertIn("ADPCM and HF VQ", text)
+            self.assertIn(files[notices.AC4_NOTICE].decode().replace("\r\n", "\n").strip(), text)
             for path in notices.MIUIX_NOTICES:
                 self.assertIn(f"committed {path}", text)
             del files["vendor/miuix/LICENSE"]
             with self.assertRaisesRegex(ValueError, "Missing source notice"):
                 notices.generate(source_files=files)
 
+    def test_missing_or_modified_ac4_notice_stops_release(self):
+        files = {notices.QM_NOTICE: b"YAQMC/qm-api-rs GPL-3.0-or-later"}
+        with patch.object(notices, "dependencies", return_value=({"version": "1"}, [])):
+            with self.assertRaisesRegex(ValueError, "Missing source notice"):
+                notices.generate(source_files=files)
+            files[notices.AC4_NOTICE] = b"MIT License\nCopyright (c) 2026\n"
+            with self.assertRaisesRegex(ValueError, "oxideav-ac4"):
+                notices.generate(source_files=files)
+
     @staticmethod
-    def installer_payload(version="0.9.2", manifest=None):
+    def installer_payload(version="0.10.0", manifest=None):
         files = {"LumaMusic.exe": b"MZapp", "Uninstall.exe": b"MZuninstall",
                  "README.md": b"readme", "LICENSE": b"license",
                  "THIRD_PARTY_NOTICES.txt": b"notices"}

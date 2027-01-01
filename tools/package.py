@@ -67,7 +67,7 @@ QQ_SOURCES = (
 # release decision. The pinned upstream submodule has its own layout.
 PUBLIC_FILES = {
     ".gitignore", ".gitmodules", "Cargo.lock", *notices.FIRST_PARTY.values(),
-    "LICENSE", "PRODUCT.md", "README.md", notices.MPL_NOTICE,
+    "LICENSE", "PRODUCT.md", "README.md", notices.MPL_NOTICE, notices.AC4_NOTICE,
     "build.rs", "DESIGN.md",
     "tools/package.py", "tools/notices.py", "tools/test_release_boundary.py",
 }
@@ -75,6 +75,20 @@ PUBLIC_DIRECTORIES = {
     "src": {".rs", ".glsl", ".wgsl"},
     "src/scenes": {".glsl", ".wgsl"},
     "crates/luma-core/src": {".rs"},
+    "crates/luma-codec/src": {".rs"},
+    "crates/luma-codec/src/bin": {".rs"},
+    "crates/luma-codec/src/container": {".rs"},
+    "crates/luma-codec/src/ac4": {".rs"},
+    "crates/luma-codec/src/ac4/acpl": {".rs"},
+    "crates/luma-codec/src/ac4/asf": {".rs"},
+    "crates/luma-codec/src/ac4/aspx": {".rs"},
+    "crates/luma-codec/src/ac4/aspx/hf": {".rs"},
+    "crates/luma-codec/src/dts": {".rs"},
+    "crates/luma-codec/src/dts/xll": {".rs"},
+    "crates/luma-codec/src/probe": {".rs"},
+    "crates/luma-codec/src/probe_tests": {".rs"},
+    "crates/luma-codec/src/source": {".rs"},
+    "crates/luma-codec/tests": {".rs"},
     "crates/luma-installer": {".rs", ".toml", ".manifest"},
     "crates/luma-installer/src": {".rs"},
     "crates/luma-installer/src/bin": {".rs"},
@@ -382,12 +396,14 @@ def main():
     files = {path.removeprefix(f"{name}/"): data for path, data in source}
     for required in ("Cargo.lock", *notices.FIRST_PARTY.values(), "LICENSE",
                      "README.md", "src/main.rs", *VISUAL_SOURCES, "crates/luma-core/src/lib.rs",
+                     "crates/luma-codec/src/lib.rs", "crates/luma-codec/src/bin/luma-probe.rs",
                      "crates/luma-core/src/qm_catalog.rs", notices.QM_NOTICE, "tools/notices.py",
-                     "tools/package.py", notices.MPL_NOTICE, *QQ_SOURCES,
+                     "tools/package.py", notices.MPL_NOTICE, notices.AC4_NOTICE, *QQ_SOURCES,
                      *INSTALLER_SOURCES,
                      "docs/qqmusic.md", "docs/qq-access.md", "docs/catalog.md",
                      "docs/verification-05.md", "docs/verification-06.md", "docs/verification-07.md",
-                     "docs/verification-08.md", "docs/verification-09.md", "docs/verification-10.md", "docs/verification-11.md", "build.rs", "DESIGN.md", "resources/luma.ico",
+                     "docs/verification-08.md", "docs/verification-09.md", "docs/verification-10.md", "docs/verification-11.md",
+                     "docs/verification-12.md", "build.rs", "DESIGN.md", "resources/luma.ico",
                      "vendor/miuix/Cargo.toml", "vendor/miuix/src/lib.rs",
                      *(f"vendor/miuix/{filename}" for filename in notices.MIUIX_NOTICES)):
         if not files.get(required):

@@ -20,10 +20,14 @@ APP = "luma-music"
 FIRST_PARTY = {
     APP: "Cargo.toml",
     "luma-core": "crates/luma-core/Cargo.toml",
+    "luma-codec": "crates/luma-codec/Cargo.toml",
 }
 LOCAL_MANIFESTS = {**FIRST_PARTY, "miuix": "vendor/miuix/Cargo.toml"}
 MIUIX_NOTICES = ("LICENSE", "NOTICE", "licenses/Apache-2.0.txt")
 MPL_NOTICE = "tools/licenses/MPL-2.0.txt"
+AC4_NOTICE = "crates/luma-codec/LICENSE-oxideav-ac4.txt"
+# Upstream oxideav-ac4 0.0.11 LICENSE, normalized to UTF-8 with LF.
+AC4_LICENSE_SHA256 = "4ecae6b086e0d2663c8629e7d3d7ab7d8b39958e8853f9e1371159499a0c3bf2"
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 QM_NOTICE = "docs/qm-api-notices.md"
 QM_CRATE = "qqmusic-api"
@@ -209,12 +213,15 @@ SHARED = {
 
 
 def generate(*, qm_notice=None, source_files=None):
-    # The catalog models were adapted in-tree, so Cargo cannot list them.
-    # Release packaging supplies the exact notice from the source archive.
+    # In-tree adaptations are not separate Cargo dependencies. Release
+    # packaging supplies the exact notices from the source archive.
     if qm_notice is None:
         qm_notice = read_text(ROOT / QM_NOTICE, source_files)
     if "YAQMC/qm-api-rs" not in qm_notice or QM_LICENSE not in qm_notice:
         raise ValueError(f"Missing qm-api-rs origin or license in {QM_NOTICE}")
+    ac4_license = read_text(ROOT / AC4_NOTICE, source_files)
+    if sha256((ac4_license + "\n").encode("utf-8")).hexdigest() != AC4_LICENSE_SHA256:
+        raise ValueError(f"Unexpected oxideav-ac4 license in {AC4_NOTICE}")
     app, packages = dependencies()
     texts = {}
     entries = []
@@ -258,6 +265,24 @@ def generate(*, qm_notice=None, source_files=None):
         "",
         f"Adapted source | {QM_NOTICE}",
         qm_notice,
+        "",
+        "Adapted source | oxideav-ac4 0.0.11 | MIT",
+        "https://github.com/OxideAV/oxideav-ac4",
+        "luma-codec uses ASF Huffman, scale-factor band and noise tables,",
+        "QMF coefficients and A-SPX material adapted from this project.",
+        ac4_license,
+        "",
+        "AC-4 | ETSI TS 103 190-1 V1.4.1 and TS 103 190-2 V1.3.1",
+        "Additional scale-factor bands, coupling parameters and channel",
+        "matrices follow the specification. A-CPL Huffman codewords use",
+        "the normative electronic attachment ts_10319001v010401p0.zip.",
+        "https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/",
+        "",
+        "DTS Core and DTS-HD | ETSI TS 102 114 V1.6.1",
+        "Huffman and synthesis tables follow Annex D, with the D65 and",
+        "D129 symbols cross-checked against V1.2.1. The ADPCM and HF VQ",
+        "entries were measured from synthetic test signals using FFmpeg",
+        "dca as a local reference. No FFmpeg code is bundled here.",
         "",
         "Cargo packages",
         "License declarations are reproduced from Cargo metadata.",

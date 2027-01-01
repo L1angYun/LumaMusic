@@ -49,9 +49,8 @@ fn track(base: &Path, line: &str) -> Option<PathBuf> {
     }
     match ext(path).as_str() {
         "mp3" | "flac" | "wav" | "ogg" | "opus" | "aac" | "m4a" | "alac" | "aif" | "aiff"
-        | "wma" | "ape" | "wv" | "mpc" | "oga" | "m4b" | "dsf" | "dff" | "caf" | "mka" => {
-            Some(base.join(path))
-        }
+        | "wma" | "ape" | "wv" | "mpc" | "oga" | "m4b" | "dsf" | "dff" | "caf" | "mka" | "dts"
+        | "mp4" => Some(base.join(path)),
         _ => None,
     }
 }
@@ -102,6 +101,8 @@ mod tests {
     fn entries() {
         let base = Path::new("music");
         assert_eq!(track(base, " a.FLAC "), Some(base.join("a.FLAC")));
+        assert_eq!(track(base, "a.DTS"), Some(base.join("a.DTS")));
+        assert_eq!(track(base, "b.mp4"), Some(base.join("b.mp4")));
         for s in [
             "#EXTM3U",
             "https://x/a.mp3",

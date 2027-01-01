@@ -5,7 +5,7 @@
 //! helpers are still used by the recommendation, ranking and public-list
 //! views, so they remain here without the old home feed.
 use super::{Action, song_menu};
-use crate::{design::*, library::QqSong, qq_discovery::Collection};
+use crate::{design::*, library::QqSong, qq_discovery::Collection, qq_feed::Albums};
 use egui::*;
 
 fn plays(n: u64) -> String {
@@ -152,9 +152,15 @@ pub(super) fn new_song(
     index: usize,
     songs: &[QqSong],
     now: Option<song_menu::Current>,
-    cover: Option<TextureId>,
+    albums: &mut Albums,
 ) -> Option<Action> {
+    // The caller has already reserved the row. A clipped row must not occupy
+    // a slot in the bounded album queue ahead of the on-screen recordings.
+    if !super::row_visible(ui, r) {
+        return None;
+    }
     let song = &songs[index];
+    let cover = albums.show(ui.ctx(), &song.album_mid);
     ui.push_id(("qq-song-row", index), |ui| {
         let metrics = RowMetrics::new(r, r.height() < 52., RowTrailing::MenuOnly);
         if let Some(action) = song_menu::show_at(
@@ -338,6 +344,7 @@ mod tests {
             vec![Event::PointerMoved(pos), button(true), button(false)]
         });
         let mut result = None;
+        let mut albums = Albums::default();
         let area = rect(0., 0., 658., 200.);
         let out = ctx.run(
             RawInput {
@@ -349,7 +356,7 @@ mod tests {
                 CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
                     for (index, _) in songs.iter().enumerate().take(3) {
                         let row = rect(0., index as f32 * 60., area.width(), 56.);
-                        if let Some(action) = new_song(ui, row, index, songs, None, None) {
+                        if let Some(action) = new_song(ui, row, index, songs, None, &mut albums) {
                             result = Some(action);
                         }
                     }

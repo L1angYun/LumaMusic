@@ -124,9 +124,12 @@ fn filename(ft: &NativeFileType, media_mid: &str) -> String {
 }
 
 /// `vs` slot index for qualities that carry a dedicated media mid.
+///
+/// `vs[9]` is the vocal-only / accompaniment track (`SpecialSongFileType::Accom`,
+/// which reuses the `O801` prefix of `Ogg640`). It is never the release media
+/// mid, so `Ogg640` must keep resolving through `file.media_mid`.
 fn media_slot(code: u16) -> usize {
     match code {
-        640 => 9,
         5500 => 3,
         5200 => 24,
         3000 => 30,
@@ -174,7 +177,6 @@ fn song_quality_code(quality: SongQuality) -> Option<u16> {
 }
 
 const VS_CODES: &[(usize, u16)] = &[
-    (9, 640),
     (3, 5500),
     (24, 5200),
     (29, 4500),
@@ -246,7 +248,7 @@ fn tier_codes(tier: Quality) -> &'static [u16] {
 fn compatibility(code: u16) -> Option<&'static [u16]> {
     match code {
         5200 | 5300 => Some(&[5000, 5500, 4500, 700]),
-        4000 | 4100 | 4200 | 4300 => Some(&[5500, 4500, 700]),
+        4100 | 4200 | 4300 => Some(&[5500, 4500, 700]),
         _ => None,
     }
 }
@@ -695,9 +697,13 @@ mod tests {
         assert_eq!(codes, vec![5500, 700, 128]);
         let codes = candidate_codes(Quality::Master, &[700, 128]);
         assert_eq!(codes, vec![700, 128]);
-        // Dolby prefers decodable lossless before the Atmos files.
+        // AC-4 stereo is playable directly. Other Dolby tiers keep the fallback.
         let codes = candidate_codes(Quality::Dolby, &[4000, 5500, 4500, 700]);
-        assert_eq!(&codes[..4], &[5500, 4500, 700, 4000]);
+        assert_eq!(codes, [4000, 700]);
+        for code in [4100, 4200, 4300] {
+            let codes = candidate_codes(Quality::Dolby, &[code, 5500, 4500, 700]);
+            assert_eq!(codes, [5500, 4500, 700, code]);
+        }
         // High keeps MP3/AAC ladder order, without inventing absent tiers.
         let codes = candidate_codes(Quality::High, &[320, 128, 96]);
         assert_eq!(codes, vec![320, 128, 96]);
@@ -717,6 +723,33 @@ mod tests {
         assert!(variants(320)[0].is_encrypted() == false);
         assert!(variants(700)[0].is_encrypted());
         assert!(spec(9999).is_none());
+    }
+
+    #[test]
+    fn ogg640_uses_the_release_media_mid_instead_of_the_vocal_track() {
+        // `vs[9]` is the vocal-only / accompaniment O801 track; treating it as
+        // OGG 640's media mid made fallback playback play only the vocals.
+        let mut vs = vec![String::new(); 36];
+        vs[9] = "000kTAKD4YVBzO".into();
+        let song: Song = serde_json::from_value(serde_json::json!({
+            "mid": "000hOggT4BFKgZ",
+            "file": { "media_mid": "000hOggT4BFKgZ" },
+            "vs": vs,
+        }))
+        .expect("song");
+        assert_eq!(media_slot(640), 0);
+        assert_eq!(media_mid(&song, "000hOggT4BFKgZ", 640), "000hOggT4BFKgZ");
+        // A vocal track alone must not advertise a 640 kbps release stream.
+        assert!(!merge_available([], &vs, 0, &[]).contains(&640));
+        assert!(merge_available([SongQuality::Ogg640], &vs, 0, &[]).contains(&640));
+
+        // Without a release media mid the song mid is the safe fallback.
+        let bare: Song = serde_json::from_value(serde_json::json!({
+            "mid": "000hOggT4BFKgZ",
+            "vs": vs,
+        }))
+        .expect("bare song");
+        assert_eq!(media_mid(&bare, "000hOggT4BFKgZ", 640), "000hOggT4BFKgZ");
     }
 
     #[test]
@@ -768,6 +801,31 @@ mod tests {
         let codes = merge_available([SongQuality::Flac], &[], 0, &[0; 16]);
         assert!(!codes.contains(&3000));
         assert!(!Quality::available_from_codes(&codes).contains(&Quality::Dts));
+    }
+
+    #[test]
+    fn dtsx_selects_its_own_media_mid_even_with_other_spatial_tiers() {
+        let mut vs = vec![String::new(); 36];
+        vs[9] = "vocal".into();
+        vs[30] = "dts".into();
+        vs[35] = "dolby".into();
+        let song: Song = serde_json::from_value(serde_json::json!({
+            "mid": "song",
+            "file": { "media_mid": "release" },
+            "vs": vs,
+        }))
+        .unwrap();
+        let codes = merge_available(
+            [SongQuality::Master, SongQuality::Atmos2, SongQuality::Flac],
+            &song.vs,
+            0,
+            &[],
+        );
+        assert_eq!(compatibility(3000), None);
+        assert_eq!(candidate_codes(Quality::Dts, &codes), [3000]);
+        assert_eq!(media_mid(&song, "song", 3000), "dts");
+        assert_eq!(media_mid(&song, "song", 4000), "dolby");
+        assert_eq!(media_mid(&song, "song", 640), "release");
     }
 
     #[test]

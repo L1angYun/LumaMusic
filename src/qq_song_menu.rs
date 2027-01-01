@@ -16,21 +16,56 @@ impl Current {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Item<'a> {
     Song(&'a QqSong),
     Search(&'a Hit),
 }
-impl Item<'_> {
+/// Shared row labels borrow the underlying result or saved song. Only an
+/// actual command (e.g. a lyrics lookup) needs to own a snapshot.
+pub(super) struct Fields<'a> {
+    pub mid: &'a str,
+    pub title: &'a str,
+    pub artist: &'a str,
+    pub album: &'a str,
+    pub album_mid: &'a str,
+}
+impl<'a> Item<'a> {
     fn song(&self) -> QqSong {
         match self {
             Self::Song(song) => (*song).clone(),
             Self::Search(hit) => search_song(hit),
         }
     }
-    fn fields(&self) -> (&str, &str, &str, &str) {
+    pub(super) fn fields(self) -> Fields<'a> {
         match self {
-            Self::Song(s) => (&s.mid, &s.artist, &s.album, &s.album_mid),
-            Self::Search(s) => (&s.mid, &s.artist, &s.album, &s.album_mid),
+            Self::Song(s) => Fields {
+                mid: &s.mid,
+                title: &s.title,
+                artist: &s.artist,
+                album: &s.album,
+                album_mid: &s.album_mid,
+            },
+            Self::Search(s) => Fields {
+                mid: &s.mid,
+                title: &s.title,
+                artist: &s.artist,
+                album: &s.album,
+                album_mid: &s.album_mid,
+            },
+        }
+    }
+    pub(super) fn lyrics_hit(self) -> Hit {
+        match self {
+            Self::Search(hit) => hit.clone(),
+            Self::Song(s) => Hit {
+                numeric_id: None,
+                mid: s.mid.clone(),
+                title: s.title.clone(),
+                artist: s.artist.clone(),
+                album: s.album.clone(),
+                album_mid: s.album_mid.clone(),
+            },
         }
     }
 }
@@ -46,7 +81,13 @@ pub(super) fn show_at(
     item: Item<'_>,
     menu_x: f32,
 ) -> Option<Action> {
-    let (mid, artist, album, album_mid) = item.fields();
+    let Fields {
+        mid,
+        artist,
+        album,
+        album_mid,
+        ..
+    } = item.fields();
     if mid.is_empty() {
         return None;
     }

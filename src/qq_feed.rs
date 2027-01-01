@@ -345,6 +345,11 @@ pub(crate) struct Albums {
 }
 
 impl Albums {
+    #[cfg(test)]
+    pub(crate) fn queued_albums(&self) -> Vec<AlbumMid> {
+        self.queue.iter().copied().collect()
+    }
+
     pub(crate) fn show(&mut self, ctx: &Context, album_mid: &str) -> Option<TextureId> {
         let frame = ctx.cumulative_frame_nr();
         if self.queued_frame != frame {

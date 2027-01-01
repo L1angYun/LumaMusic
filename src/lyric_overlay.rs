@@ -71,10 +71,18 @@ impl Overlay {
         );
         #[cfg(windows)]
         if let Some(render_state) = frame.wgpu_render_state() {
-            let result =
-                crate::lyric_layer::show(&mut self.layer, ctx, render_state, self.start, |ui| {
+            let hover = self.layer.as_ref().and_then(|layer| layer.hover());
+            let revision = frame_revision(&caption, playing, hover);
+            let result = crate::lyric_layer::show(
+                &mut self.layer,
+                ctx,
+                render_state,
+                self.start,
+                revision,
+                |ui| {
                     paint(ui, &caption, playing);
-                });
+                },
+            );
             match result {
                 Ok(false) => return,
                 Ok(true) => {
@@ -116,6 +124,23 @@ fn initial_position(parent: Rect) -> Pos2 {
         parent.center().x - SIZE.x * 0.5,
         (parent.bottom() - SIZE.y - 116.).max(parent.top()),
     )
+}
+
+/// Everything the desktop caption paints. The layered window only renders
+/// again when this changes, so a paused overlay stops redrawing.
+fn frame_revision(caption: &Caption<'_>, playing: bool, hover: Option<Pos2>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    caption.main.hash(&mut hasher);
+    caption.note.hash(&mut hasher);
+    caption.next.hash(&mut hasher);
+    caption.sung.map(f32::to_bits).hash(&mut hasher);
+    caption.note_sung.map(f32::to_bits).hash(&mut hasher);
+    playing.hash(&mut hasher);
+    hover
+        .map(|at| (at.x.to_bits(), at.y.to_bits()))
+        .hash(&mut hasher);
+    hasher.finish()
 }
 
 fn window(position: Option<Pos2>) -> ViewportBuilder {
@@ -656,5 +681,31 @@ mod tests {
         assert_eq!(progress.fract(), 0.5);
         let (end, progress) = excerpt(&text, 1500.);
         assert_eq!(end.chars().count() as f32, progress);
+    }
+
+    #[test]
+    fn desktop_frames_only_change_with_their_caption_or_pointer() {
+        let caption = Caption {
+            main: "甲A",
+            note: "译文",
+            next: "乙",
+            sung: Some(0.5),
+            note_sung: Some(0.25),
+        };
+        let pointer = Some(pos2(10., 20.));
+        let still = frame_revision(&caption, true, pointer);
+        assert_eq!(still, frame_revision(&caption, true, pointer));
+        assert_ne!(still, frame_revision(&caption, true, Some(pos2(11., 20.))));
+        assert_ne!(still, frame_revision(&caption, false, pointer));
+        let next_sweep = Caption {
+            sung: Some(0.6),
+            ..caption
+        };
+        assert_ne!(still, frame_revision(&next_sweep, true, pointer));
+        let next_line = Caption {
+            next: "丙",
+            ..caption
+        };
+        assert_ne!(still, frame_revision(&next_line, true, pointer));
     }
 }

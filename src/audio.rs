@@ -1,17 +1,19 @@
 //! Local and progressive playback. Workers own all I/O, seeking, decoding and FFT.
 //! The audio callback only consumes buffered PCM and publishes mono samples.
 use crate::progressive::Reader;
+use luma_codec::{CodecError, DecodeConfig, PcmStream};
 use rodio::{
     Decoder, OutputStream, OutputStreamBuilder, Source,
     cpal::{
         self,
         traits::{DeviceTrait, HostTrait},
     },
+    source::SeekError,
 };
 use rustfft::{Fft, FftPlanner, num_complex::Complex32};
 use std::{
     fs::File,
-    io::Seek,
+    io::{Read, Seek},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock,
@@ -818,44 +820,205 @@ fn worker(rx: Receiver<Command>, routing: Arc<Routing>) {
     }
 }
 
-fn open_file(path: &Path) -> Result<Decoder<File>, String> {
-    let file = File::open(path).map_err(|e| format!("无法打开音乐文件 ({e})"))?;
-    let len = file
-        .metadata()
-        .map_err(|e| format!("无法读取文件长度 ({e})"))?
-        .len();
+struct LumaRodioSource<R: Read + Seek>(PcmStream<R>);
+
+impl<R: Read + Seek> Iterator for LumaRodioSource<R> {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        self.0.next()
+    }
+}
+
+impl<R: Read + Seek> Source for LumaRodioSource<R> {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+
+    fn channels(&self) -> u16 {
+        self.0.info().output_channels
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.0.info().sample_rate
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.0.total_duration()
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+        self.0
+            .try_seek(pos)
+            .map_err(|err| SeekError::Other(Box::new(err)))
+    }
+}
+
+enum MediaDecoder<R: Read + Seek> {
+    Rodio(Decoder<R>),
+    Luma(LumaRodioSource<R>),
+}
+
+impl<R: Read + Seek> Iterator for MediaDecoder<R> {
+    type Item = f32;
+
+    #[inline]
+    fn next(&mut self) -> Option<f32> {
+        match self {
+            Self::Rodio(d) => d.next(),
+            Self::Luma(d) => d.next(),
+        }
+    }
+}
+
+impl<R: Read + Seek> Source for MediaDecoder<R> {
+    fn current_span_len(&self) -> Option<usize> {
+        match self {
+            Self::Rodio(d) => d.current_span_len(),
+            Self::Luma(d) => d.current_span_len(),
+        }
+    }
+
+    fn channels(&self) -> u16 {
+        match self {
+            Self::Rodio(d) => d.channels(),
+            Self::Luma(d) => d.channels(),
+        }
+    }
+
+    fn sample_rate(&self) -> u32 {
+        match self {
+            Self::Rodio(d) => d.sample_rate(),
+            Self::Luma(d) => d.sample_rate(),
+        }
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        match self {
+            Self::Rodio(d) => d.total_duration(),
+            Self::Luma(d) => d.total_duration(),
+        }
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+        match self {
+            Self::Rodio(d) => d.try_seek(pos),
+            Self::Luma(d) => d.try_seek(pos),
+        }
+    }
+}
+
+impl<R: Read + Seek> MediaDecoder<R> {
+    // Preserve terminal codec failures across Rodio's infallible Iterator API.
+    fn check_decode(&mut self) -> Result<(), String> {
+        if let Self::Luma(d) = self
+            && let Some(err) = d.0.take_error()
+        {
+            return Err(codec_error(err));
+        }
+        Ok(())
+    }
+}
+
+fn codec_error(err: CodecError) -> String {
+    match err {
+        CodecError::EncryptedStream => "不支持播放受保护的音频".into(),
+        CodecError::NeedMoreData => "音频帧不完整，文件可能已截断".into(),
+        CodecError::ChecksumMismatch => "音频帧 CRC 校验失败，数据可能已损坏".into(),
+        CodecError::InvalidSync => "未找到有效的音频帧同步字".into(),
+        CodecError::UnsupportedFeature(feature) => format!("暂不支持此音频编码或配置 ({feature})"),
+        err => format!("音频解码失败 ({err})"),
+    }
+}
+
+fn open_rodio<R: Read + Seek + Send + Sync + 'static>(
+    input: R,
+    length: Option<u64>,
+    extension: Option<&str>,
+) -> Result<MediaDecoder<R>, rodio::decoder::DecoderError> {
     let mut builder = Decoder::builder()
-        .with_data(file)
-        .with_byte_len(len)
+        .with_data(input)
         .with_gapless(true)
         .with_coarse_seek(false);
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+    if let Some(length) = length {
+        builder = builder.with_byte_len(length);
+    }
+    if let Some(ext) = extension {
         builder = builder.with_hint(ext);
     }
-    builder
-        .build()
-        .map_err(|e| format!("音频格式不受支持或文件已损坏 ({e})"))
+    builder.build().map(MediaDecoder::Rodio)
+}
+
+fn open_file(
+    path: &Path,
+    convert: Option<&AtomicBool>,
+) -> Result<(MediaDecoder<File>, Option<tempfile::TempDir>), String> {
+    let open = |path: &Path| {
+        let file = File::open(path).map_err(|e| format!("无法打开音乐文件 ({e})"))?;
+        let len = file
+            .metadata()
+            .map_err(|e| format!("无法读取文件长度 ({e})"))?
+            .len();
+        Ok::<_, String>((file, len))
+    };
+    let (mut file, mut length) = open(path)?;
+    // File::try_clone shares the position. Always rewind after an unsuccessful
+    // probe, even for formats that have no MP4 extension.
+    let probe = file
+        .try_clone()
+        .map_err(|e| format!("无法读取音乐文件 ({e})"))?;
+    match PcmStream::open(probe, Some(length), DecodeConfig::default()) {
+        Ok(stream) => return Ok((MediaDecoder::Luma(LumaRodioSource(stream)), None)),
+        Err(CodecError::UnsupportedFormat) => file.rewind().map_err(|e| e.to_string())?,
+        Err(err) => return Err(codec_error(err)),
+    }
+
+    // Only ordinary files reach the local AC-3/E-AC-3 compatibility path.
+    // Reopening an already playable source never needs another conversion.
+    let mut extension = path.extension().and_then(|e| e.to_str());
+    let mut temporary = None;
+    if let Some(cancelled) = convert
+        && let Some((dir, wav)) =
+            crate::transcode::prepare_cancellable(path, &crate::library::data_dir(), cancelled)?
+    {
+        (file, length) = open(&wav)?;
+        extension = Some("wav");
+        temporary = Some(dir);
+    }
+    let decoder = open_rodio(file, Some(length), extension)
+        .map_err(|e| format!("音频格式不受支持或文件已损坏 ({e})"))?;
+    Ok((decoder, temporary))
 }
 
 const TRANSFER_ERROR: &str = "音频传输中断，请检查网络后重试";
 
-fn open_stream(reader: &Reader, extension: Option<&str>) -> Result<Decoder<Reader>, String> {
+fn open_stream(reader: &Reader, extension: Option<&str>) -> Result<MediaDecoder<Reader>, String> {
     if extension == Some("nac") {
         return Err("NAC 音频使用 AICodec 编码，当前内置播放器暂不支持解码；可下载后用支持该格式的播放器打开".into());
     }
-    let build = |length: Option<u64>| {
-        let mut builder = Decoder::builder()
-            .with_data(reader.clone())
-            .with_gapless(true)
-            .with_coarse_seek(false);
-        if let Some(length) = length {
-            builder = builder.with_byte_len(length);
+    let mut cursor = reader.clone();
+    cursor.rewind().map_err(|_| TRANSFER_ERROR)?;
+    // Provider extensions are only hints. Probe on a separate cursor so
+    // checking the first WAV data block for DTS never consumes ordinary PCM.
+    let config = DecodeConfig::default();
+    let result = if reader.is_complete() {
+        PcmStream::open(cursor.clone(), reader.len_hint(), config)
+    } else {
+        match PcmStream::open_progressive(cursor.clone(), reader.len_hint(), config) {
+            Err(CodecError::NeedCompleteStream) => {
+                let len = reader.wait_finished().map_err(|_| TRANSFER_ERROR)?;
+                PcmStream::open(cursor.clone(), Some(len), config)
+            }
+            result => result,
         }
-        if let Some(ext) = extension {
-            builder = builder.with_hint(ext);
-        }
-        builder.build()
     };
+    match result {
+        Ok(stream) => return Ok(MediaDecoder::Luma(LumaRodioSource(stream))),
+        Err(CodecError::UnsupportedFormat) => {}
+        Err(_) if reader.error().is_some() => return Err(TRANSFER_ERROR.into()),
+        Err(err) => return Err(codec_error(err)),
+    }
+    let build = |length| open_rodio(cursor.clone(), length, extension);
     // Enabling random access makes Symphonia probe the tail of Ogg/MP4
     // before returning any samples. Only advertise it for a complete source
     // or a PCM container that supports direct offsets without a tail probe.
@@ -873,18 +1036,47 @@ fn open_stream(reader: &Reader, extension: Option<&str>) -> Result<Decoder<Reade
         if reader.error().is_some() {
             TRANSFER_ERROR.into()
         } else if matches!(extension, Some("m4a" | "mp4")) {
-            "音频编码不受支持（DTS:X、AC-4、E-AC-3 等需外置解码），或文件已损坏".into()
+            "当前不支持此 MP4 音频编码，或文件已损坏".into()
         } else {
             "曲库返回的音频已损坏或编码不受支持".into()
         }
     })
 }
 
+/// Validate a completed short response without advancing the playback cursor.
+/// A valid AC-4/DTS stream can use an unsupported presentation. Let the player
+/// report that separately from a corrupt response or an invalid signature.
+pub(crate) fn probe_complete_stream(reader: &Reader, extension: &str) -> bool {
+    use luma_codec::probe::{Header, inspect_reader};
+
+    if !reader.is_complete() {
+        return false;
+    }
+    let mut cursor = reader.clone();
+    match inspect_reader(&mut cursor, reader.len_hint()) {
+        Ok(report)
+            if report.tracks.iter().any(|track| {
+                track
+                    .frames
+                    .iter()
+                    .any(|frame| !matches!(frame.header, Header::Other))
+            }) =>
+        {
+            return true;
+        }
+        Err(CodecError::EncryptedStream) => return false,
+        _ => {}
+    }
+    cursor.rewind().is_ok()
+        && open_rodio(cursor, reader.len_hint(), Some(extension))
+            .is_ok_and(|mut decoder| decoder.next().is_some())
+}
+
 fn prepare_stream(
     track: &Playback,
     reader: &Reader,
     extension: Option<&str>,
-) -> Result<Option<Decoder<Reader>>, String> {
+) -> Result<Option<MediaDecoder<Reader>>, String> {
     let mut decoder = open_stream(reader, extension)?;
     if reached_end(track, decoder.total_duration()) || track.cancelled.load(Acquire) {
         return Ok(None);
@@ -908,6 +1100,7 @@ fn prepare_stream(
                 }
                 let count = remaining.min(4096) as usize;
                 if decoder.nth(count - 1).is_none() {
+                    decoder.check_decode()?;
                     return Err(if reader.error().is_some() {
                         TRANSFER_ERROR.into()
                     } else {
@@ -965,7 +1158,9 @@ fn verify_replacement_core(
     // Rehearse the same 40 ms used to start the rendering engine. A short
     // but valid final packet is acceptable if it contains a complete frame.
     let samples = ((rate / 25) as usize * channels as usize).max(channels as usize);
-    if decoder.by_ref().take(samples).count() < channels as usize || reader.error().is_some() {
+    let decoded = decoder.by_ref().take(samples).count();
+    decoder.check_decode()?;
+    if decoded < channels as usize || reader.error().is_some() {
         return Err("新音质无法在当前位置解码".into());
     }
     Ok(())
@@ -985,7 +1180,7 @@ fn reached_end(track: &Playback, total: Option<Duration>) -> bool {
 fn audio_format(decoder: &impl Source) -> Result<(u32, u16), String> {
     let rate = decoder.sample_rate();
     let channels = decoder.channels();
-    if !(1_000..=768_000).contains(&rate) || !(1..=32).contains(&channels) {
+    if !luma_codec::valid_audio_format(rate, channels) {
         return Err("无效的采样率或声道数".into());
     }
     Ok((rate, channels))
@@ -993,7 +1188,7 @@ fn audio_format(decoder: &impl Source) -> Result<(u32, u16), String> {
 
 struct CachedDecoder {
     session: Arc<AtomicBool>,
-    decoder: Decoder<File>,
+    decoder: MediaDecoder<File>,
     // Fields drop in declaration order. Close the WAV before removing its folder.
     temporary: Option<tempfile::TempDir>,
 }
@@ -1021,19 +1216,14 @@ fn stream_track(
     if !reuse {
         // The previous file can be up to 256 MiB. Free it before creating its successor.
         *cache = None;
-        let temp = crate::transcode::prepare_cancellable(
-            path,
-            &crate::library::data_dir(),
-            &track.source_cancel,
-        )?;
+        let (decoder, temporary) = open_file(path, Some(&track.source_cancel))?;
         if track.source_cancel.load(Acquire) {
             return Ok(());
         }
-        let source = temp.as_ref().map_or(path.as_path(), |(_, p)| p.as_path());
         *cache = Some(CachedDecoder {
             session: track.source_cancel.clone(),
-            decoder: open_file(source)?,
-            temporary: temp.map(|(d, _)| d),
+            decoder,
+            temporary,
         });
     }
     // If a newer seek arrived during conversion, it owns the same prepared source.
@@ -1047,7 +1237,7 @@ fn stream_track(
     }
     if reuse && track.start == 0. && cached.temporary.is_none() {
         // Re-open normal files on rewind, including formats without accurate seeking.
-        *decoder = open_file(path)?;
+        *decoder = open_file(path, None)?.0;
     } else if track.start > 0. || reuse {
         let pos = Duration::try_from_secs_f32(track.start).map_err(|_| "播放位置越界")?;
         decoder
@@ -1057,16 +1247,17 @@ fn stream_track(
     let (rate, channels) = audio_format(decoder)?;
     let pcm = Arc::new(Buffer::new(rate, channels));
     pcm.fill(decoder, 0);
+    decoder.check_decode()?;
     play_buffer(track, device, &pcm, |played| {
         pcm.fill(decoder, played);
-        Ok(())
+        decoder.check_decode()
     })
 }
 
 fn play_progressive<D: OutputDevice>(
     track: &Arc<Playback>,
     device: &mut Option<D>,
-    decoder: &mut Decoder<Reader>,
+    decoder: &mut MediaDecoder<Reader>,
     reader: &Reader,
 ) -> Result<(), String> {
     let (rate, channels) = audio_format(decoder)?;
@@ -1244,7 +1435,7 @@ impl Buffer {
 
     fn fill_stream(
         &self,
-        decoder: &mut impl Iterator<Item = f32>,
+        decoder: &mut MediaDecoder<Reader>,
         limit: u64,
         reader: &Reader,
     ) -> Result<(), String> {
@@ -1253,6 +1444,10 @@ impl Buffer {
             // Publish 10 ms groups before a packet read can block.
             end = limit.min(end + u64::from(self.rate) / 100);
             if self.write_frames(decoder, end) {
+                if reader.error().is_some() {
+                    return Err(TRANSFER_ERROR.into());
+                }
+                decoder.check_decode()?;
                 // Rodio maps both transport errors and EOF to None.
                 // Never advance the queue after a truncated transfer.
                 reader.wait_finished().map_err(|_| TRANSFER_ERROR)?;
@@ -1987,6 +2182,175 @@ mod tests {
     }
 
     #[test]
+    fn dts_core_import_probe_and_progressive_replacement() {
+        // Same synthetic stereo pulse as luma-codec's dts_core_pcm test.
+        // 16 blocks at 48 kHz, 96 bytes including padding, no external media.
+        let mut frame = vec![
+            0x7f, 0xfe, 0x80, 1, 0xfc, 0x3c, 5, 0xf0, 0xb5, 0xe0, 8, 0xb8, 0, 0x12, 0, 4, 0x20, 5,
+            0xb6, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x80, 0x2c, 0, 0x33, 0x40, 0, 0, 0, 0, 0, 0,
+            0, 0xff, 0xff, 0, 0x58, 0, 0x66, 0x80, 0, 0, 0, 0, 0, 0, 1, 0xff, 0xfe,
+        ];
+        frame.resize(96, 0);
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("checks/tmp");
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = tempfile::tempdir_in(root).unwrap();
+        let path = dir.path().join("Artist - Pulse.DTS");
+        std::fs::write(&path, frame.repeat(12)).unwrap();
+        std::fs::write(dir.path().join("bad.dts"), &frame[..95]).unwrap();
+        let tracks = crate::library::scan(vec![dir.path().to_owned()]);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!((&*tracks[0].artist, &*tracks[0].title), ("Artist", "Pulse"));
+        assert_eq!(tracks[0].duration, 0.128);
+        for (data, valid) in [(&frame[..], true), (&frame[..95], false)] {
+            let (mut writer, mut reader) = crate::progressive::channel(None);
+            writer.write_all(data).unwrap();
+            writer.finish().unwrap();
+            reader.seek(std::io::SeekFrom::Start(1)).unwrap();
+            assert_eq!(probe_complete_stream(&reader, "dts"), valid);
+            assert_eq!(reader.stream_position().unwrap(), 1);
+        }
+        assert_core_replacement(&path);
+    }
+
+    #[test]
+    #[ignore = "requires at least 120 ms of raw DTS Core via LUMA_DTS_CORE_INPUT"]
+    fn dts_core_file_and_progressive_replacement() {
+        let path = PathBuf::from(std::env::var_os("LUMA_DTS_CORE_INPUT").unwrap());
+        assert_core_replacement(&path);
+    }
+
+    fn assert_core_replacement(path: &Path) {
+        let bytes = std::fs::read(path).unwrap();
+        let prefix = (bytes.len() / 2).min(256 * 1024);
+        let (mut local, temp) = open_file(path, None).unwrap();
+        assert!(temp.is_none());
+        assert!(
+            matches!(&local, MediaDecoder::Luma(d) if d.0.info().codec == luma_codec::CodecKind::DtsCore)
+        );
+        let (rate, channels) = audio_format(&local).unwrap();
+        assert_eq!(channels, 2);
+        let warmup = (rate / 25 * u32::from(channels)) as usize;
+        let middle = local.total_duration().unwrap() / 2;
+        assert!(middle >= Duration::from_millis(60));
+        for length in [Some(bytes.len() as u64), None] {
+            let (mut writer, reader) = crate::progressive::channel(length);
+            writer.write_all(&bytes[..prefix]).unwrap();
+            verify_replacement_native(&reader, "dts", 0.).unwrap();
+            let mut remote = open_stream(&reader, Some("bin")).unwrap();
+            assert!(matches!(&remote, MediaDecoder::Luma(_)));
+            assert_eq!(audio_format(&remote).unwrap(), (rate, 2));
+            assert_eq!(remote.by_ref().take(warmup).count(), warmup);
+            remote.check_decode().unwrap();
+            assert!(!reader.is_complete());
+            writer.write_all(&bytes[prefix..]).unwrap();
+            writer.finish().unwrap();
+            verify_replacement(&reader, "dts", middle.as_secs_f32()).unwrap();
+            for pos in [middle, Duration::ZERO] {
+                local.try_seek(pos).unwrap();
+                remote.try_seek(pos).unwrap();
+                let expected: Vec<_> = local.by_ref().take(warmup).collect();
+                assert_eq!(expected.len(), warmup);
+                assert_eq!(remote.by_ref().take(warmup).collect::<Vec<_>>(), expected);
+                local.check_decode().unwrap();
+                remote.check_decode().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn complete_probe_recognizes_ac4_and_dts_and_preserves_the_playback_cursor() {
+        // Small DTS-UHD access unit with an 11-byte FTOC, metadata and audio.
+        let frame = [
+            0x40, 0x41, 0x1b, 0xf2, 0x2a, 0x18, 1, 0x20, 8, 0xf0, 0xa0, 0, 0,
+        ];
+        for (bytes, extension, valid) in [
+            (frame.repeat(2), "dts", true),
+            (frame.repeat(2), "bin", true),
+            (frame[..8].to_vec(), "dts", false),
+            (vec![0xac, 0x40, 0, 5, 0x80, 7, 0x60, 0x80, 0], "ac4", true),
+            (vec![0xac, 0x40, 0, 5, 0x80], "ac4", false),
+            (pulse_bytes(), "wav", true),
+            (b"\0\0\0\x10ftypmp42\0\0\0\0".to_vec(), "m4a", false),
+        ] {
+            let (mut writer, mut reader) = crate::progressive::channel(None);
+            writer.write_all(&bytes).unwrap();
+            writer.finish().unwrap();
+            reader.seek(std::io::SeekFrom::Start(1)).unwrap();
+            assert_eq!(probe_complete_stream(&reader, extension), valid);
+            assert_eq!(reader.stream_position().unwrap(), 1);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the local fast-start QQ 4000 MP4 via LUMA_AC4_INPUT"]
+    fn ac4_file_and_progressive_replacement() {
+        assert_progressive_replacement(
+            "LUMA_AC4_INPUT",
+            32 * 1024,
+            205_440,
+            luma_codec::CodecKind::Ac4,
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the local fast-start QQ 3000 MP4 via LUMA_DTS_INPUT"]
+    fn dts_file_and_progressive_replacement() {
+        assert_progressive_replacement(
+            "LUMA_DTS_INPUT",
+            64 * 1024,
+            221_824,
+            luma_codec::CodecKind::DtsUhd,
+        );
+    }
+
+    fn assert_progressive_replacement(
+        variable: &str,
+        prefix: usize,
+        duration_ms: u64,
+        codec: luma_codec::CodecKind,
+    ) {
+        let path = PathBuf::from(std::env::var_os(variable).expect(variable));
+        let bytes = std::fs::read(&path).unwrap();
+        let (mut local, temp) = open_file(&path, None).unwrap();
+        assert!(temp.is_none());
+        assert!(matches!(&local, MediaDecoder::Luma(d) if d.0.info().codec == codec));
+        assert_eq!(audio_format(&local).unwrap(), (48_000, 2));
+        assert_eq!(
+            local.total_duration(),
+            Some(Duration::from_millis(duration_ms))
+        );
+        for length in [Some(bytes.len() as u64), None] {
+            let (mut writer, reader) = crate::progressive::channel(length);
+            writer.write_all(&bytes[..prefix]).unwrap();
+            verify_replacement_native(&reader, "m4a", 0.).unwrap();
+            assert!(!reader.is_complete());
+            let mut remote = open_stream(&reader, Some("bin")).unwrap();
+            assert!(matches!(&remote, MediaDecoder::Luma(d) if d.0.info().codec == codec));
+            assert_eq!(audio_format(&remote).unwrap(), (48_000, 2));
+            let pcm = Buffer::new(48_000, 2);
+            pcm.fill_stream(&mut remote, 1_920, &reader).unwrap();
+            assert_eq!(pcm.written.load(Acquire), 1_920);
+            assert!(!pcm.eof.load(Acquire));
+            writer.write_all(&bytes[prefix..]).unwrap();
+            writer.finish().unwrap();
+            assert!(probe_complete_stream(&reader, "m4a"));
+            verify_replacement(&reader, "m4a", 63.25).unwrap();
+            // The final 10 ms are inside the last packet, including the
+            // delayed output that DTS-UHD must drain on EOF.
+            for (ms, count) in [(63_250, 3840), (duration_ms - 10, 960)] {
+                let pos = Duration::from_millis(ms);
+                local.try_seek(pos).unwrap();
+                remote.try_seek(pos).unwrap();
+                let expected: Vec<_> = local.by_ref().take(3840).collect();
+                assert_eq!(expected.len(), count);
+                assert_eq!(remote.by_ref().take(3840).collect::<Vec<_>>(), expected);
+                local.check_decode().unwrap();
+                remote.check_decode().unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn streaming_output_loss_does_not_cancel_a_blocked_decoder_or_download() {
         let (mut engine, requests) = queued_engine(0.);
         let wav = pulse_bytes();
@@ -2173,7 +2537,13 @@ mod tests {
         let (writer, reader) = crate::progressive::channel(Some(123));
         writer.fail();
         let (track, pcm, mut render) = setup(2);
-        let mut data = [0.25, 0.5, 0.75].into_iter();
+        let mut wav = pulse_bytes();
+        wav[44 + 7997..].copy_from_slice(&[160, 192, 224]);
+        let (mut tx, source) = crate::progressive::channel(None);
+        tx.write_all(&wav).unwrap();
+        tx.finish().unwrap();
+        let mut data = open_stream(&source, Some("wav")).unwrap();
+        assert_eq!(data.by_ref().take(7997).count(), 7997);
         assert_eq!(
             pcm.fill_stream(&mut data, 10, &reader).unwrap_err(),
             TRANSFER_ERROR
@@ -2201,7 +2571,7 @@ mod tests {
         seek.output.paused.store(true, Release);
         let mut cache = Some(CachedDecoder {
             session: seek.source_cancel.clone(),
-            decoder: open_file(&path).unwrap(),
+            decoder: open_file(&path, None).unwrap().0,
             temporary: Some(dir),
         });
         let mut device = None;
@@ -2224,7 +2594,7 @@ mod tests {
     #[test]
     fn wav_seek_reaches_the_correct_pulse_in_both_directions() {
         let (_dir, path) = pulse_file();
-        let mut decoder = open_file(&path).unwrap();
+        let mut decoder = open_file(&path, None).unwrap().0;
         assert_eq!(decoder.total_duration(), Some(Duration::from_secs(1)));
         for (millis, expected) in [(750, 0.5), (250, -0.5)] {
             decoder.try_seek(Duration::from_millis(millis)).unwrap();

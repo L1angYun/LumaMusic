@@ -12,7 +12,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering::Relaxed},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use eframe::egui_wgpu::{self, wgpu};
@@ -436,6 +436,27 @@ impl LyricLayer {
         let engine = Engine::new(state, scale, logical, width, height)?;
         Ok(Self { window, engine })
     }
+
+    /// Last pointer position reported by the layered window, in logical points.
+    pub(crate) fn hover(&self) -> Option<Pos2> {
+        self.window.shared.hover()
+    }
+}
+
+/// The desktop lyrics repaint at their own 30 Hz beat even when the main
+/// window runs at the display refresh rate.
+const FRAME_INTERVAL: Duration = Duration::from_millis(crate::design::OVERLAY_FRAME_MS);
+/// A readback that has not come back after this long means the device is gone.
+const READBACK_TIMEOUT: Duration = Duration::from_secs(1);
+/// Come back soon to collect an in-flight readback without waiting on it.
+const PENDING_POLL: Duration = Duration::from_millis(4);
+
+/// One readback in flight. The map callback resolves on a later device poll;
+/// until then the staging buffer stays mapped and cannot take a new copy.
+struct Pending {
+    rx: std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+    free: Vec<egui::TextureId>,
+    since: Instant,
 }
 
 struct Engine {
@@ -451,6 +472,9 @@ struct Engine {
     logical: Vec2,
     pixels: Vec<u8>,
     started: Instant,
+    pending: Option<Pending>,
+    submitted: Option<Instant>,
+    rendered: Option<u64>,
 }
 
 impl Engine {
@@ -507,13 +531,69 @@ impl Engine {
             logical,
             pixels: vec![0; width as usize * height as usize * 4],
             started: Instant::now(),
+            pending: None,
+            submitted: None,
+            rendered: None,
         })
     }
 
-    fn render(
+    /// Polls the device once without waiting and copies a finished readback
+    /// into the CPU pixels. Returns whether a fresh frame is ready to present.
+    fn collect(&mut self, state: &egui_wgpu::RenderState) -> Result<bool, String> {
+        let Some(pending) = self.pending.as_ref() else {
+            return Ok(false);
+        };
+        let overdue = pending.since.elapsed() >= READBACK_TIMEOUT;
+        state
+            .device
+            .poll(wgpu::PollType::Poll)
+            .map_err(|e| format!("无法轮询桌面歌词渲染: {e:?}"))?;
+        let received = pending.rx.try_recv();
+        let outcome = match received {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) if !overdue => return Ok(false),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.pending = None;
+                self.staging.unmap();
+                return Err("桌面歌词 GPU 读取超时".into());
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.pending = None;
+                return Err("桌面歌词 GPU 回调丢失".to_owned());
+            }
+        };
+        let pending = self.pending.take().expect("pending was checked above");
+        if let Err(e) = outcome {
+            self.staging.unmap();
+            for id in pending.free {
+                self.renderer.free_texture(&id);
+            }
+            return Err(format!("无法读取桌面歌词画面: {e:?}"));
+        }
+        {
+            let data = self.staging.slice(..).get_mapped_range();
+            let row = self.width as usize * 4;
+            let padded = self.padded_row as usize;
+            for y in 0..self.height as usize {
+                let from = y * padded;
+                let to = y * row;
+                self.pixels[to..to + row].copy_from_slice(&data[from..from + row]);
+            }
+        }
+        self.staging.unmap();
+        for id in pending.free {
+            self.renderer.free_texture(&id);
+        }
+        Ok(true)
+    }
+
+    /// Runs egui and the off-screen pass, then submits the readback to the
+    /// device without waiting for it. The next frame presents the pixels.
+    fn submit(
         &mut self,
         state: &egui_wgpu::RenderState,
         hover: Option<Pos2>,
+        revision: u64,
         paint: impl FnOnce(&mut Ui),
     ) -> Result<(), String> {
         let input = RawInput {
@@ -594,46 +674,36 @@ impl Engine {
         );
         commands.push(encoder.finish());
         state.queue.submit(commands);
-
-        let slice = self.staging.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            let _ = tx.send(result);
+        self.staging
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+        self.pending = Some(Pending {
+            rx,
+            free: output.textures_delta.free,
+            since: Instant::now(),
         });
-        state
-            .device
-            .poll(wgpu::PollType::Wait)
-            .map_err(|e| format!("无法等待桌面歌词渲染: {e:?}"))?;
-        rx.recv()
-            .map_err(|_| "桌面歌词 GPU 回调丢失".to_owned())?
-            .map_err(|e| format!("无法读取桌面歌词画面: {e:?}"))?;
-        {
-            let data = self.staging.slice(..).get_mapped_range();
-            let row = self.width as usize * 4;
-            let padded = self.padded_row as usize;
-            for y in 0..self.height as usize {
-                let from = y * padded;
-                let to = y * row;
-                self.pixels[to..to + row].copy_from_slice(&data[from..from + row]);
-            }
-        }
-        self.staging.unmap();
-        for id in &output.textures_delta.free {
-            self.renderer.free_texture(id);
-        }
+        self.submitted = Some(Instant::now());
+        self.rendered = Some(revision);
         Ok(())
     }
 }
 
 /// Draw one desktop-lyrics frame through the layered window.
 ///
-/// `Ok(true)` asks the caller to close the overlay; `Err` means the caller
+/// `revision` identifies what the frame would show (caption, sweep, hover).
+/// A frame is submitted only when that changes and the overlay's 30 Hz beat is
+/// due; its readback is collected on a later pass instead of blocking this
+/// one. `Ok(true)` asks the caller to close the overlay; `Err` means the caller
 /// should drop its `LyricLayer` and can fall back to the old child viewport.
 pub(crate) fn show(
     slot: &mut Option<LyricLayer>,
     main_ctx: &Context,
     state: &egui_wgpu::RenderState,
     start: Option<Pos2>,
+    revision: u64,
     paint: impl FnOnce(&mut Ui),
 ) -> Result<bool, String> {
     let scale = main_ctx.pixels_per_point().max(1.);
@@ -652,13 +722,37 @@ pub(crate) fn show(
     if layer.window.shared.take_close() {
         return Ok(true);
     }
-    let hover = layer.window.shared.hover();
-    layer
+    let layer = layer;
+    if layer.engine.collect(state)? {
+        layer.window.present(&layer.engine.pixels)?;
+        if layer.window.shared.take_close() {
+            return Ok(true);
+        }
+    }
+    if layer.engine.rendered == Some(revision) {
+        if layer.engine.pending.is_some() {
+            // Come back for the in-flight readback without waiting for it.
+            main_ctx.request_repaint_after(PENDING_POLL);
+        }
+        return Ok(false);
+    }
+    let elapsed = layer
         .engine
-        .render(state, hover, paint)
-        .map_err(|e| format!("{e}"))?;
-    let pixels = &layer.engine.pixels;
-    layer.window.present(pixels)?;
+        .submitted
+        .map_or(FRAME_INTERVAL, |at| at.elapsed());
+    if elapsed < FRAME_INTERVAL {
+        main_ctx.request_repaint_after(FRAME_INTERVAL - elapsed);
+        return Ok(false);
+    }
+    if layer.engine.pending.is_some() {
+        // Still mapping the previous frame; collection schedules the next one.
+        main_ctx.request_repaint_after(PENDING_POLL);
+        return Ok(false);
+    }
+    let hover = layer.window.shared.hover();
+    layer.engine.submit(state, hover, revision, paint)?;
+    // Collect the mapped readback on a following pass; do not wait for the GPU.
+    main_ctx.request_repaint_after(PENDING_POLL);
     if layer.window.shared.take_close() {
         return Ok(true);
     }

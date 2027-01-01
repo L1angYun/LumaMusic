@@ -982,9 +982,15 @@ impl QqView {
                     ResultKind::Catalog(cover, matches!(local, LocalMatch::Ambiguous), self.playing)
                 }
             };
-            result_row(ui, row, &hits[i], i, local.index(), kind, || {
-                search_songs(hits)
-            })
+            result_row(
+                ui,
+                row,
+                song_menu::Item::Search(&hits[i]),
+                i,
+                local.index(),
+                kind,
+                || search_songs(hits),
+            )
             .map(|a| a.in_queue(i, self.local.iter().map(LocalMatch::index)))
         });
         if fetch {
@@ -1397,6 +1403,11 @@ fn existing_list(lists: &[QqList], name: &str, hits: &[Hit]) -> Option<usize> {
     })
 }
 
+// Rect::intersects includes a shared edge, even when no pixels can be painted.
+fn row_visible(ui: &Ui, row: Rect) -> bool {
+    ui.is_visible() && row.intersect(ui.clip_rect()).is_positive()
+}
+
 fn rows<T>(
     ui: &mut Ui,
     area: Rect,
@@ -1428,13 +1439,17 @@ fn rows<T>(
             scroll.show_rows(ui, row_height, n + pad, |ui, visible| {
                 for i in visible {
                     let (_, slot) = ui.allocate_space(vec2(ui.available_width(), row_height));
-                    if i >= n {
+                    if i >= n || !row_visible(ui, slot) {
                         continue;
                     }
-                    if let Some(a) = ui
-                        .push_id(("qq-result-row", i), |ui| paint(ui, slot, i))
-                        .inner
-                    {
+                    // allocate_space already advanced by the show_rows stride.
+                    // A push_id scope would add item_spacing a second time.
+                    let mut row_ui = ui.new_child(
+                        UiBuilder::new()
+                            .id_salt(("qq-result-row", i))
+                            .max_rect(slot),
+                    );
+                    if let Some(a) = paint(&mut row_ui, slot, i) {
                         selected = Some(a)
                     }
                 }
@@ -1491,7 +1506,11 @@ enum ResultKind {
 
 // Build a snapshot only for a QQ play click. The original position identifies
 // an occurrence even when another row has the same MID or no MID at all.
-fn online_song(item: &Hit, slot: usize, songs: impl FnOnce() -> Vec<QqSong>) -> Action {
+fn online_song(
+    item: song_menu::Fields<'_>,
+    slot: usize,
+    songs: impl FnOnce() -> Vec<QqSong>,
+) -> Action {
     if item.mid.is_empty() {
         Action::Search(format!("{} {}", item.title, item.artist))
     } else {
@@ -1502,15 +1521,24 @@ fn online_song(item: &Hit, slot: usize, songs: impl FnOnce() -> Vec<QqSong>) -> 
     }
 }
 
+// Match egui's on_hover_text layout while formatting only open tooltips.
+fn hover_text(response: Response, text: impl FnOnce() -> String) -> Response {
+    response.on_hover_ui(|ui| {
+        ui.set_max_width(ui.spacing().tooltip_width);
+        ui.add(Label::new(text()));
+    })
+}
+
 fn result_row(
     ui: &mut Ui,
     r: Rect,
-    item: &Hit,
+    source: song_menu::Item<'_>,
     index: usize,
     local: Option<usize>,
     kind: ResultKind,
     songs: impl FnOnce() -> Vec<QqSong>,
 ) -> Option<Action> {
+    let item = source.fields();
     let song = matches!(kind, ResultKind::Song(_) | ResultKind::Catalog(..));
     let ambiguous = matches!(kind, ResultKind::Catalog(_, true, _));
     let compact = r.width() < 480.;
@@ -1521,17 +1549,12 @@ fn result_row(
     let menu = if let ResultKind::Catalog(_, _, now) = kind
         && !item.mid.is_empty()
     {
-        if let Some(action) = song_menu::show_at(
-            ui,
-            r,
-            index,
-            now.is_some(),
-            song_menu::Item::Search(item),
-            metrics.menu_x,
-        ) {
+        if let Some(action) =
+            song_menu::show_at(ui, r, index, now.is_some(), source, metrics.menu_x)
+        {
             return Some(action);
         }
-        current = now.and_then(|playing| playing.status(&item.mid));
+        current = now.and_then(|playing| playing.status(item.mid));
         true
     } else {
         false
@@ -1604,8 +1627,9 @@ fn result_row(
     } else {
         "查看歌曲列表"
     };
-    let row_hit = hit(ui, content, ("qq-title", index))
-        .on_hover_text(format!("{}\n{}\n{}", item.title, item.artist, row_action));
+    let row_hit = hover_text(hit(ui, content, ("qq-title", index)), || {
+        format!("{}\n{}\n{}", item.title, item.artist, row_action)
+    });
     txt(
         ui,
         pos2(metrics.number_x, y),
@@ -1647,7 +1671,7 @@ fn result_row(
         ui,
         metrics.title_x,
         y - 9.,
-        &item.title,
+        item.title,
         TYPE_ROW,
         WEIGHT_MEDIUM,
         if current.is_some() { ACC } else { FG },
@@ -1677,7 +1701,7 @@ fn result_row(
         } else if item.artist.is_empty() {
             "未知歌手"
         } else {
-            &item.artist
+            item.artist
         },
         TYPE_CAPTION,
         WEIGHT_REGULAR,
@@ -1689,7 +1713,7 @@ fn result_row(
             ui,
             title_end + SPACE_8,
             y,
-            &item.album,
+            item.album,
             TYPE_UI,
             WEIGHT_REGULAR,
             DIM,
@@ -1723,7 +1747,7 @@ fn result_row(
                 .on_hover_text("按 QQ 歌曲标识查逐字歌词或按曲名查 LRC")
         };
         if response.clicked() {
-            return Some(Action::Lyrics(item.clone(), local));
+            return Some(Action::Lyrics(source.lyrics_hit(), local));
         }
     }
     if let Some(i) = local {
@@ -1749,10 +1773,13 @@ fn result_row(
             if hot { ACC } else { DIM },
         );
         if play_hit.clicked() {
-            return Some(Action::Server(item.title.clone(), item.artist.clone()));
+            return Some(Action::Server(
+                item.title.to_owned(),
+                item.artist.to_owned(),
+            ));
         }
     }
-    let copied_id = ui.make_persistent_id(("copied-result", index, &item.mid));
+    let copied_id = ui.make_persistent_id(("copied-result", index, item.mid));
     let external_text = if item.mid.is_empty() {
         "搜索歌曲"
     } else if song {
@@ -1798,17 +1825,17 @@ fn result_row(
     }
     if external_clicked || ((local.is_none() || primary_online) && row_hit.clicked()) {
         if !song && item.mid.is_empty() {
-            return Some(Action::Search(item.title.clone()));
+            return Some(Action::Search(item.title.to_owned()));
         }
         let target = match kind {
-            ResultKind::Singer => Share::Singer(item.mid.clone()),
-            ResultKind::Album(_) => Share::Album(item.mid.clone()),
+            ResultKind::Singer => Share::Singer(item.mid.to_owned()),
+            ResultKind::Album(_) => Share::Album(item.mid.to_owned()),
             ResultKind::Song(_) | ResultKind::Catalog(..) => {
                 return Some(online_song(item, index, songs));
             }
         };
         if row_hit.clicked() {
-            return Some(Action::Browse(target, item.title.clone()));
+            return Some(Action::Browse(target, item.title.to_owned()));
         }
         copy_share(ui, copied_id, &target);
     }
@@ -1917,6 +1944,69 @@ mod tests {
             artist: "甲 / 乙".into(),
             album: "原版".into(),
         }
+    }
+
+    #[test]
+    fn result_rows_move_one_point_across_a_virtual_row_boundary() {
+        let ctx = Context::default();
+        let area = rect(0., 0., 750., 168.);
+        let positions = [54., 55., 56.].map(|offset| {
+            let mut painted = Vec::new();
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(area),
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        let salt = Id::new("scroll-results");
+                        let mut state = scroll_area::State::default();
+                        state.offset.y = offset;
+                        state.store(ctx, ui.id().with(salt).with(salt));
+                        painted.clear();
+                        rows(ui, area, "scroll-results", 1000, false, |_, slot, i| {
+                            painted.push((i, slot.top()));
+                            None::<()>
+                        });
+                    });
+                },
+            );
+            painted
+        });
+        // Row 0 touches the top at 54, row 4 touches the bottom at 56.
+        // Neither should submit any work without visible pixels.
+        assert_eq!(
+            positions,
+            [
+                vec![(1, 2.), (2, 58.), (3, 114.)],
+                vec![(1, 1.), (2, 57.), (3, 113.)],
+                vec![(1, 0.), (2, 56.), (3, 112.)],
+            ]
+        );
+    }
+
+    #[test]
+    fn result_rows_keep_original_indices_when_parent_clips_the_scroll_area() {
+        let ctx = Context::default();
+        let area = rect(0., 0., 750., 640.);
+        let mut painted = Vec::new();
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(area),
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    ui.set_clip_rect(rect(0., 144., 750., 46.));
+                    painted.clear();
+                    rows(ui, area, "clipped-results", 1000, false, |_, _, i| {
+                        painted.push(i);
+                        None::<()>
+                    });
+                });
+            },
+        );
+        assert_eq!(painted, [2, 3]);
     }
 
     #[test]
@@ -2428,10 +2518,15 @@ mod tests {
                 },
                 |ctx| {
                     CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
-                        let action =
-                            result_row(ui, area, &album, 0, None, ResultKind::Album(None), || {
-                                panic!("copy must not build a song queue")
-                            });
+                        let action = result_row(
+                            ui,
+                            area,
+                            song_menu::Item::Search(&album),
+                            0,
+                            None,
+                            ResultKind::Album(None),
+                            || panic!("copy must not build a song queue"),
+                        );
                         assert!(action.is_none());
                     });
                 },

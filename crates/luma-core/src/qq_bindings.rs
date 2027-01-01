@@ -36,7 +36,7 @@ impl ServerBinding {
     pub fn is_display_label(text: &str) -> bool {
         const AUDIO_EXTENSIONS: &[&str] = &[
             "mp1", "mp2", "mp3", "mp4", "flac", "wav", "wave", "m4a", "m4b", "aac", "ogg", "oga",
-            "opus", "aif", "aiff", "aifc", "alac",
+            "opus", "aif", "aiff", "aifc", "alac", "dts",
         ];
         if text.chars().any(|c| {
             c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')

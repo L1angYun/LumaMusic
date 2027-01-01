@@ -112,9 +112,8 @@ pub(super) fn show(
         phone.begin(ui.ctx());
     }
     let loading = phone.pending.is_some();
-    let error = phone.error.clone();
     if phone.data.is_none() {
-        empty(ui, r, loading, error.as_deref(), phone);
+        empty(ui, r, loading, phone);
         return None;
     }
     let mut action = None;
@@ -195,7 +194,7 @@ pub(super) fn show(
     action
 }
 
-fn empty(ui: &mut Ui, r: Rect, loading: bool, error: Option<&str>, phone: &mut Phone) {
+fn empty(ui: &mut Ui, r: Rect, loading: bool, phone: &mut Phone) {
     ui.scope_builder(
         UiBuilder::new()
             .id_salt("qq-phone-page")
@@ -212,7 +211,10 @@ fn empty(ui: &mut Ui, r: Rect, loading: bool, error: Option<&str>, phone: &mut P
                     ui,
                     c - vec2(0., 3.),
                     Align2::CENTER_CENTER,
-                    error.unwrap_or("暂时没有可用的 QQ 音乐推荐"),
+                    phone
+                        .error
+                        .as_deref()
+                        .unwrap_or("暂时没有可用的 QQ 音乐推荐"),
                     TYPE_ROW,
                     WEIGHT_MEDIUM,
                     DIM,
@@ -267,8 +269,7 @@ fn render_modules(
                 let row_h = if compact { 50. } else { 54. };
                 for i in 0..songs.len().min(shown) {
                     let row = band(ui, width, row_h);
-                    let cover = albums.show(ui.ctx(), &songs[i].album_mid);
-                    if let Some(chosen) = home::new_song(ui, row, i, songs, now, cover) {
+                    if let Some(chosen) = home::new_song(ui, row, i, songs, now, albums) {
                         *action = Some(chosen);
                     }
                 }
@@ -338,6 +339,9 @@ fn section_header(
 ) -> bool {
     let h = if compact { 40. } else { 44. };
     let r = band(ui, width, h);
+    if !ui.is_rect_visible(r) {
+        return false;
+    }
     let y = r.top() + 20.;
     let max = r.width() - if play { 112. } else { 0. };
     section_heading(ui, pos2(r.left() + 2., y), title, subtitle, max);
@@ -360,10 +364,11 @@ fn entries_grid(
 ) {
     // The phone feed also carries games and interactive features (type 900).
     // They are not listening entries and must never appear on this page.
-    let entries: Vec<&PhoneEntry> = entries
+    let mut entries = entries
         .iter()
         .filter(|item| matches!(item.kind, 500 | 700))
-        .collect();
+        .enumerate()
+        .peekable();
     let columns = if compact {
         2
     } else if width < 620. {
@@ -374,15 +379,13 @@ fn entries_grid(
     let gap = 8.;
     let w = (width - gap * (columns - 1) as f32) / columns as f32;
     let h = 46.;
-    let mut row_start = 0;
-    while row_start < entries.len() {
+    while entries.peek().is_some() {
         let row = band(ui, width, h);
-        for col in 0..columns {
-            let i = row_start + col;
-            if i >= entries.len() {
-                break;
+        let visible = ui.is_rect_visible(row);
+        for (col, (i, item)) in entries.by_ref().take(columns).enumerate() {
+            if !visible {
+                continue;
             }
-            let item = entries[i];
             let cell = rect(row.left() + col as f32 * (w + gap), row.top(), w, h);
             let resp = hit(ui, cell, ("qq-phone-entry", item.id, i));
             let hovered = resp.hovered() || resp.has_focus();
@@ -442,7 +445,6 @@ fn entries_grid(
                 }
             }
         }
-        row_start += columns;
         ui.add_space(6.);
     }
 }
@@ -648,42 +650,43 @@ fn group_block(
 ) {
     ui.push_id(("qq-group", index), |ui| {
         let head = band(ui, width, 44.);
-        let art = rect(head.left(), head.top() + 2., 38., 38.);
-        home::cover_art(
-            ui,
-            art,
-            group.cover.as_deref().and_then(|url| covers.texture(url)),
-        );
-        label(
-            ui,
-            head.left() + 48.,
-            head.center().y,
-            &group.title,
-            TYPE_ROW,
-            WEIGHT_MEDIUM,
-            FG,
-            (head.width() - 48. - 108.).max(0.),
-        );
-        if let Some(slot) = super::first_playable_slot(&group.songs)
-            && pill(
+        if ui.is_rect_visible(head) {
+            let art = rect(head.left(), head.top() + 2., 38., 38.);
+            home::cover_art(
                 ui,
-                rect(head.right() - 96., head.center().y - 14., 96., 28.),
-                Some(S::PlayFill),
-                "播放全部",
-                false,
-            )
-        {
-            *action = Some(Action::OnlineSong {
-                songs: group.songs.clone(),
-                slot,
-            });
+                art,
+                group.cover.as_deref().and_then(|url| covers.texture(url)),
+            );
+            label(
+                ui,
+                head.left() + 48.,
+                head.center().y,
+                &group.title,
+                TYPE_ROW,
+                WEIGHT_MEDIUM,
+                FG,
+                (head.width() - 48. - 108.).max(0.),
+            );
+            if let Some(slot) = super::first_playable_slot(&group.songs)
+                && pill(
+                    ui,
+                    rect(head.right() - 96., head.center().y - 14., 96., 28.),
+                    Some(S::PlayFill),
+                    "播放全部",
+                    false,
+                )
+            {
+                *action = Some(Action::OnlineSong {
+                    songs: group.songs.clone(),
+                    slot,
+                });
+            }
         }
         let row_h = if compact { 43. } else { 47. };
         let shown = group.songs.len().min(4);
         for i in 0..shown {
             let row = band(ui, width, row_h);
-            let cover = albums.show(ui.ctx(), &group.songs[i].album_mid);
-            if let Some(chosen) = home::new_song(ui, row, i, &group.songs, now, cover) {
+            if let Some(chosen) = home::new_song(ui, row, i, &group.songs, now, albums) {
                 *action = Some(chosen);
             }
         }
@@ -836,6 +839,109 @@ mod tests {
         Phone {
             data: Some(home),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn clipped_feed_keeps_its_height_and_requests_only_on_screen_albums() {
+        use crate::qq_cover::AlbumMid;
+        let mut number = 0;
+        let mut songs = |count| {
+            (0..count)
+                .map(|_| {
+                    let mut row = song(&format!("M{number}"), &format!("Track {number}"), "Album");
+                    row.album_mid = format!("A{number:013}");
+                    number += 1;
+                    row
+                })
+                .collect()
+        };
+        let mut modules: Vec<_> = ["daily", "treasure", "flow", "radar", "similar", "new"]
+            .into_iter()
+            .map(|key| PhoneModule::Songs {
+                key: key.into(),
+                title: key.into(),
+                subtitle: String::new(),
+                songs: songs(if matches!(key, "daily" | "new") { 6 } else { 5 }),
+            })
+            .collect();
+        modules.push(PhoneModule::Groups {
+            title: "Groups".into(),
+            subtitle: String::new(),
+            groups: (0..4)
+                .map(|i| PhoneGroup {
+                    title: format!("Group {i}"),
+                    cover: None,
+                    songs: songs(4),
+                })
+                .collect(),
+        });
+        let data = PhoneHome { modules };
+        let ctx = Context::default();
+        crate::design::setup(&ctx);
+        let mut albums = crate::qq_feed::Albums::default();
+        let mut paint = |width, clip| {
+            let mut bottom = 0.;
+            let out = ctx.run(
+                RawInput {
+                    screen_rect: Some(rect(0., 0., width, 4000.)),
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.;
+                        ui.set_clip_rect(clip);
+                        render_modules(
+                            ui,
+                            width,
+                            &data,
+                            &Covers::default(),
+                            &mut albums,
+                            None,
+                            &mut None,
+                        );
+                        bottom = ui.next_widget_position().y;
+                    });
+                },
+            );
+            let queued = albums.queued_albums();
+            let titles = out
+                .shapes
+                .iter()
+                .filter(|s| match &s.shape {
+                    Shape::Text(t) => t.galley.text().starts_with("Track "),
+                    _ => false,
+                })
+                .count();
+            eprintln!(
+                "feed width={width} bottom={bottom} titles={titles} album_queue={}",
+                queued.len()
+            );
+            (bottom, titles, queued)
+        };
+        let ids = |first| {
+            (first..first + 3)
+                .map(|i| AlbumMid::parse(&format!("A{i:013}")).unwrap())
+                .collect::<Vec<_>>()
+        };
+        for width in [500., 810.] {
+            // The clip cuts through the third row. Scroll to the final group,
+            // where the preceding song modules must not fill the work queue.
+            let (bottom, titles, queued) = paint(width, rect(0., 0., width, 178.));
+            let last = paint(width, rect(0., bottom - 150., width, 150.));
+            assert_eq!(queued, ids(0));
+            assert_eq!(titles, 3);
+            assert_eq!(last, (bottom, 3, ids(45)));
+            // Exactly span three rows, touching their neighbours at both edges.
+            let (top, height) = if width < 520. {
+                (90., 150.)
+            } else {
+                (98., 162.)
+            };
+            assert_eq!(
+                paint(width, rect(0., top, width, height)),
+                (bottom, 3, ids(1))
+            );
         }
     }
 

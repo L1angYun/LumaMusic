@@ -615,22 +615,15 @@ impl Collection {
                 let body = Rect::from_min_max(row.min, pos2(menu.left() - 2., row.bottom()));
                 let server = self.server_row(list, i);
                 let action = binding_menu(ui, row, menu, entry, tracks, i, server);
-                let h = Hit {
-                    album_mid: s.album_mid.clone(),
-                    numeric_id: None,
-                    mid: s.mid.clone(),
-                    title: s.title.clone(),
-                    artist: s.artist.clone(),
-                    album: s.album.clone(),
-                };
-                let cover = albums.show(ui.ctx(), &s.album_mid);
+                let source = song_menu::Item::Song(s);
                 let forward = if let Some(server) = server {
-                    server.show(ui, body, &h, i, &list.songs)
+                    server.show(ui, body, source, i, &list.songs)
                 } else {
+                    let cover = albums.show(ui.ctx(), &s.album_mid);
                     result_row(
                         ui,
                         body,
-                        &h,
+                        source,
                         i,
                         entry.track(),
                         ResultKind::Song(cover),
@@ -684,9 +677,11 @@ fn export_button(ui: &mut Ui, area: Rect, partial: bool) -> bool {
     } else {
         "仅导出歌单中的歌曲信息。"
     };
-    let button = hit(ui, area, "qq-playlist-export").on_hover_text(format!(
-        "{scope}JSON 文件不含音频、账号或本地文件路径。\n换设备后，手动绑定的录音需要重新选择。"
-    ));
+    let button = hover_text(hit(ui, area, "qq-playlist-export"), || {
+        format!(
+            "{scope}JSON 文件不含音频、账号或本地文件路径。\n换设备后，手动绑定的录音需要重新选择。"
+        )
+    });
     let hover = button.hovered() || button.has_focus();
     ui.painter()
         .rect_filled(area, 17., pale(if hover { 43 } else { 23 }));
@@ -742,10 +737,11 @@ impl ServerRow<'_> {
         self,
         ui: &mut Ui,
         r: Rect,
-        item: &Hit,
+        source: song_menu::Item<'_>,
         row: usize,
         songs: &[QqSong],
     ) -> Option<RowAction> {
+        let item = source.fields();
         let y = r.center().y;
         let narrow = r.width() < 700.;
         let compact = r.width() < 480.;
@@ -763,13 +759,10 @@ impl ServerRow<'_> {
                 ui.make_persistent_id(("qq-server-title", row)),
                 Sense::hover(),
             )
-        }
-        .on_hover_text(format!(
-            "{} · {}\n{}",
-            item.title,
-            item.artist,
-            self.reason()
-        ));
+        };
+        let content = hover_text(content, || {
+            format!("{} · {}\n{}", item.title, item.artist, self.reason())
+        });
         let button = hit(ui, play, ("qq-server-play", row)).on_hover_text(if self.online {
             "从这首歌开始播放匹配的本地和服务器版本"
         } else {
@@ -801,7 +794,7 @@ impl ServerRow<'_> {
             ui,
             x,
             y - 11.,
-            &item.title,
+            item.title,
             TYPE_ROW,
             WEIGHT_MEDIUM,
             FG,
@@ -885,7 +878,10 @@ impl ServerRow<'_> {
             );
         }
         if lyrics.clicked() {
-            return Some(RowAction::Forward(Action::Lyrics(item.clone(), None)));
+            return Some(RowAction::Forward(Action::Lyrics(
+                source.lyrics_hit(),
+                None,
+            )));
         }
         let search = item.mid.is_empty();
         let qq = hit(ui, link, ("qq-server-online", row)).on_hover_text(if search {
@@ -934,9 +930,10 @@ fn binding_menu(
 ) -> Option<RowAction> {
     let waiting = server.is_some_and(|s| !s.online);
     let status = if waiting { "待重连" } else { entry.status() };
-    let reason = server.map_or_else(|| entry.reason(tracks), ServerRow::reason);
-    let button = hit(ui, area, ("qq-version", row))
-        .on_hover_text(format!("{status} · {reason}\n点击更正版本"));
+    let reason = || server.map_or_else(|| entry.reason(tracks), ServerRow::reason);
+    let button = hover_text(hit(ui, area, ("qq-version", row)), || {
+        format!("{status} · {}\n点击更正版本", reason())
+    });
     let popup = Popup::menu(&button);
     if ui.rect_contains_pointer(bounds) && ui.input(|i| i.pointer.secondary_clicked()) {
         Popup::open_id(ui.ctx(), popup.get_id());
@@ -983,6 +980,7 @@ fn binding_menu(
                 .font(font(TYPE_ROW, WEIGHT_MEDIUM))
                 .color(FG),
         );
+        let reason = reason();
         let short = if reason.chars().count() > 96 {
             format!("{}…", reason.chars().take(94).collect::<String>())
         } else {
@@ -1306,6 +1304,27 @@ mod tests {
         view.server_ready(&Arc::default());
         view.refresh(&list, &[]);
         assert!(view.queue(None).is_none());
+    }
+
+    #[test]
+    fn server_rows_skip_thumbnail_requests_and_keep_the_original_lyrics_target() {
+        let mut list = QqList::new("混合歌单".into(), vec![song(); 2]);
+        list.songs[0].album_mid = "A0000000000001".into();
+        list.songs[1].album_mid = "A0000000000002".into();
+        assert!(list.set_binding(0, server("a")));
+        let mut view = Collection::default();
+        let mut albums = crate::qq_feed::Albums::default();
+        for row in 0..2 {
+            let action = crate::qqview::tests::click_label("找歌词", row, |ui, area| {
+                view.show(ui, area, &[], std::slice::from_ref(&list), &mut albums)
+            });
+            assert!(matches!(action, Action::Lyrics(hit, None)
+                if hit.album_mid == list.songs[row].album_mid && hit.title == list.songs[row].title));
+            assert_eq!(
+                albums.queued_albums(),
+                [crate::qq_cover::AlbumMid::parse(&list.songs[1].album_mid).unwrap()]
+            );
+        }
     }
 
     #[test]

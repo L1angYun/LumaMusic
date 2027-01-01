@@ -1741,7 +1741,6 @@ mod tests {
         assert!(fx.lift(true, big, 12.));
         assert!(!fx.lift(false, dock, 9.));
         assert_eq!(fx.source, Some((big, 12.)));
-        fx.from_banner = false;
         let mut fx = Reveal::default();
         fx.advance(false, false, 1.);
         assert!(fx.advance(true, false, 0.01) > 0.);

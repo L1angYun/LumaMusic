@@ -451,8 +451,7 @@ fn song_rows(
                     if i >= list.songs.len() {
                         continue;
                     }
-                    let cover = albums.show(ui.ctx(), &list.songs[i].album_mid);
-                    if let Some(action) = home::new_song(ui, row, i, &list.songs, now, cover) {
+                    if let Some(action) = home::new_song(ui, row, i, &list.songs, now, albums) {
                         slot = Some(action);
                     }
                 }

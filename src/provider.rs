@@ -808,12 +808,9 @@ impl Server {
         if let Some(ready) = pending {
             // At EOF probing is safe, including a final MP4 index that needs
             // a seek back to the audio. Keep the playback cursor at byte zero.
-            rodio::Decoder::builder()
-                .with_data(reader.clone())
-                .with_byte_len(reader.ready_bytes())
-                .with_hint(ext)
-                .build()
-                .map_err(|_| UNSUPPORTED)?;
+            if !crate::audio::probe_complete_stream(&reader, ext) {
+                return Err(UNSUPPORTED.into());
+            }
             transfer.check()?;
             ready(reader, ext);
         }
@@ -856,6 +853,13 @@ impl Server {
 }
 
 fn extension(data: &[u8; 16]) -> Option<&'static str> {
+    use luma_codec::dts::sync::{self, DtsSyncKind::*};
+    if matches!(
+        sync::detect(data),
+        Some(Core16Be | Core16Le | Core14Be | Core14Le)
+    ) {
+        return Some(".dts");
+    }
     match (&data[..4], &data[8..12]) {
         (b"RIFF" | b"RF64", b"WAVE") => Some(".wav"),
         (b"FORM", b"AIFF" | b"AIFC") => Some(".aiff"),
@@ -977,6 +981,17 @@ pub(crate) mod tests {
         .unwrap();
         socket.write_all(data).unwrap();
         form
+    }
+
+    #[test]
+    fn raw_dts_core_packings_reach_the_progressive_audio_probe() {
+        let mut header = [0u8; 16];
+        for sync in [0x7ffe_8001u32, 0xfe7f_0180, 0x1fff_e800, 0xff1f_00e8] {
+            header[..4].copy_from_slice(&sync.to_be_bytes());
+            assert_eq!(extension(&header), Some(".dts"));
+        }
+        header[..4].copy_from_slice(&0x41a2_9547u32.to_be_bytes());
+        assert_eq!(extension(&header), None);
     }
 
     #[test]

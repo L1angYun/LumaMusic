@@ -406,8 +406,7 @@ fn short_audio_is_playable_and_invalid_responses_never_reach_the_decoder() {
     }
 }
 
-#[test]
-fn short_m4a_with_a_trailing_index_keeps_the_initial_playback_position() {
+fn trailing_index_aac() -> Vec<u8> {
     // Synthetic silence, generated once to avoid requiring FFmpeg at test time.
     // ffmpeg -f lavfi -i anullsrc=r=44100:cl=mono -frames:a 4 -c:a aac
     //   -fflags +bitexact -flags:a +bitexact -map_metadata -1 -use_editlist 0 -f ipod test.m4a
@@ -431,10 +430,33 @@ fn short_m4a_with_a_trailing_index_keeps_the_initial_playback_position() {
         "1c7362677000000000726f6c6c0000000100000005000000010000003d75647461000000356d657461000000",
         "000000002168646c7200000000000000006d6469726170706c00000000000000000000000008696c7374",
     );
-    let audio: Vec<_> = (0..hex.len())
+    (0..hex.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-        .collect();
+        .collect()
+}
+
+#[test]
+fn trailing_index_waits_for_completion_before_retrying_the_native_probe_and_rodio() {
+    let bytes = trailing_index_aac();
+    let split = bytes.windows(4).position(|kind| kind == b"moov").unwrap() - 4;
+    for len in [None, Some(bytes.len() as u64)] {
+        let (mut writer, reader) = progressive::channel(len);
+        writer.write_all(&bytes[..split]).unwrap();
+        let (notify, waiting) = mpsc::channel();
+        reader.notify_before_wait(notify);
+        let worker =
+            thread::spawn(move || crate::audio::verify_replacement_native(&reader, "m4a", 0.));
+        waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+        writer.write_all(&bytes[split..]).unwrap();
+        writer.finish().unwrap();
+        worker.join().unwrap().unwrap();
+    }
+}
+
+#[test]
+fn short_m4a_with_a_trailing_index_keeps_the_initial_playback_position() {
+    let audio = trailing_index_aac();
     let (server, http) = mock("stream", "200 OK", audio.len() as u64, audio.clone());
     let mut data = Vec::new();
     server

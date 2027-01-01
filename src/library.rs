@@ -23,7 +23,7 @@ use walkdir::WalkDir;
 
 pub const EXTENSIONS: &[&str] = &[
     "mp3", "flac", "wav", "m4a", "aac", "ogg", "oga", "aif", "aiff", "alac", "m4b", "mp1", "mp2",
-    "wave", "aifc", "mp4",
+    "wave", "aifc", "mp4", "dts",
 ];
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -243,7 +243,46 @@ fn read_tags(path: &Path, properties: bool, art: bool) -> Option<TaggedFile> {
 }
 
 fn read_track(path: PathBuf, added: u64) -> Option<Track> {
-    let file = read_tags(&path, true, false)?;
+    let stem = path.file_stem()?.to_str()?.trim();
+    let (artist, title) = stem
+        .split_once(" - ")
+        .filter(|(a, t)| !a.trim().is_empty() && !t.trim().is_empty())
+        .unwrap_or(("未知艺术家", stem));
+    // Lofty has no elementary DTS reader. Some MP4 audio sample entries
+    // are also unknown to it. Require the native decoder to produce PCM
+    // before admitting a tagless track based on its file name.
+    let ext = path.extension()?.to_str()?;
+    let raw_dts = ext.eq_ignore_ascii_case("dts");
+    let file = if raw_dts {
+        None
+    } else {
+        read_tags(&path, true, false)
+    };
+    let Some(file) = file else {
+        if !raw_dts
+            && !["mp4", "m4a", "m4b"]
+                .iter()
+                .any(|s| ext.eq_ignore_ascii_case(s))
+        {
+            return None;
+        }
+        let mut stream = luma_codec::PcmStream::open(
+            File::open(&path).ok()?,
+            None,
+            luma_codec::DecodeConfig::default(),
+        )
+        .ok()?;
+        stream.next()?;
+        return Some(Track {
+            title: title.trim().to_owned(),
+            artist: artist.trim().to_owned(),
+            album: "未知专辑".to_owned(),
+            duration: stream.total_duration()?.as_secs_f32(),
+            added,
+            path,
+            ..Default::default()
+        });
+    };
     if !matches!(
         file.file_type(),
         FileType::Aac
@@ -264,11 +303,6 @@ fn read_track(path: PathBuf, added: u64) -> Option<Track> {
             .map(|value| value.trim_matches([' ', '\0', '\r', '\n', '\t']))
             .find(|value| !value.is_empty())
     };
-    let stem = path.file_stem()?.to_str()?.trim();
-    let (artist, title) = stem
-        .split_once(" - ")
-        .filter(|(a, t)| !a.trim().is_empty() && !t.trim().is_empty())
-        .unwrap_or(("未知艺术家", stem));
     // Vorbis and ID3v2.4 can store separate values for every performer.
     let performers = file
         .primary_tag()
