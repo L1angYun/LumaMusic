@@ -375,6 +375,9 @@ fn account_body(ui: &mut Ui, a: &Account) -> Option<Choice> {
                             if response.hovered() || response.has_focus() {
                                 ui.painter().rect_filled(row, 9., pale(18));
                             }
+                            if response.has_focus() {
+                                focus_ring(ui, row, 9.);
+                            }
                             label(
                                 ui,
                                 row.left() + 8.,
@@ -403,23 +406,55 @@ fn account_body(ui: &mut Ui, a: &Account) -> Option<Choice> {
         } else if button(ui, "我的歌单", false) {
             choice = Some(Choice::Start(Job::Mine));
         }
-        ui.horizontal(|ui| {
-            #[cfg(windows)]
+        let (_, footer) = ui.allocate_space(vec2(w, CONTROL_HEIGHT_COMPACT));
+        #[cfg(windows)]
+        {
+            let keep_w = 186.;
+            let keep_r = rect(footer.left(), footer.top(), keep_w, CONTROL_HEIGHT_COMPACT);
             if a.saved {
-                if ui.button(text("关闭保持登录")).clicked() {
+                if pill_response(ui, keep_r, None, "关闭保持登录", false).clicked() {
                     choice = Some(Choice::Forget);
                 }
-            } else if ui
-                .button(text("在此电脑保持登录"))
+            } else if pill_response(ui, keep_r, None, "在此电脑保持登录", false)
                 .on_hover_text("由当前 Windows 用户保护，下次启动时自动验证")
                 .clicked()
             {
                 choice = Some(Choice::Remember);
             }
-            if ui.button(text("退出登录")).clicked() {
+            let out_r = rect(
+                footer.right() - 104.,
+                footer.top(),
+                104.,
+                CONTROL_HEIGHT_COMPACT,
+            );
+            let out = hit(ui, out_r, "qq-disconnect");
+            let hot = out.hovered() || out.has_focus();
+            ui.painter().rect_filled(
+                out_r,
+                CONTROL_HEIGHT_COMPACT * 0.5,
+                CLOSE_RED.gamma_multiply(if hot { 0.24 } else { 0.14 }),
+            );
+            if out.has_focus() {
+                focus_ring(ui, out_r, CONTROL_HEIGHT_COMPACT * 0.5);
+            }
+            txt(
+                ui,
+                out_r.center(),
+                Align2::CENTER_CENTER,
+                "退出登录",
+                TYPE_UI,
+                WEIGHT_MEDIUM,
+                if hot { WHITE } else { HEART },
+                96.,
+            );
+            if out.clicked() {
                 choice = Some(Choice::Disconnect);
             }
-        });
+        }
+        #[cfg(not(windows))]
+        if pill(ui, footer, None, "退出登录", false) {
+            choice = Some(Choice::Disconnect);
+        }
     } else {
         ui.label(text(
             "扫码后可读取你的歌单和每日推荐。播放音质以账号权益和曲目实际支持为准。",

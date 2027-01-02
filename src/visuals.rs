@@ -324,9 +324,15 @@ fn approach_palette(mut current: Palette, target: Palette, dt: f32) -> Palette {
     current
 }
 
-// Older drivers can still use egui's own shader. Interpolate a small animated
-// mesh in display space to keep the album palette and text contrast intact.
-fn fallback(painter: &Painter, rect: Rect, time: f32, palette: [[f32; 3]; 4], energy: f32) {
+// Older drivers and cold first-frame warmups use a fast palette mesh to keep
+// album mood and text contrast intact without blocking on shader compilation.
+pub(crate) fn fallback(
+    painter: &Painter,
+    rect: Rect,
+    time: f32,
+    palette: [[f32; 3]; 4],
+    energy: f32,
+) {
     let mut mesh = Mesh::default();
     const N: u32 = 16;
     for row in 0..=N {
@@ -351,6 +357,25 @@ fn fallback(painter: &Painter, rect: Rect, time: f32, palette: [[f32; 3]; 4], en
         }
     }
     painter.add(mesh);
+}
+
+/// Instant rounded hero banner painted while the D3D12 hero shader pipeline
+/// warms on a background thread (eliminates the cold first-frame spike).
+pub(crate) fn hero_fallback(painter: &Painter, rect: Rect, palette: [[f32; 3]; 4]) {
+    let c = |p: [f32; 3], lift: f32| {
+        Color32::from_rgb(
+            (18. + p[0] * 255. * lift).clamp(0., 255.) as u8,
+            (21. + p[1] * 255. * lift).clamp(0., 255.) as u8,
+            (28. + p[2] * 255. * lift).clamp(0., 255.) as u8,
+        )
+    };
+    painter.rect(
+        rect,
+        19.,
+        c(palette[0], 0.38),
+        egui::Stroke::new(1_f32, Color32::from_white_alpha(20)),
+        egui::StrokeKind::Inside,
+    );
 }
 
 #[cfg(test)]

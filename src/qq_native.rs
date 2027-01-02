@@ -201,6 +201,25 @@ pub(crate) enum Quality {
     Spatial360,
     Dts,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Membership {
+    Vip,
+    Svip,
+}
+impl Membership {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Vip => "会员",
+            Self::Svip => "超级会员",
+        }
+    }
+    pub(crate) fn badge(self) -> &'static str {
+        match self {
+            Self::Vip => "VIP",
+            Self::Svip => "SVIP",
+        }
+    }
+}
 impl Quality {
     pub(crate) const ALL: [Self; 14] = [
         Self::Auto,
@@ -307,6 +326,24 @@ impl Quality {
             Self::Dts => "DTS",
         }
     }
+    /// QQ Music entitlement that unlocks this tier, if any. The labels come
+    /// from the privilege page: 无损 needs VIP, the spatial/lossless-plus
+    /// tiers need 超级会员.
+    pub(crate) fn membership(self) -> Option<Membership> {
+        match self {
+            Self::Auto | Self::Standard | Self::High => None,
+            Self::Lossless | Self::HiRes => Some(Membership::Vip),
+            Self::Nac
+            | Self::FiveOne
+            | Self::Virtuoso
+            | Self::Galaxy
+            | Self::Master
+            | Self::Dolby
+            | Self::Vinyl
+            | Self::Spatial360
+            | Self::Dts => Some(Membership::Svip),
+        }
+    }
     pub(crate) fn native_supported(self) -> bool {
         self == Self::Auto || !self.formats().is_empty()
     }
@@ -317,7 +354,7 @@ impl Quality {
         match self {
             Self::Auto => true,
             Self::Standard => matches!(code, 24 | 48 | 96 | 128),
-            Self::High => matches!(code, 192 | 320),
+            Self::High => matches!(code, 192 | 320 | 640),
             Self::Nac => matches!(code, 32 | 66 | 160),
             Self::Lossless => code == 700,
             Self::HiRes => code == 2400,
@@ -341,10 +378,10 @@ impl Quality {
         use Format::*;
         match self {
             Self::Auto => &[
-                Flac, Mp3_320, Ogg320, Ogg192, Acc192, Mp3_128, Acc96, Ogg96, Acc48,
+                Flac, Ogg640, Mp3_320, Ogg320, Ogg192, Acc192, Mp3_128, Acc96, Ogg96, Acc48,
             ],
             Self::Standard => &[Mp3_128, Acc96, Ogg96, Acc48],
-            Self::High => &[Mp3_320, Ogg320, Ogg192, Acc192],
+            Self::High => &[Ogg640, Mp3_320, Ogg320, Ogg192, Acc192],
             Self::Lossless => &[Flac],
             _ => &[],
         }
@@ -360,6 +397,7 @@ fn actual(format: Format) -> Option<PlayingQuality> {
     let (tier, codec, containers): (_, _, &'static [&'static str]) = match format {
         Format::Mp3_128 => (Quality::Standard, "MP3 · 128 kbps", &["mp3"]),
         Format::Mp3_320 => (Quality::High, "MP3 · 320 kbps", &["mp3"]),
+        Format::Ogg640 => (Quality::High, "Ogg · 640 kbps", &["ogg"]),
         Format::Ogg320 => (Quality::High, "Ogg · 320 kbps", &["ogg"]),
         Format::Ogg192 => (Quality::High, "Ogg · 192 kbps", &["ogg"]),
         Format::Acc192 => (Quality::High, "AAC · 192 kbps", &["m4a", "aac"]),
@@ -1087,6 +1125,37 @@ mod tests {
     }
 
     #[test]
+    fn memberships_mark_the_entitled_quality_tiers() {
+        for q in Quality::ALL {
+            assert_eq!(
+                q.membership().is_some(),
+                !matches!(q, Quality::Auto | Quality::Standard | Quality::High),
+                "{:?}",
+                q
+            );
+        }
+        assert_eq!(Quality::Lossless.membership(), Some(Membership::Vip));
+        assert_eq!(Quality::HiRes.membership(), Some(Membership::Vip));
+        for q in [
+            Quality::Nac,
+            Quality::FiveOne,
+            Quality::Virtuoso,
+            Quality::Galaxy,
+            Quality::Master,
+            Quality::Dolby,
+            Quality::Vinyl,
+            Quality::Spatial360,
+            Quality::Dts,
+        ] {
+            assert_eq!(q.membership(), Some(Membership::Svip), "{:?}", q);
+        }
+        assert_eq!(Membership::Vip.name(), "会员");
+        assert_eq!(Membership::Svip.name(), "超级会员");
+        assert_eq!(Membership::Vip.badge(), "VIP");
+        assert_eq!(Membership::Svip.badge(), "SVIP");
+    }
+
+    #[test]
     fn legacy_keys_and_upstream_codes_collapse_to_user_facing_tiers() {
         assert_eq!(Quality::from_key(Some("smooth")), Quality::Standard);
         assert_eq!(Quality::from_key(Some("ogg640")), Quality::High);
@@ -1097,6 +1166,10 @@ mod tests {
         assert_eq!(
             Quality::available_from_codes(&[128]),
             vec![Quality::Auto, Quality::Standard]
+        );
+        assert_eq!(
+            Quality::available_from_codes(&[640]),
+            vec![Quality::Auto, Quality::High]
         );
         assert_eq!(
             Quality::available_from_codes(&[4100, 4200, 4300]),

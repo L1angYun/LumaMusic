@@ -1,7 +1,7 @@
 //! Draw directly into egui's render pass, including the live scene thumbnails.
 use std::sync::{
     Arc, Mutex, Once, OnceLock,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use egui::{Painter, Rect, epaint::PaintCallbackInfo};
@@ -28,6 +28,7 @@ struct Programs {
     format: wgpu::TextureFormat,
     variants: [OnceLock<Program>; scenes::HERO + 1],
     requested: AtomicUsize,
+    async_warm: AtomicBool,
 }
 
 struct Program {
@@ -132,6 +133,7 @@ impl DxVisuals {
                 shader,
                 variants: std::array::from_fn(|_| OnceLock::new()),
                 requested: AtomicUsize::new(0),
+                async_warm: AtomicBool::new(false),
             }),
             first: Once::new(),
             gallery: Once::new(),
@@ -156,6 +158,7 @@ impl DxVisuals {
             return;
         }
         self.programs.requested.store(mode, Ordering::Relaxed);
+        self.programs.async_warm.store(true, Ordering::Relaxed);
         let once = if all { &self.gallery } else { &self.first };
         once.call_once(|| {
             let weak = Arc::downgrade(&self.programs);
@@ -163,9 +166,16 @@ impl DxVisuals {
             let worker = std::thread::Builder::new()
                 .name("luma-scenes".into())
                 .spawn(move || {
-                    let initial = std::iter::once(mode);
-                    let previews = 0..if all { scenes::HERO } else { 0 };
-                    for i in initial.chain(previews) {
+                    // Warm the desktop hero first when starting on the library
+                    // so frame 1 never blocks the UI thread on DXC compile.
+                    let initial: Vec<usize> = if all {
+                        std::iter::once(mode).chain(0..scenes::HERO).collect()
+                    } else if mode == scenes::HERO {
+                        vec![scenes::HERO]
+                    } else {
+                        vec![scenes::HERO, mode]
+                    };
+                    for i in initial {
                         let Some(bank) = weak.upgrade() else { return };
                         let requested = bank.requested.load(Ordering::Relaxed);
                         // Honor a click on a loading thumbnail before the next job.
@@ -178,6 +188,7 @@ impl DxVisuals {
                     }
                 });
             if worker.is_err() {
+                self.programs.async_warm.store(false, Ordering::Relaxed);
                 // Still usable on systems where a new thread cannot be created.
                 self.programs.get(mode);
                 if all {
@@ -190,6 +201,18 @@ impl DxVisuals {
     }
 
     pub fn paint(&self, painter: &Painter, rect: Rect, frame: Frame<'_>) {
+        // Never stall the interactive UI thread waiting for D3D12 shader
+        // specialization; show an instant palette fallback until the worker
+        // finishes and triggers a repaint.
+        if self.programs.async_warm.load(Ordering::Relaxed) && !self.programs.ready(frame.mode) {
+            let energy = frame.analysis.map_or(0., |a| a.energy);
+            if frame.mode == scenes::HERO {
+                crate::visuals::hero_fallback(painter, rect, frame.palette);
+            } else {
+                crate::visuals::fallback(painter, rect, frame.time, frame.palette, energy);
+            }
+            return;
+        }
         let Frame {
             mode,
             time,

@@ -86,44 +86,42 @@ spacing:
   2xl: "32px"
   3xl: "48px"
 glass:
-  blur: "20px"
-  edge-width: "118px"
-  edge-power: "2.2"
-  edge-thickness: "170px"
-  ior: "3.2"
+  blur: "18px"
+  edge-width: "20px"
+  edge-power: "3.2"
+  refract: "17.0px"
+  dispersion: "2.0px"
+  saturation: "1.42"
+  brightness: "0.025"
   tint: "{colors.glass-tint}"
-  tint-strength: "0.38"
-  color-mix: "0.75"
-  alpha: "0.94"
-  fallback-fill: "rgba(30, 34, 45, 0.91)"
-  fallback-stroke: "rgba(255, 255, 255, 0.075)"
-  shadow: "0 16px 96px rgba(0, 0, 0, 0.345)"
-  shadow-dispersion: "1.8"
-  density: "0.28"
-  motion-density: "0.17"
-  settle-frames: "2"
-  refresh-interval: "0.12s"
+  tint-strength: "0.43"
+  wide-mix: "0.24"
+  edge-clarity: "0.30"
+  fallback-fill: "rgba(24, 28, 38, 0.91)"
+  fallback-stroke: "rgba(255, 255, 255, 0.086)"
+  shadow: "0 18px 88px rgba(0, 0, 0, 0.46)"
+  shadow-dispersion: "1.75"
+  capture-scale: "0.50"
+  capture-pad: "28px"
   scroll-hold: "0.14s"
   return-hold: "0.45s"
   field: "144px"
   margin: "48px"
   panel:
-    blur: "20px"
-    edge-width: "52px"
-    edge-power: "2.6"
-    edge-thickness: "64px"
-    ior: "2.4"
-    tint-strength: "0.55"
-    color-mix: "0.85"
-    alpha: "1.0"
-    saturation: "1.25"
-    clear-saturation: "2.0"
-    brightness: "0.06"
-    density: "0.3"
-    refresh-interval: "0.25s"
+    blur: "16px"
+    edge-width: "15px"
+    edge-power: "3.4"
+    refract: "11px"
+    dispersion: "0.95px"
+    tint-strength: "0.68"
+    clear-tint-strength: "0.56"
+    saturation: "1.24"
+    clear-saturation: "1.32"
   queue:
-    density: "0.35"
-    refresh-interval: "0.15s"
+    blur: "20px"
+    capture-scale: "0.48"
+    capture-pad: "30px"
+    tint-strength: "0.62"
 background:
   scrim: "rgba(21, 23, 28, 0.84)"
   sidebar-top-opacity: "0.72"
@@ -176,13 +174,13 @@ components:
     rounded: "{rounded.panel}"
     height: "36px"
   queue-panel:
-    backgroundColor: "rgba(27, 31, 41, 0.99)"
+    backgroundColor: "rgba(21, 25, 35, 0.88)"
     textColor: "{colors.starlight}"
     typography: "{typography.body}"
     rounded: "{rounded.panel}"
     padding: "15px"
   dock:
-    backgroundColor: "rgba(30, 34, 45, 0.91)"
+    backgroundColor: "rgba(24, 28, 38, 0.91)"
     textColor: "{colors.starlight}"
     typography: "{typography.body}"
     rounded: "{rounded.dock}"
@@ -382,23 +380,18 @@ Luma Music 是给电脑上听歌的人做的原生桌面播放器：启动后直
 - **2 层 · 玻璃与封面**：底部 dock、队列、搜索框、导航选中、设置分组，以及封面。只有这一层允许出现模糊和明显阴影。
 
 ### 玻璃材质基线
-- **真实背景采样**：dock 从窗口底部 144px（`DOCK_GLASS_FIELD`）、左右各外扩 48px（`DOCK_GLASS_MARGIN`，裁剪到窗口）的录制层采样真实背景（`LayerBackdrop` + `styled_material_with` + `texture_with_at_density`）；录制区自下而上是专辑环境光（`dock_ambient` 网格，按当前封面调色板生成整个底带的柔光，左右一致）→ 页面与侧栏内容。侧栏渐变只画到 `sidebar.height()`（比 dock 顶高 6px），dock 区域整条采样同一环境光，不再出现左半被不透明侧栏压暗、右半透出环境光的分裂。不得用纯色假透明或塑料渐变冒充玻璃。
-- **层次结构自下而上**：背景模糊 → 半透明染色 → 上亮下暗的双边描边 → 近身阴影 → 内容。dock 的 Miuix `GlassEffect` 参数由 `design.rs` 的 `DOCK_GLASS_*` / `DOCK_SHADOW_*` / `GLASS_TINT` token 提供：`blur.small 20`、`edge.width 118`、`edge.pow 2.2`、`edge.thickness 170`、`refract.ior 3.2`、`inner.tint` 为 `glass-tint`、`tint_strength 0.38`、`color_mix 0.75`、`alpha 0.94`；描边用 `EdgeStroke::middle(true)`；胶囊小控件（`glass::capsule`）的描边是 1px 白 alpha 78/255。dock 阴影：黑 alpha 88、偏移 (0, 16)、模糊 96、dispersion 1.8。采样失败时回退填充为 `dock_glass_fill()`（`rgba(30, 34, 45, 232)`）。软件采样静止时以 `DOCK_GLASS_DENSITY 0.28` 栅格化后上传（UI 线程只做捕获，模糊/折射在 miuix `PendingGlass` 工作线程完成，回到 UI 线程才上传），染色大面积混合用 8px 网格 `TintMap` 插值；内容变化帧（滚动、平滑滚动、悬停、窗口缩放、切歌）不再冻结旧截帧，改用 `DOCK_GLASS_MOTION_DENSITY 0.17` 等效密度（每逻辑点纹素，按 `0.17 / ppp` 折算相对缩放；保持 `sigma > 0.5` 的高斯模糊）在 UI 线程逐帧重渲，单帧约 2 ms；录制形状静止达到 `DOCK_GLASS_INTERVAL 0.12s` 且连续 `DOCK_GLASS_SETTLE_FRAMES 2` 帧后，捕获一次全画质并交给工作线程精修，精修落地前保留运动画质纹理，落地后回到命中缓存（约 0.02 ms）。退出沉浸时 `pace_dock_glass` 调 `glass::request_dock_full_refresh` 并进入 `DOCK_GLASS_RETURN_HOLD 0.45s`：返回期间 dock 玻璃冻结在既有纹理（不重渲），让桌面交叉淡出首帧不再支付玻璃渲染；hold 结束后如内容已变则先出一帧运动画质，静止后按 settle 规则精修。面板与队列静态玻璃仍按 `DOCK_GLASS_SCROLL_HOLD 0.14s` / `DOCK_GLASS_RETURN_HOLD 0.45s` 节流。
-- **画布源与全应用真实玻璃（`glass::surface` / `glass::overlay`）**：`desktop()` 开头把「画布」录成 `LayerBackdrop`（有自定义背景时是背景图 + `background_scrim()`，否则是不透明 `BASE` 矩形）并 `publish_canvas`。开启自定义背景（`textured`）时，曲库搜索框、QQ 搜索框、设置分组卡片用 `glass::surface(ui, key, …)` 从画布采样真实 Miuix 软件玻璃：面板参数由 `PANEL_GLASS_*` token 提供（`blur 20`、`edge.width 52`、`edge.pow 2.6`、`edge.thickness 64`、`ior 2.4`、`tint_strength 0.55`、`color_mix 0.85`、`alpha 1.0`、`saturation 1.25`、clear 表面 `2.0`、`brightness 0.06`、`density 0.3`、`interval 0.25s`；clear 表面取 `GLASS_TINT` 并降 tint/alpha）。队列浮层用 `glass::overlay` 同样采画布（`QUEUE_GLASS_DENSITY 0.35` / `QUEUE_GLASS_INTERVAL 0.15s`）——不采页面录制，因为首页 hero 的旋转唱片 mesh 超过缓存预算且逐帧变化、hero 视觉本身是 GPU paint callback，软件栅格无法读取，采样页面会让纹理缓存每 0.12s 失效（每次约 55–65ms）。每个玻璃面按 key 缓存纹理：`now < hold` 或未到 interval 时用 `backdrop_texture` 重绘缓存纹理（`paint_cached`，屏幕空间 UV，要求 rect 未变）；本帧已有别的面渲染过则用旧纹理/轻量 mesh 并 `request_repaint`；缓存 miss 且录制不可采样时退回轻量 mesh。滚动、退出沉浸的 hold 由 `pace_dock_glass` 写入 `glass::set_hold` 共享。未开启自定义背景时（`textured=false`）全部退回原轻量 mesh 外观，保持不变。
-- **轻量前景玻璃（`glass::surface` 退路 / `glass::plane`）**：导航选中、沉浸页按钮、场景选择弹层（这些位置无软件画布可采）以及无自定义背景时的搜索框、设置分组用轻量 mesh：7 层斜面、左上主光 + 右下冷反光、112px 指针光晕，外阴影 `(24 + 12×normal.y)×(0.8 + 0.4×highlight)`。`highlight`（0–1）只影响受光，不改透明度；搜索框 0.28、设置分组 0.24、导航选中 0.28，减少动态时全部为 0。
-- **透明窗口里的浮岛**用 `glass::floating`：不画外阴影，否则圆角外的黑色投影会读成矩形边框。
-- **自定义背景（`BACKGROUND_*` token）**：`settings.background` 指向的本地图片按 cover 居中裁剪铺满窗口（长边上限 2048）。图片之上先盖 `background_scrim()`（`ink` alpha 214，即 84%），再画侧栏渐变（有图时用 `translucent`：`BACKGROUND_SIDEBAR_TOP 0.72` / `BACKGROUND_SIDEBAR_BOTTOM 0.68`）、顶栏与页面；纯白图片经遮罩后 `DIM` 对比度仍约 5.2:1。QQ 页在有背景时不再铺 `BASE` 遮住图片。有背景时 dock 跳过合成的专辑色环境光（由图片本身供光），玻璃仍采样真实录制层。沉浸页保留封面驱动场景，不叠背景图。
-- **玻璃内不得叠不透明灰块。** 面板里的小面板不再单独模糊，只提亮约 5% 并加 1px 细线和上沿高光；选中态用半透明强调色，不用灰色选中块。玻璃叠玻璃时用半透明层（队列 `queue-surface` + `surface` 光），不挖洞、不直接露出最底层。
-- **淡入淡出**：让玻璃元素自己淡；外层保持不透明，祖先的透明度/滤镜会切断背景采样。
-- **采样与生成纹理的 CPU 副本**：软件玻璃栅格只能读 CPU 图像，`miuix` 的生成纹理缓存按条数（1024）与字节（64 MiB）上限驱逐。symbol mask 与 `miuix.glass` 输出在缓存中与各自 `Arc<ColorImage>` 绑定，每次复用/新建都重新登记 CPU 副本（`generated_textures::remember_arc`），避免被挤出后仍存活的 GPU 纹理无法采样。dock 采样或 `texture_with_at_density` 失败时保留上一张折射纹理，50ms 后重试并在内容静止后走 settle 精修恢复全画质，不退回平涂。
-- **退路**：拿不到背景、关闭玻璃、省电、减少动态或截图渲染时，整体换成实色且几何不变：dock 用 `dock-fallback`（圆角 29 + 1px 白 alpha 19 内描边），队列/面板用 `panel`（圆角 18 + 1px 白 alpha 20 内描边），设置分组用 `panel`。
-- **玻璃上的文字**：把标题和正文所在角落的色场压暗，光靠模糊不够；按背景可能出现的最暗和最亮各算一次，取能达到 4.5:1 的最小染色；玻璃内最弱的文字颜色也要达标。正文背后不放点阵、斜纹等重复图案（透过玻璃看到的模糊景物可以）。
+- **原生分辨率 GPU 液态玻璃引擎（`src/glass_gpu.rs` + `src/glass.wgsl` + `src/glass.glsl` + `src/glass.rs`）**：在 Direct3D 12（wgpu）与 OpenGL（glow）后端下，所有玻璃面均以物理像素全分辨率在 GPU 上着色，并直接复用 `miuix::MATERIAL_WGSL` 的连续超椭圆距离场（`miuix_glass_sdf`、1.1× 拐角延伸）、解析梯度（`miuix_glass_gradient`）、边缘坡度（`miuix_edge_slope`）与柔和投影（`miuix_glass_shadow`），不再走旧的低分辨率全屏 CPU 软件模糊或 7 层折线网格。
+- **紧裁切背景捕获 + 多阶段 GPU 模糊**：dock（`DOCK_GLASS_FIELD` 144px / `DOCK_GLASS_MARGIN` 48px）与打开时的队列浮层（`glass::overlay_live`）只捕获表面外扩 28–30px（`*_CAPTURE_PAD`）的紧裁切区域（0.48–0.50 纹素/逻辑点，对 ≥16px 模糊数学无损且单帧栅格化 <0.4ms）；内容静止时命中形状快照直接复用 GPU 纹理（0ms CPU 捕获、0 次空闲重绘），滚动时同步逐帧更新不降画质、不生成工作线程。wgpu 端对捕获纹理执行两级可分离高斯模糊（9-tap 双线性优化）加半分辨率宽幅环境光散射（`wide_tex`），使滚动文字与封面化作丝滑光带而不穿透干扰控件；外沿约 18–20pt 弯月面应用 Snell 折射（IOR 1.50）、微弱色散（1.2–1.6pt）与更清晰的边缘液态反光（`edge_clarity`），配合 1 物理像素左上星光主高光 + 右下冷蓝回光 + 顶部穹顶轻反光 + 指针焦散 + 三角抖动防色带。
+- **自适应对比度染色**：玻璃着色器按折射后局部亮度自动增强深色暗晶染色（`adaptive = tint_strength + 0.28 * smoothstep(0.28, 0.85, luma)`），在暗色列表上保持通透，遇到纯白封面或亮色壁纸时自动加深，确保前景文字与图标稳定 ≥4.5:1。
+- **共享画布源（自定义背景）与无背景暗晶玻璃**：有自定义背景时，`desktop()` 将背景图 + `background_scrim()` 按背景版本号与窗口尺寸在 GPU 缓存一次（`CANVAS_SLOT_KEY`，变更或缩放时才刷新，静止时 0 次重绘与 0ms CPU 开销），设置分组卡片、曲库/QQ 搜索框、分段标签轨道（`glass::segmented_track`）全部零拷贝采样同一份 GPU 模糊画布；未设背景时，所有面板、导航选中、场景选择器、提示条与桌面歌词浮窗走同一 GPU 暗晶超椭圆着色器（含顶部冷光深度渐变、双边 Fresnel 高光与柔和投影）。侧栏背景向下平滑过渡至窗口底部并配 1 物理像素渐隐竖线，彻底消除 dock 上方的矩形断层。
+- **透明窗口浮岛（桌面歌词）**：`src/lyric_layer.rs` 在离屏 wgpu 渲染器内独立注册 `glass_gpu::init_offscreen`，桌面歌词通过 `glass::floating` 获得原生分辨率 GPU 超椭圆液态玻璃并关闭外投影（`shadow: None`），圆角外完全透明无黑边。
+- **0.9.2 缺失纹理恢复与降级退路**：捕获前预扫描形状引用的非图集纹理；若封面尚未登记到 CPU 副本表（`backdrop_images()`），保留上一帧已上传的 GPU 折射纹理并在 50ms 后重试，绝不退回平涂闪烁。关闭玻璃（`--no-glass`）或无头测试时整体切换为实色退路（dock 用 `dock-fallback` 圆角 29 + 1px 白 alpha 22 内描边，队列/面板用 `panel` 圆角 18 + 1px 白 alpha 20 内描边），几何尺寸完全不变。
 
 ### Shadow Vocabulary
 - **封面（首页）**：黑 alpha 105、偏移 y 6、模糊 21、扩散 1，外加 1px 白 alpha 44 描边。
-- **封面（沉浸页）**：多层同心阴影 + 每物理像素 1px 白 alpha 37 描边。
-- **Dock 玻璃**：黑 alpha 88、偏移 y 16、模糊 96、dispersion 1.8（`DOCK_SHADOW_*` token）。
-- **前景玻璃**：`glass::surface` 自带柔影，强度随 `highlight` 与表面法线变化，偏移约 y 6。
+- **封面（沉浸页）**：多层同心阴影（按量化尺寸缓存网格，稳态零重绘）+ 每物理像素 1px 白 alpha 37 描边。
+- **Dock 玻璃**：Miuix 柔影黑 alpha 118、偏移 y 18、模糊 88、dispersion 1.75（`DOCK_SHADOW_*` token）叠加紧贴底沿的接触影。
+- **队列与面板玻璃**：GPU 着色器内按超椭圆 SDF 同步绘制柔和投影与接触影；桌面歌词透明浮窗禁用外影。
 
 ### Named Rules
 **The Glass-is-a-Material Rule.** 玻璃必须同时具备"真实背景采样 + 模糊 + 双边高光 + 描边"；拿不到背景就整体切换为实色退路，不允许同一块界面一半玻璃一半灰板。

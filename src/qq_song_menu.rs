@@ -102,6 +102,9 @@ pub(super) fn show_at(
         if hot {
             ui.painter().circle_filled(area.center(), 15., pale(18));
         }
+        if button.has_focus() {
+            focus_ring_circle(ui, area.center(), 15.);
+        }
         draw(
             ui,
             area.center().x,
@@ -112,22 +115,18 @@ pub(super) fn show_at(
         );
         let mut action = None;
         popup.show(|ui| {
-            ui.set_min_width(168.);
-            ui.spacing_mut().item_spacing.y = 3.;
-            let offer = |ui: &mut Ui, text: &str| {
-                ui.add(
-                    Button::new(RichText::new(text).font(font(14., 1))).min_size(vec2(168., 30.)),
-                )
-                .clicked()
-            };
+            let w = 180.;
+            ui.set_width(w);
+            ui.spacing_mut().item_spacing.y = 2.;
             if has_queue {
-                if offer(ui, "下一首播放") {
+                if menu_item(ui, w, Some(S::PlayFill), "下一首播放", false, false).clicked() {
                     action = Some(Action::AddToQueue {
                         song: item.song(),
                         next: true,
                     });
                 }
-                if offer(ui, "加入播放队列") {
+                if menu_item(ui, w, Some(S::Playlist), "加入播放队列", false, false).clicked()
+                {
                     action = Some(Action::AddToQueue {
                         song: item.song(),
                         next: false,
@@ -135,16 +134,21 @@ pub(super) fn show_at(
                 }
                 ui.separator();
             }
-            if offer(ui, "收藏到本机喜欢") {
+            if menu_item(ui, w, Some(S::Favorites), "收藏到本机喜欢", false, false).clicked()
+            {
                 action = Some(Action::Favorite(item.song()));
             }
-            if !artist.trim().is_empty() && offer(ui, "搜索歌手") {
+            if !artist.trim().is_empty()
+                && menu_item(ui, w, Some(S::Search), "搜索歌手", false, false).clicked()
+            {
                 action = Some(Action::Search(artist.to_string()));
             }
-            if !album_mid.is_empty() && offer(ui, "查看专辑") {
+            if !album_mid.is_empty()
+                && menu_item(ui, w, Some(S::Music), "查看专辑", false, false).clicked()
+            {
                 action = Some(Action::Browse(Share::Album(album_mid.into()), album.into()));
             }
-            if offer(ui, "复制歌曲链接") {
+            if menu_item(ui, w, Some(S::Link), "复制歌曲链接", false, false).clicked() {
                 copy_share(ui, button.id.with("copied"), &Share::Song(mid.into()));
                 ui.close();
             }

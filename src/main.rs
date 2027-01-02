@@ -15,6 +15,7 @@ mod device_test;
 mod dxvisuals;
 mod framecheck;
 mod glass;
+mod glass_gpu;
 mod json_export;
 mod karaoke;
 mod library;

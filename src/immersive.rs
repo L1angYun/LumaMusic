@@ -716,21 +716,57 @@ impl App {
         };
         let lift = amount * reveal;
         if lift > 0. {
-            // Keep a crisp contact shadow near the sleeve. The softer layer
-            // lifts with playback and shrinks with the actual moving cover.
+            // Keep a crisp contact shadow near the sleeve. Cache the two
+            // blurred shadow shapes by quantized geometry so 240Hz steady
+            // immersive playback does zero shadow re-tessellation.
+            #[derive(Clone)]
+            struct ArtShadowCache {
+                key: [i32; 7],
+                shapes: [Shape; 2],
+            }
             let depth = art.width().min(560.) * (0.68 + 0.32 * album.pulse);
-            for (offset, blur, inset, alpha) in
-                [(0.046, 0.139, 0.014, 82.), (0.009, 0.031, 0.002, 44.)]
-            {
-                let inset = depth * inset;
-                let shadow = Shadow {
-                    offset: [0, (depth * offset).round() as i8],
-                    blur: (depth * blur).round() as u8,
-                    spread: 0,
-                    color: Color32::from_black_alpha((alpha * lift).round() as u8),
-                };
-                ui.painter()
-                    .add(shadow.as_shape(art.shrink(inset), (corner - inset).max(0.)));
+            let q = [
+                (art.min.x * 2.).round() as i32,
+                (art.min.y * 2.).round() as i32,
+                (art.max.x * 2.).round() as i32,
+                (art.max.y * 2.).round() as i32,
+                (corner * 2.).round() as i32,
+                (depth * 2.).round() as i32,
+                (lift * 255.).round() as i32,
+            ];
+            let cache_id = Id::new("luma.immersive.art.shadow");
+            let shapes = ui
+                .data(|d| d.get_temp::<ArtShadowCache>(cache_id))
+                .filter(|c| c.key == q)
+                .map(|c| c.shapes)
+                .unwrap_or_else(|| {
+                    let built = [
+                        (0.046_f32, 0.139_f32, 0.014_f32, 82.0_f32),
+                        (0.009, 0.031, 0.002, 44.),
+                    ]
+                    .map(|(offset, blur, inset, alpha)| {
+                        let inset = depth * inset;
+                        let shadow = Shadow {
+                            offset: [0, (depth * offset).round() as i8],
+                            blur: (depth * blur).round() as u8,
+                            spread: 0,
+                            color: Color32::from_black_alpha((alpha * lift).round() as u8),
+                        };
+                        Shape::from(shadow.as_shape(art.shrink(inset), (corner - inset).max(0.)))
+                    });
+                    ui.data_mut(|d| {
+                        d.insert_temp(
+                            cache_id,
+                            ArtShadowCache {
+                                key: q,
+                                shapes: built.clone(),
+                            },
+                        )
+                    });
+                    built
+                });
+            for shape in shapes {
+                ui.painter().add(shape);
             }
         }
         self.artwork(ui, art, corner);
@@ -744,7 +780,11 @@ impl App {
             return;
         }
         if amount == 1. && self.mode == 0 {
-            if hit(ui, art, "album-toggle")
+            let toggle_resp = hit(ui, art, "album-toggle");
+            if toggle_resp.has_focus() {
+                focus_ring(ui, art, corner);
+            }
+            if toggle_resp
                 .on_hover_text(if self.engine.is_playing() {
                     "暂停"
                 } else {
@@ -754,14 +794,15 @@ impl App {
             {
                 self.toggle();
             }
-        } else if amount == 0.
-            && self.mode != 0
-            && hit(ui, art, "scene-cover")
-                .on_hover_text("返回专辑视图")
-                .clicked()
-        {
-            self.mode = 0;
-            self.dirty = true;
+        } else if amount == 0. && self.mode != 0 {
+            let cover_resp = hit(ui, art, "scene-cover");
+            if cover_resp.has_focus() {
+                focus_ring(ui, art, corner);
+            }
+            if cover_resp.on_hover_text("返回专辑视图").clicked() {
+                self.mode = 0;
+                self.dirty = true;
+            }
         }
     }
 
@@ -880,6 +921,9 @@ impl App {
         } else if alpha > 0 {
             ui.painter().rect_filled(r, radius, pale(alpha));
         }
+        if resp.has_focus() {
+            focus_ring(ui, r, radius);
+        }
     }
 
     fn album_actions(&mut self, ui: &mut Ui, x: f32, y: f32, s: f32, favorite: bool) {
@@ -962,6 +1006,9 @@ impl App {
                     24
                 }),
             );
+            if response.has_focus() {
+                focus_ring(ui, b, 5. * s);
+            }
             draw(ui, b.left() + font, y, 1.30 * font, S::SoundWave, pale(211));
             label(
                 ui,
@@ -1234,8 +1281,21 @@ impl App {
                 panel_w,
                 r.height() - inset - 151. * s,
             );
-            ui.painter()
-                .rect_filled(panel, 19., Color32::from_rgba_unmultiplied(22, 23, 32, 235));
+            if self.glass {
+                crate::glass::plane(
+                    ui,
+                    panel,
+                    19.,
+                    Color32::from_rgba_unmultiplied(20, 24, 34, 224),
+                    if self.reduced { 0. } else { 0.42 },
+                );
+            } else {
+                ui.painter().rect_filled(
+                    panel,
+                    19.,
+                    Color32::from_rgba_unmultiplied(22, 23, 32, 235),
+                );
+            }
             self.queue_view(ui, panel.shrink(11.));
         }
     }
@@ -1256,6 +1316,9 @@ fn header_surface(ui: &Ui, resp: &Response, glass: bool, selected: bool) {
     if !glass || alpha > 0 {
         ui.painter()
             .rect_filled(resp.rect, 19., pale(alpha + if glass { 0 } else { 24 }));
+    }
+    if resp.has_focus() {
+        focus_ring(ui, resp.rect, 19.);
     }
 }
 
@@ -1320,6 +1383,9 @@ fn player_rail(
             ui.painter().rect_filled(fill, h * 0.5, color);
         }
     }
+    if resp.has_focus() {
+        focus_ring(ui, track, h * 0.5);
+    }
     Rail {
         update,
         dragging,
@@ -1339,6 +1405,9 @@ fn transport_hit(ui: &mut Ui, c: Pos2, side: f32, key: &str, tip: &str) -> Respo
                 18
             }),
         );
+    }
+    if resp.has_focus() {
+        focus_ring_circle(ui, c, side * 0.5);
     }
     resp.on_hover_text(tip)
 }

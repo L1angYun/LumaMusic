@@ -339,7 +339,14 @@ impl App {
                             }
                             return;
                         }
-                        Err(err) if !quality.native_supported() => {
+                        Err(err)
+                            if !quality.native_supported()
+                                || err == crate::qq_phone_stream::LOGIN_EXPIRED
+                                // The legacy resolver has no membership wording;
+                                // keep the phone resolver's account explanation
+                                // for SQ lossless instead of replacing it.
+                                || (quality == Quality::Lossless && err.contains("会员专享")) =>
+                        {
                             if !child.is_cancelled() {
                                 update(&ctx, &tx1, Update::PhoneAudio(Err(err)));
                             }
@@ -971,8 +978,27 @@ fn quality_body(
                 TYPE_TINY,
                 WEIGHT_REGULAR,
                 if enabled { DIM } else { QUIET },
-                cell_w - 50.,
+                if q.membership().is_some() {
+                    cell_w - 82.
+                } else {
+                    cell_w - 50.
+                },
             );
+            if let Some(membership) = q.membership() {
+                let badge = rect(r.right() - 64., r.top() + 24., 34., 14.);
+                ui.painter()
+                    .rect_filled(badge, 7., if enabled { pale(18) } else { pale(6) });
+                label(
+                    ui,
+                    badge.left() + 4.5,
+                    badge.center().y,
+                    membership.badge(),
+                    9.5,
+                    WEIGHT_BOLD,
+                    if enabled { ACC } else { QUIET },
+                    26.,
+                );
+            }
             let center = pos2(r.right() - 13., r.center().y);
             ui.painter().circle_stroke(
                 center,
@@ -986,6 +1012,19 @@ fn quality_body(
                 action = Some(OptionAction::Tier(q));
             }
         }
+    }
+    if visible.iter().any(|q| q.membership().is_some()) {
+        let (_, row) = ui.allocate_space(vec2(w, 18.));
+        label(
+            ui,
+            x + 4.,
+            row.center().y,
+            "VIP / SVIP 音质需对应 QQ 音乐会员权益",
+            TYPE_TINY,
+            WEIGHT_REGULAR,
+            QUIET,
+            w - 8.,
+        );
     }
     if show_catalog {
         if let Some(context) = d.formats.context() {
@@ -1224,6 +1263,16 @@ mod tests {
         for q in Quality::ALL {
             assert_eq!(pick(&d, q), Some(OptionAction::Tier(q)));
         }
+        let (_, shapes) = frame(&d, vec![]);
+        let texts: Vec<&str> = shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts.iter().filter(|t| **t == "VIP").count(), 2);
+        assert_eq!(texts.iter().filter(|t| **t == "SVIP").count(), 9);
         d.available = vec![Quality::Auto, Quality::Standard];
         assert_eq!(pick(&d, Quality::Lossless), None);
         assert_eq!(

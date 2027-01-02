@@ -201,14 +201,11 @@ fn sort_picker(ui: &mut Ui, r: Rect, sort: &mut u8) {
         Stroke::new(1.5_f32, tint),
     ));
     popup.show(|ui| {
-        ui.set_min_width(130.);
+        ui.set_width(146.);
         ui.spacing_mut().item_spacing.y = 2.;
         for (i, name) in SORT_LABELS.iter().enumerate() {
             let selected = *sort == i as u8;
-            let text = RichText::new(*name)
-                .font(font(TYPE_UI, u8::from(selected)))
-                .color(if selected { ACC } else { FG });
-            if ui.selectable_label(selected, text).clicked() {
+            if menu_item(ui, 146., None, name, selected, false).clicked() {
                 *sort = i as u8;
                 ui.close();
             }

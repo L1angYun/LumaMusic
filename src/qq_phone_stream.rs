@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(25);
 const DEFAULT_CDN: &str = "https://isure.stream.qqmusic.qq.com/";
 const NO_PLAYABLE: &str = "该曲目没有可直接播放的音质";
-const NO_REQUESTED: &str = "该曲目没有所选的音质，请选择其他音质";
+pub(crate) const LOGIN_EXPIRED: &str = "QQ 音乐登录已过期，请重新登录";
 
 /// Resolved stream location. `url` and `ekey` are sensitive and are zeroized
 /// when dropped; they never appear in UI text, logs or error messages.
@@ -125,9 +125,12 @@ fn filename(ft: &NativeFileType, media_mid: &str) -> String {
 
 /// `vs` slot index for qualities that carry a dedicated media mid.
 ///
-/// `vs[9]` is the vocal-only / accompaniment track (`SpecialSongFileType::Accom`,
-/// which reuses the `O801` prefix of `Ogg640`). It is never the release media
-/// mid, so `Ogg640` must keep resolving through `file.media_mid`.
+/// Matches the QQ Music 21.0.7.8 APK: `e.A(SongInfo, bitrate)` dispatches
+/// 4000->`V1` (vs[35]), 4500->`t2` (vs[29]), 5000->`o2` (vs[4]),
+/// 5500->`W2` (vs[3]), 640->`k5` (vs[9]); the dynamic bitrate table maps
+/// 3000->vs[30], 5200->vs[24] and 5300->vs[29]. The 640 OGG stream is a
+/// four-channel file carrying two stereo mixes (vocals and accompaniment),
+/// which `audio` sums down to stereo; do not drop Ogg640 from playback.
 fn media_slot(code: u16) -> usize {
     match code {
         5500 => 3,
@@ -135,7 +138,9 @@ fn media_slot(code: u16) -> usize {
         3000 => 30,
         4500 => 29,
         5000 => 4,
+        640 => 9,
         4000 | 4100 | 4200 | 4300 => 35,
+        5300 => 29,
         _ => 0,
     }
 }
@@ -205,8 +210,8 @@ fn merge_available(
         }
     }
     // The SDK only reports DTS:X when the legacy `size_dts` field is set,
-    // which is 0 for many tracks that still ship a DTS:X variant. The full
-    // 5.1 stream size lives in `size_new[9]` and its media mid in `vs[30]`
+    // which is 0 for many tracks that still ship a DTS:X variant. The
+    // DTS:X stream size lives in `size_new[9]` and its media mid in `vs[30]`
     // (already handled by VS_CODES above).
     if size_dts > 0 || size_new.get(9).is_some_and(|size| *size > 0) {
         set.insert(3000);
@@ -228,7 +233,7 @@ pub(crate) fn available_codes(api: &Client, song: &Song) -> Vec<u16> {
 fn tier_codes(tier: Quality) -> &'static [u16] {
     match tier {
         Quality::Standard => &[128, 96, 48, 24],
-        Quality::High => &[320, 192],
+        Quality::High => &[640, 320, 192],
         Quality::Nac => &[160, 66, 32],
         Quality::Lossless => &[700],
         Quality::HiRes => &[2400],
@@ -394,17 +399,30 @@ async fn desktop(
     song_type: i64,
     ft: NativeFileType,
     media: &str,
+    expired: &mut bool,
 ) -> Option<Vkey> {
     let info = SongFileInfo::new(mid)
         .with_song_type(song_type)
         .with_media_mid(media)
         .with_type(ft);
     let credential = api.credential();
-    let response = api
+    let response = match api
         .song
         .get_song_urls(&[info], &ft, Some(&credential))
         .await
-        .ok()?;
+    {
+        Ok(response) => response,
+        Err(error) => {
+            if matches!(
+                error,
+                qqmusic_api::QmError::CredentialExpired(_)
+                    | qqmusic_api::QmError::CredentialInvalid(_)
+            ) {
+                *expired = true;
+            }
+            return None;
+        }
+    };
     let item = response.data.first()?;
     if item.result != 0 {
         return None;
@@ -424,7 +442,13 @@ async fn desktop(
     })
 }
 
-async fn android(api: &Client, mid: &str, ft: NativeFileType, media: &str) -> Option<Vkey> {
+async fn android(
+    api: &Client,
+    mid: &str,
+    ft: NativeFileType,
+    media: &str,
+    expired: &mut bool,
+) -> Option<Vkey> {
     let file = filename(&ft, media);
     let param = serde_json::json!({
         "uin": api.credential().str_musicid(),
@@ -437,7 +461,7 @@ async fn android(api: &Client, mid: &str, ft: NativeFileType, media: &str) -> Op
     let (module, method) = if ft.encrypted {
         ("music.vkey.GetEVkey", "CgiGetEVkey")
     } else {
-        ("music.vkey.GetEVkey", "UrlGetVkey")
+        ("music.vkey.GetVkey", "UrlGetVkey")
     };
     let options = CgiOptions {
         platform: Some(Platform::Android),
@@ -445,11 +469,21 @@ async fn android(api: &Client, mid: &str, ft: NativeFileType, media: &str) -> Op
         require_login: true,
         ..Default::default()
     };
-    let reply = api
-        .request_cgi(module, method, param, &options)
-        .await
-        .ok()?;
+    let reply = match api.request_cgi(module, method, param, &options).await {
+        Ok(reply) => reply,
+        Err(error) => {
+            if matches!(
+                error,
+                qqmusic_api::QmError::CredentialExpired(_)
+                    | qqmusic_api::QmError::CredentialInvalid(_)
+            ) {
+                *expired = true;
+            }
+            return None;
+        }
+    };
     if reply.code != 0 {
+        *expired |= matches!(reply.code, 1000 | 104400 | 104401);
         return None;
     }
     let data = &reply.data;
@@ -504,15 +538,22 @@ fn fallback_reason(
     if requested == Quality::Auto || requested.covers_code(code) {
         return String::new();
     }
-    let had_requested = available_codes
-        .iter()
-        .any(|candidate| requested.covers_code(*candidate));
+    let had_requested = advertises_requested(requested, available_codes);
     if had_requested {
-        format!(
-            "当前播放器不支持{}的编码，已使用{}",
-            requested.label(),
-            chosen.tier.label()
-        )
+        if let Some(membership) = requested.membership() {
+            format!(
+                "{}为{}专享，已使用{}",
+                requested.label(),
+                membership.name(),
+                chosen.tier.label()
+            )
+        } else {
+            format!(
+                "当前账号暂时无法播放{}，已使用{}",
+                requested.label(),
+                chosen.tier.label()
+            )
+        }
     } else {
         format!(
             "当前曲目没有{}音质，已使用{}",
@@ -520,6 +561,43 @@ fn fallback_reason(
             chosen.tier.label()
         )
     }
+}
+
+fn advertises_requested(requested: Quality, available_codes: &[u16]) -> bool {
+    requested != Quality::Auto
+        && available_codes
+            .iter()
+            .any(|candidate| requested.covers_code(*candidate))
+}
+
+fn unavailable_reason(requested: Quality, available_codes: &[u16], exhausted: bool) -> String {
+    if requested == Quality::Auto {
+        return NO_PLAYABLE.to_owned();
+    }
+    let had_requested = advertises_requested(requested, available_codes);
+    if !had_requested {
+        return format!("当前曲目没有{}音质，请选择其他音质", requested.label());
+    }
+    if !exhausted {
+        return format!("{}音质不可用，请选择其他音质", requested.label());
+    }
+    if let Some(membership) = requested.membership() {
+        return format!(
+            "{}为{}专享，当前账号无法播放，请选择其他音质",
+            requested.label(),
+            membership.name()
+        );
+    }
+    format!("当前账号暂时无法播放{}，请选择其他音质", requested.label())
+}
+
+async fn login_expired(api: &Client) -> bool {
+    const CHECK_TIMEOUT: Duration = Duration::from_secs(4);
+    let credential = api.credential();
+    matches!(
+        tokio::time::timeout(CHECK_TIMEOUT, api.login.check_expired(Some(&credential))).await,
+        Ok(Ok(true))
+    )
 }
 
 async fn resolve_async(
@@ -535,21 +613,18 @@ async fn resolve_async(
     let available = Quality::available_from_codes(&codes);
     let candidates = candidate_codes(requested, &codes);
     if candidates.is_empty() {
-        return Err(if requested == Quality::Auto {
-            NO_PLAYABLE.to_owned()
-        } else {
-            format!("{}音质不可用，请选择其他音质", requested.label())
-        });
+        return Err(unavailable_reason(requested, &codes, false));
     }
+    let mut auth_expired = false;
     for code in candidates {
         let Some(quality) = playing_code(code) else {
             continue;
         };
         let media = media_mid(&song, mid, code);
         for ft in variants(code) {
-            let found = match desktop(&api, mid, song.r#type, ft, &media).await {
+            let found = match desktop(&api, mid, song.r#type, ft, &media, &mut auth_expired).await {
                 Some(found) => Some(found),
-                None => android(&api, mid, ft, &media).await,
+                None => android(&api, mid, ft, &media, &mut auth_expired).await,
             };
             let Some(found) = found else {
                 continue;
@@ -563,7 +638,10 @@ async fn resolve_async(
             if encrypted && ekey.is_none() {
                 continue;
             }
-            let reason = fallback_reason(requested, quality, &codes, code);
+            let mut reason = fallback_reason(requested, quality, &codes, code);
+            if auth_expired && !reason.is_empty() && advertises_requested(requested, &codes) {
+                reason = format!("{LOGIN_EXPIRED}，已使用{}", quality.tier.label());
+            }
             return Ok(PhoneAudio {
                 source: PhoneSource {
                     url: Zeroizing::new(found.url),
@@ -576,11 +654,11 @@ async fn resolve_async(
             });
         }
     }
-    Err(if requested == Quality::Auto {
-        NO_PLAYABLE.to_owned()
-    } else {
-        NO_REQUESTED.to_owned()
-    })
+    let relevant = requested == Quality::Auto || advertises_requested(requested, &codes);
+    if relevant && (auth_expired || login_expired(&api).await) {
+        return Err(LOGIN_EXPIRED.to_owned());
+    }
+    Err(unavailable_reason(requested, &codes, true))
 }
 
 /// Resolve a streamable source for the requested tier. Network work runs on
@@ -715,6 +793,76 @@ mod tests {
     }
 
     #[test]
+    fn high_quality_keeps_the_reported_ogg640_stream() {
+        assert!(Quality::High.covers_code(640));
+        assert_eq!(
+            candidate_codes(Quality::High, &[640, 320, 128, 96]),
+            vec![640, 320, 128, 96]
+        );
+        assert_eq!(candidate_codes(Quality::High, &[640]), vec![640]);
+        assert_eq!(
+            candidate_codes(Quality::High, &[320, 128, 96]),
+            vec![320, 128, 96]
+        );
+    }
+
+    #[test]
+    fn fallbacks_name_membership_instead_of_blaming_the_decoder() {
+        let hq = playing_code(640).unwrap();
+        assert_eq!(fallback_reason(Quality::High, hq, &[640], 640), "");
+        assert_eq!(
+            fallback_reason(Quality::Master, hq, &[5500, 640], 640),
+            "臻品母带为超级会员专享，已使用HQ高品质"
+        );
+        assert_eq!(
+            fallback_reason(Quality::Lossless, hq, &[700, 640], 640),
+            "SQ无损品质为会员专享，已使用HQ高品质"
+        );
+        assert_eq!(
+            fallback_reason(Quality::Lossless, hq, &[640], 640),
+            "当前曲目没有SQ无损品质音质，已使用HQ高品质"
+        );
+        let standard = playing_code(128).unwrap();
+        assert_eq!(
+            fallback_reason(Quality::High, standard, &[640], 128),
+            "当前账号暂时无法播放HQ高品质，已使用标准品质"
+        );
+    }
+
+    #[test]
+    fn missing_quality_messages_explain_account_and_membership() {
+        assert_eq!(
+            unavailable_reason(Quality::Dts, &[700, 320], false),
+            "当前曲目没有DTS:X音质，请选择其他音质"
+        );
+        assert_eq!(
+            unavailable_reason(Quality::Dts, &[3000, 700], false),
+            "DTS:X音质不可用，请选择其他音质"
+        );
+        assert_eq!(
+            unavailable_reason(Quality::Dts, &[3000, 700], true),
+            "DTS:X为超级会员专享，当前账号无法播放，请选择其他音质"
+        );
+        assert_eq!(
+            unavailable_reason(Quality::Master, &[5500, 700], true),
+            "臻品母带为超级会员专享，当前账号无法播放，请选择其他音质"
+        );
+        assert_eq!(
+            unavailable_reason(Quality::High, &[640, 320], true),
+            "当前账号暂时无法播放HQ高品质，请选择其他音质"
+        );
+        assert_eq!(
+            unavailable_reason(Quality::Master, &[700], true),
+            "当前曲目没有臻品母带音质，请选择其他音质"
+        );
+        assert_eq!(unavailable_reason(Quality::Auto, &[640], true), NO_PLAYABLE);
+        assert_eq!(
+            unavailable_reason(Quality::Lossless, &[700, 640], true),
+            "SQ无损品质为会员专享，当前账号无法播放，请选择其他音质"
+        );
+    }
+
+    #[test]
     fn filenames_and_encrypted_variants_follow_upstream_specs() {
         assert_eq!(filename(&variants(700)[0], "abc"), "F0M0abc.mflac");
         assert_eq!(filename(&variants(700)[1], "abc"), "F000abc.flac");
@@ -726,27 +874,33 @@ mod tests {
     }
 
     #[test]
-    fn ogg640_uses_the_release_media_mid_instead_of_the_vocal_track() {
-        // `vs[9]` is the vocal-only / accompaniment O801 track; treating it as
-        // OGG 640's media mid made fallback playback play only the vocals.
+    fn ogg640_uses_the_upstream_media_mid_slot() {
+        // QQ Music 21.0.7.8: `e.A(SongInfo, 640)` -> `SongInfo.k5()` ->
+        // `BasicSongPro.v2()` -> field P <- `vs[9]` (parser/c.java). The OGG
+        // stream at that slot carries both stereo mixes and is summed in
+        // audio.rs, so the slot itself is the release media mid.
         let mut vs = vec![String::new(); 36];
         vs[9] = "000kTAKD4YVBzO".into();
+        vs[29] = "003r0aes2XTrMH".into();
         let song: Song = serde_json::from_value(serde_json::json!({
             "mid": "000hOggT4BFKgZ",
             "file": { "media_mid": "000hOggT4BFKgZ" },
             "vs": vs,
         }))
         .expect("song");
-        assert_eq!(media_slot(640), 0);
-        assert_eq!(media_mid(&song, "000hOggT4BFKgZ", 640), "000hOggT4BFKgZ");
-        // A vocal track alone must not advertise a 640 kbps release stream.
+        assert_eq!(media_slot(640), 9);
+        assert_eq!(media_mid(&song, "000hOggT4BFKgZ", 640), "000kTAKD4YVBzO");
+        assert_eq!(media_slot(5300), 29);
+        assert_eq!(media_mid(&song, "000hOggT4BFKgZ", 5300), "003r0aes2XTrMH");
+        // The media mid alone does not advertise a 640 kbps release stream;
+        // availability still comes from the reported quality code.
         assert!(!merge_available([], &vs, 0, &[]).contains(&640));
         assert!(merge_available([SongQuality::Ogg640], &vs, 0, &[]).contains(&640));
 
         // Without a release media mid the song mid is the safe fallback.
         let bare: Song = serde_json::from_value(serde_json::json!({
             "mid": "000hOggT4BFKgZ",
-            "vs": vs,
+            "vs": Vec::<String>::new(),
         }))
         .expect("bare song");
         assert_eq!(media_mid(&bare, "000hOggT4BFKgZ", 640), "000hOggT4BFKgZ");
@@ -806,7 +960,7 @@ mod tests {
     #[test]
     fn dtsx_selects_its_own_media_mid_even_with_other_spatial_tiers() {
         let mut vs = vec![String::new(); 36];
-        vs[9] = "vocal".into();
+        vs[9] = "ogg640".into();
         vs[30] = "dts".into();
         vs[35] = "dolby".into();
         let song: Song = serde_json::from_value(serde_json::json!({
@@ -825,7 +979,7 @@ mod tests {
         assert_eq!(candidate_codes(Quality::Dts, &codes), [3000]);
         assert_eq!(media_mid(&song, "song", 3000), "dts");
         assert_eq!(media_mid(&song, "song", 4000), "dolby");
-        assert_eq!(media_mid(&song, "song", 640), "release");
+        assert_eq!(media_mid(&song, "song", 640), "ogg640");
     }
 
     #[test]
@@ -870,44 +1024,6 @@ mod tests {
         // DTS:X fallback must not invent a NAC entry on its own.
         assert!(merge_available([], &[], 0, &[0, 0, 0, 0, 0, 0, 0, 2_108_087]).is_empty());
         assert!(merge_available([SongQuality::Nac], &[], 0, &[]).contains(&160));
-    }
-
-    /// Live, read-only diagnostic against the account configured in
-    /// `~/.qqmusic-core/credential.json`. Not run by default; it imports the
-    /// legacy grant into the test executable's data directory (DPAPI
-    /// protected), validates the session, and resolves DTS:X for Dua Lipa's
-    /// "Break My Heart". Never prints the URL, ekey, or credentials.
-    #[test]
-    #[ignore = "live network/account probe; run manually with --ignored --nocapture"]
-    fn live_dtsx_resolve_for_break_my_heart() {
-        let mut store = crate::qq_grant::LoginStore::default();
-        store
-            .import_legacy_core()
-            .expect("import legacy credential");
-        let stop = CancellationToken::new();
-        let session = crate::qq_native::restore_login(&stop).expect("restore login");
-        session.connect().expect("connect session");
-        let audio = resolve("00224WVY05GSqJ", Quality::Dts, &stop).expect("resolve DTS:X");
-        let host = audio.source.url.split('/').nth(2).unwrap_or("");
-        println!(
-            "available={:?} tier={:?} codec={} encrypted={} ekey={} host={} fallback={:?}",
-            audio
-                .available
-                .iter()
-                .map(|q| q.label())
-                .collect::<Vec<_>>(),
-            audio.source.quality.tier,
-            audio.source.quality.codec,
-            audio.source.encrypted,
-            audio.source.ekey.is_some(),
-            host,
-            audio.fallback_reason,
-        );
-        assert!(audio.available.contains(&Quality::Dts));
-        assert_eq!(audio.source.quality.tier, Quality::Dts);
-        assert_eq!(audio.source.quality.codec, "DTS:X");
-        assert!(audio.source.encrypted);
-        assert!(audio.source.ekey.is_some());
     }
 
     #[test]

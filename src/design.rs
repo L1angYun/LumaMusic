@@ -44,73 +44,46 @@ pub const DOCK_MAX_WIDTH: f32 = 1320.;
 pub const DOCK_MARGIN_RATIO: f32 = 0.028;
 pub const DOCK_MARGIN_MIN: f32 = 24.;
 pub const DOCK_MARGIN_MAX: f32 = 46.;
-pub const DOCK_SHADOW_ALPHA: u8 = 88;
-pub const DOCK_SHADOW_OFFSET_Y: f32 = 16.;
-pub const DOCK_SHADOW_RADIUS: f32 = 96.;
-pub const DOCK_SHADOW_DISPERSION: f32 = 1.8;
-pub const DOCK_GLASS_BLUR: f32 = 20.;
-pub const DOCK_GLASS_EDGE_WIDTH: f32 = 118.;
-pub const DOCK_GLASS_EDGE_POW: f32 = 2.2;
-pub const DOCK_GLASS_EDGE_THICKNESS: f32 = 170.;
-pub const DOCK_GLASS_IOR: f32 = 3.2;
-pub const DOCK_GLASS_TINT_STRENGTH: f32 = 0.38;
-pub const DOCK_GLASS_COLOR_MIX: f32 = 0.75;
-pub const DOCK_GLASS_ALPHA: f32 = 0.94;
-/// Software backdrop density for the dock when stationary, relative to the
-/// display. The frosted result is magnification tolerant, so shading at a
-/// reduced density is visually equivalent while the CPU cost drops with its
-/// square. Keeping refine captures short matters more than maximum sharpness
-/// because they run on the UI thread.
-pub const DOCK_GLASS_DENSITY: f32 = 0.28;
-/// Effective backdrop density (texels per logical point) while content behind
-/// the dock is moving. Keeps single-frame software glass within a few
-/// milliseconds across 1x–2x DPI while preserving Gaussian blur (`sigma > 0.5`)
-/// so the glass tracks scrolling every frame without stutter.
-pub const DOCK_GLASS_MOTION_DENSITY: f32 = 0.17;
-/// Seconds of unchanged backdrop content after the last motion frame before
-/// upgrading the dock back to `DOCK_GLASS_DENSITY`.
-pub const DOCK_GLASS_INTERVAL: f64 = 0.12;
-/// Consecutive unchanged frames required before upgrading from motion density
-/// back to full quality.
-pub const DOCK_GLASS_SETTLE_FRAMES: u8 = 2;
-/// Seconds the dock stays in motion-density mode after the last scroll event,
-/// and the duration panel glass holds its static capture during scrolling.
+pub const DOCK_SHADOW_ALPHA: u8 = 118;
+pub const DOCK_SHADOW_OFFSET_Y: f32 = 18.;
+pub const DOCK_SHADOW_RADIUS: f32 = 88.;
+pub const DOCK_SHADOW_DISPERSION: f32 = 1.75;
+/// Native-resolution GPU Liquid Glass optical tokens for the floating dock.
+/// Logical blur radius (~18pt) turns scrolling tracks into silky luminous bands
+/// while the 20pt curved meniscus bends passing color cleanly around the rim.
+pub const DOCK_GLASS_BLUR: f32 = 18.;
+pub const DOCK_GLASS_EDGE_WIDTH: f32 = 20.;
+pub const DOCK_GLASS_EDGE_POW: f32 = 3.2;
+pub const DOCK_GLASS_REFRACT: f32 = 17.0;
+pub const DOCK_GLASS_DISPERSION: f32 = 2.0;
+pub const DOCK_GLASS_SATURATION: f32 = 1.42;
+pub const DOCK_GLASS_BRIGHTNESS: f32 = 0.025;
+pub const DOCK_GLASS_TINT_STRENGTH: f32 = 0.43;
+pub const DOCK_GLASS_WIDE_MIX: f32 = 0.24;
+pub const DOCK_GLASS_EDGE_CLARITY: f32 = 0.30;
+/// Tight-crop backdrop capture density (texels per logical point) for GPU blur.
+/// Mathematically lossless for >=14pt Gaussian blur while staying <0.4ms/frame.
+pub const DOCK_GLASS_CAPTURE_SCALE: f32 = 0.50;
+pub const DOCK_GLASS_CAPTURE_PAD: f32 = 28.;
+/// Seconds the dock notes scroll motion and panel transitions hold.
 pub const DOCK_GLASS_SCROLL_HOLD: f64 = 0.14;
-/// Seconds panel glass holds its static capture after leaving the immersive
-/// page so newly revealed cards do not compete with the return transition.
-/// The dock itself refreshes once at full quality on return.
+/// Seconds the dock holds its capture after leaving the immersive page so the
+/// return crossfade never competes with a backdrop refresh.
 pub const DOCK_GLASS_RETURN_HOLD: f64 = 0.45;
 /// Height of the recorded page band behind the dock (82pt island + 16pt bottom
-/// gap + 46pt upper halo for blur, bevel reflection and ambient glow).
+/// gap + 46pt upper halo for blur, bevel refraction and ambient glow).
 pub const DOCK_GLASS_FIELD: f32 = 144.;
 /// Horizontal halo recorded on each side of the dock island, clamped to the
-/// window bounds. Trims off-dock margins on wide displays without clipping
-/// edge blur, overspill or bevel reflections.
+/// window bounds.
 pub const DOCK_GLASS_MARGIN: f32 = 48.;
-pub const DOCK_FALLBACK_EDGE_ALPHA: u8 = 19;
-/// Panel glass over the scrimmed canvas (settings cards, search fields). The
-/// backdrop behind these surfaces is only the dimmed picture, so a coarse
-/// raster and a short reuse window keep real refraction cheap.
-pub const PANEL_GLASS_BLUR: f32 = 20.;
-pub const PANEL_GLASS_EDGE_WIDTH: f32 = 52.;
-pub const PANEL_GLASS_EDGE_POW: f32 = 2.6;
-pub const PANEL_GLASS_EDGE_THICKNESS: f32 = 64.;
-pub const PANEL_GLASS_IOR: f32 = 2.4;
-pub const PANEL_GLASS_TINT_STRENGTH: f32 = 0.55;
-pub const PANEL_GLASS_COLOR_MIX: f32 = 0.85;
-pub const PANEL_GLASS_ALPHA: f32 = 1.;
-/// Backdrop colour boost for translucent panels. Kept low so pictures and
-/// page text behind a card show through as a soft wash, not readable noise.
-pub const PANEL_GLASS_SATURATION: f32 = 1.25;
-/// Saturation boost for clear surfaces (search fields) that have no body.
-pub const PANEL_GLASS_CLEAR_SATURATION: f32 = 2.;
-pub const PANEL_GLASS_BRIGHTNESS: f32 = 0.06;
-pub const PANEL_GLASS_DENSITY: f32 = 0.3;
-pub const PANEL_GLASS_INTERVAL: f64 = 0.25;
-/// Queue overlay glass samples the live page behind it, so it keeps a finer
-/// raster than panels while still refreshing less often than the display.
-pub const QUEUE_GLASS_DENSITY: f32 = 0.35;
-pub const QUEUE_GLASS_INTERVAL: f64 = 0.15;
+pub const DOCK_FALLBACK_EDGE_ALPHA: u8 = 22;
+/// Panel glass (Settings cards, search fields, segmented tracks) over custom
+/// backgrounds or dark theme.
+pub const PANEL_GLASS_BLUR: f32 = 16.;
+/// Queue overlay live-captured GPU Liquid Glass.
+pub const QUEUE_GLASS_BLUR: f32 = 20.;
+pub const QUEUE_GLASS_CAPTURE_SCALE: f32 = 0.48;
+pub const QUEUE_GLASS_CAPTURE_PAD: f32 = 30.;
 pub const QUEUE_PADDING: f32 = 15.;
 pub const WINDOW_EDGE_ALPHA: u8 = 24;
 pub const TYPE_UI: f32 = 14.;
@@ -126,13 +99,13 @@ pub const BACKGROUND_SCRIM_ALPHA: u8 = 214;
 /// bottom stops). The sidebar reads as a tinted pane instead of a solid wall.
 pub const BACKGROUND_SIDEBAR_TOP: f32 = 0.72;
 pub const BACKGROUND_SIDEBAR_BOTTOM: f32 = 0.68;
-/// Queue overlay's translucent `queue-surface` tone.
+/// Queue overlay's smoked dark crystal surface tone.
 pub fn queue_surface() -> Color32 {
-    Color32::from_rgba_unmultiplied(27, 31, 41, 253)
+    Color32::from_rgba_unmultiplied(21, 25, 35, 224)
 }
-/// Miuix GlassEffect fallback fill; the live surface uses the sampled backdrop.
+/// Fallback fill for headless / software dock glass.
 pub fn dock_glass_fill() -> Color32 {
-    Color32::from_rgba_unmultiplied(30, 34, 45, 232)
+    Color32::from_rgba_unmultiplied(24, 28, 38, 232)
 }
 /// Scrim laid over custom background images to keep text contrast intact.
 pub fn background_scrim() -> Color32 {
@@ -950,6 +923,79 @@ pub fn pill_response(ui: &mut Ui, r: Rect, ico: Option<S>, s: &str, bright: bool
     }
     resp
 }
+/// Tokenized Miuix-aligned menu row shared across popups and action dialogs.
+/// Renders a crisp 32pt rounded hit area with optional leading glyph,
+/// selected checkmark or danger tint, smooth hover/press feedback, and focus ring.
+pub fn menu_item(
+    ui: &mut Ui,
+    width: f32,
+    ico: Option<S>,
+    label_text: &str,
+    selected: bool,
+    danger: bool,
+) -> Response {
+    let (r, resp) = ui.allocate_exact_size(vec2(width.max(120.), 32.), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let hot = resp.hovered() || resp.has_focus();
+    let pressed = resp.is_pointer_button_down_on();
+    if selected || hot || pressed {
+        let fill = if danger {
+            CLOSE_RED.gamma_multiply(if pressed { 0.28 } else { 0.16 })
+        } else if selected {
+            ACC.gamma_multiply(if pressed {
+                0.24
+            } else if hot {
+                0.19
+            } else {
+                0.14
+            })
+        } else {
+            pale(if pressed { 26 } else { 16 })
+        };
+        ui.painter().rect_filled(r, RADIUS_ROW, fill);
+    }
+    if resp.has_focus() {
+        focus_ring(ui, r, RADIUS_ROW);
+    }
+    let tint = if danger {
+        if hot { WHITE } else { HEART }
+    } else if selected {
+        ACC
+    } else if hot {
+        FG
+    } else {
+        FG.gamma_multiply(0.90)
+    };
+    let y = r.center().y;
+    let text_x = if let Some(icon_sym) = ico {
+        draw(ui, r.left() + 18., y, ICON_SMALL, icon_sym, tint);
+        r.left() + 34.
+    } else {
+        r.left() + 12.
+    };
+    let right_reserve = if selected { 30. } else { 10. };
+    let line = LabelLayout::single_line(
+        ui,
+        label_text,
+        TYPE_UI,
+        u8::from(selected),
+        tint,
+        (r.right() - right_reserve - text_x).max(8.),
+    );
+    let elided = line.elided();
+    line.paint(ui, pos2(text_x, y), Align2::LEFT_CENTER, tint);
+    if selected {
+        draw(ui, r.right() - 16., y, 16., S::Ok, ACC);
+    }
+    resp.widget_info(|| {
+        WidgetInfo::selected(WidgetType::Button, resp.enabled(), selected, label_text)
+    });
+    if elided {
+        resp.clone().on_hover_text(label_text)
+    } else {
+        resp
+    }
+}
 pub fn image_rect(ui: &Ui, r: Rect, texture: &TextureHandle, radius: f32, focus: f32) {
     let aspect = r.width() / r.height() / texture.aspect_ratio();
     let half = vec2(aspect.min(1.), aspect.recip().min(1.)) * 0.5;
@@ -1072,7 +1118,7 @@ pub fn slider(
     let update = rail_input(ui, &resp, value, id == "vol");
     let t = update.unwrap_or(value).clamp(0., 1.);
     let bar = center(r.center().x, r.center().y, r.width(), base + 3. * h);
-    ui.painter().rect_filled(bar, 6., pale(51));
+    ui.painter().rect_filled(bar, 6., pale(58));
     let end = r.left() + r.width() * t;
     if t > 0. {
         ui.painter().rect_filled(

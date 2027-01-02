@@ -956,6 +956,9 @@ fn binding_menu(
     if focus {
         ui.painter().rect_filled(area, 18., pale(20));
     }
+    if button.has_focus() {
+        focus_ring(ui, area, 18.);
+    }
     let y = area.center().y;
     if area.width() > 50. {
         label(
@@ -974,7 +977,9 @@ fn binding_menu(
     }
     let mut result = None;
     popup.show(|ui| {
-        ui.set_width(242.);
+        let w = 242.;
+        ui.set_width(w);
+        ui.spacing_mut().item_spacing.y = 2.;
         ui.label(
             RichText::new(format!("第 {} 首 · {status}", row + 1))
                 .font(font(TYPE_ROW, WEIGHT_MEDIUM))
@@ -994,22 +999,31 @@ fn binding_menu(
             )
             .wrap(),
         );
+        ui.add_space(4.);
         ui.separator();
+        ui.add_space(2.);
         let manual = matches!(
             entry.binding,
             QqBindingStatus::Manual(_) | QqBindingStatus::Missing | QqBindingStatus::Server
         );
-        if waiting && ui.button("找回服务器版本").clicked() {
+        if waiting && menu_item(ui, w, Some(S::Refresh), "找回服务器版本", false, false).clicked()
+        {
             result = Some(RowAction::RestoreServers);
             ui.close();
         }
-        if ui
-            .button(if server.is_some() {
+        if menu_item(
+            ui,
+            w,
+            Some(S::Cloud),
+            if server.is_some() {
                 "更换个人服务器版本…"
             } else {
                 "绑定个人服务器版本…"
-            })
-            .clicked()
+            },
+            false,
+            false,
+        )
+        .clicked()
         {
             result = Some(RowAction::ChooseServer(row));
             ui.close();
@@ -1021,30 +1035,42 @@ fn binding_menu(
         } else {
             "手动绑定本地版本…"
         };
-        if ui.button(choose).clicked() {
+        if menu_item(ui, w, Some(S::Music), choose, false, false).clicked() {
             result = Some(RowAction::Choose(row));
             ui.close();
         }
         if entry.binding != QqBindingStatus::Auto
-            && ui
-                .button(if manual {
+            && menu_item(
+                ui,
+                w,
+                Some(S::Refresh),
+                if manual {
                     "解除绑定并恢复自动匹配"
                 } else {
                     "恢复自动匹配"
-                })
-                .clicked()
+                },
+                false,
+                false,
+            )
+            .clicked()
         {
             result = Some(RowAction::Bind(row, QqBinding::Auto));
             ui.close();
         }
         if entry.binding != QqBindingStatus::Disabled
-            && ui
-                .button(if manual {
+            && menu_item(
+                ui,
+                w,
+                Some(S::Close),
+                if manual {
                     "解除绑定且不再自动匹配"
                 } else {
                     "不再自动匹配这首歌"
-                })
-                .clicked()
+                },
+                false,
+                true,
+            )
+            .clicked()
         {
             result = Some(RowAction::Bind(row, QqBinding::Disabled));
             ui.close();

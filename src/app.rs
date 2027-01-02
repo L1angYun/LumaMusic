@@ -114,8 +114,6 @@ pub struct App {
     palette: [[f32; 3]; 4],
     background: Option<background::Background>,
     dock_glass: Option<TextureHandle>,
-    /// Time of the last fresh dock glass capture.
-    dock_glass_at: f64,
     /// Time until which the dock reuses its current glass capture.
     dock_glass_hold: f64,
     /// Whether the previous frame was on the immersive page.
@@ -194,6 +192,7 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let ctx = &cc.egui_ctx;
         setup_native(ctx);
+        crate::glass_gpu::init(cc);
         let args: Vec<String> = std::env::args().collect();
         let arg = |k: &str| args.windows(2).find(|p| p[0] == k).map(|p| p[1].as_str());
         let sample_window = args.iter().any(|a| a == "--sample-window");
@@ -364,7 +363,6 @@ impl App {
             palette,
             background,
             dock_glass: None,
-            dock_glass_at: 0.,
             dock_glass_hold: 0.,
             was_deep: false,
             lines: vec![],
@@ -1344,6 +1342,7 @@ impl eframe::App for App {
         self.media.clear();
         self.engine.stop();
         if let Some(gl) = gl {
+            crate::glass_gpu::destroy_gl(&self.ctx, gl);
             self.fx.destroy(gl);
         }
     }

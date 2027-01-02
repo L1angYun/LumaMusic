@@ -74,8 +74,27 @@ pub(crate) fn dock_island(window: Rect) -> Rect {
 
 /// Colour sampled underneath the glass. It is recorded as an underlay only:
 /// the visible page keeps its real content, while the dock picks up a little
-/// album colour through the blur.
-pub(super) fn dock_ambient(field: Rect, island: Rect, palette: &[[f32; 3]; 4]) -> Mesh {
+/// album colour through the blur. Cached by `(field, island, palette)` so
+/// steady frames do zero per-vertex `exp()` work.
+pub(super) fn dock_ambient(
+    ctx: &Context,
+    field: Rect,
+    island: Rect,
+    palette: &[[f32; 3]; 4],
+) -> std::sync::Arc<Mesh> {
+    #[derive(Clone)]
+    struct AmbientCache {
+        field: Rect,
+        island: Rect,
+        palette: [[f32; 3]; 4],
+        mesh: std::sync::Arc<Mesh>,
+    }
+    let key = Id::new("luma.dock.ambient.mesh");
+    if let Some(cached) = ctx.data(|d| d.get_temp::<AmbientCache>(key)) {
+        if cached.field == field && cached.island == island && cached.palette == *palette {
+            return cached.mesh;
+        }
+    }
     let vivid = |c: [f32; 3]| {
         let peak = c[0].max(c[1]).max(c[2]).max(0.05);
         [c[0] / peak * 255., c[1] / peak * 255., c[2] / peak * 255.]
@@ -115,6 +134,8 @@ pub(super) fn dock_ambient(field: Rect, island: Rect, palette: &[[f32; 3]; 4]) -
     let cols = ((field.width() / 26.).ceil() as usize).clamp(12, 96);
     let rows = 12;
     let mut mesh = Mesh::default();
+    mesh.reserve_vertices((rows + 1) * (cols + 1));
+    mesh.reserve_triangles(rows * cols * 2);
     for iy in 0..=rows {
         let y = field.top() + field.height() * iy as f32 / rows as f32;
         for ix in 0..=cols {
@@ -145,6 +166,18 @@ pub(super) fn dock_ambient(field: Rect, island: Rect, palette: &[[f32; 3]; 4]) -
             mesh.add_triangle(a + 1, b, b + 1);
         }
     }
+    let mesh = std::sync::Arc::new(mesh);
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            key,
+            AmbientCache {
+                field,
+                island,
+                palette: *palette,
+                mesh: mesh.clone(),
+            },
+        )
+    });
     mesh
 }
 
@@ -711,9 +744,17 @@ impl App {
         resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, resp.enabled(), "定时停止"));
         Popup::menu(&resp)
             .align(RectAlign::BOTTOM_END)
-            .width(150.)
+            .width(164.)
             .show(|ui| {
-                ui.strong("定时停止");
+                ui.set_width(156.);
+                ui.spacing_mut().item_spacing.y = 2.;
+                ui.add_space(2.);
+                ui.label(
+                    RichText::new("定时停止")
+                        .font(font(TYPE_META, WEIGHT_MEDIUM))
+                        .color(QUIET),
+                );
+                ui.add_space(2.);
                 for (name, choice) in [
                     ("播完本首", Sleep::AfterTrack),
                     ("15 分钟", Sleep::after(when, 15)),
@@ -721,7 +762,9 @@ impl App {
                     ("60 分钟", Sleep::after(when, 60)),
                     ("取消定时", Sleep::Off),
                 ] {
-                    if ui.selectable_label(self.timer == choice, name).clicked() {
+                    let selected = self.timer == choice;
+                    let danger = choice == Sleep::Off && self.timer != Sleep::Off;
+                    if menu_item(ui, 156., None, name, selected, danger).clicked() {
                         self.timer = choice;
                         ui.close();
                     }
@@ -733,6 +776,10 @@ impl App {
         if self.deck.active() {
             return;
         }
+        ui.painter().line_segment(
+            [pos2(x + 4., y + 48.), pos2(r.right() - 4., y + 48.)],
+            Stroke::new(1. / ui.pixels_per_point(), pale(18)),
+        );
         let list = rect(x, y + 54., r.width(), r.height() - 58.);
         if self.queue.is_empty() {
             let c = list.center();
@@ -1045,41 +1092,7 @@ impl App {
         if self.glass
             && let Some(source) = source
         {
-            let shape = miuix::glass_effect::GlassShape::new(RADIUS_DOCK);
-            let shadow = miuix::glass_effect::GlassShadow {
-                color: Color32::from_black_alpha(DOCK_SHADOW_ALPHA),
-                offset: vec2(0., DOCK_SHADOW_OFFSET_Y),
-                radius: DOCK_SHADOW_RADIUS,
-                dispersion: DOCK_SHADOW_DISPERSION,
-            };
-            miuix::glass_effect::glass_shadow(ui, island, shape, shadow, 1.);
-            let mut style = miuix::glass_style::GlassDefaults::style(true);
-            style.inner.tint = GLASS_TINT;
-            style.inner.tint_strength = DOCK_GLASS_TINT_STRENGTH;
-            style.inner.color_mix = DOCK_GLASS_COLOR_MIX;
-            style.inner.alpha = DOCK_GLASS_ALPHA;
-            // Keep the glass lightly blurred so the page stays readable as it
-            // bends through the surface. A wide, deep bevel gives the 82pt
-            // dock a real lens-like refraction instead of a flat blur.
-            style.blur.small = DOCK_GLASS_BLUR;
-            style.edge.pow = DOCK_GLASS_EDGE_POW;
-            style.edge.width = DOCK_GLASS_EDGE_WIDTH;
-            style.edge.thickness = DOCK_GLASS_EDGE_THICKNESS;
-            style.refract.ior = DOCK_GLASS_IOR;
-            let glass = &mut self.dock_glass;
-            let glass_at = &mut self.dock_glass_at;
-            miuix::glass_effect::GlassEffect::new()
-                .shape(shape)
-                .style(style)
-                .stroke(miuix::glass_effect::EdgeStroke::middle(true))
-                .fill(dock_glass_fill())
-                .styled_material_with(
-                    None::<miuix::glass_effect::GlassMaterial>,
-                    move |ui, request| {
-                        crate::glass::render_dock_backdrop(ui, request, source, glass, glass_at)
-                    },
-                )
-                .paint(ui, island);
+            crate::glass::dock(ui, island, source, self.reduced, &mut self.dock_glass);
         } else {
             ui.painter().rect(
                 island,
@@ -1147,9 +1160,18 @@ impl App {
         let cover = layout.cover;
         let lifting = self.reveal.lift(false, cover, 11.);
         if !lifting {
+            ui.painter().add(
+                Shadow {
+                    offset: [0, 3],
+                    blur: 10,
+                    spread: 0,
+                    color: Color32::from_black_alpha(64),
+                }
+                .as_shape(cover, 11.),
+            );
             self.artwork(ui, cover, 11.);
             ui.painter()
-                .rect_stroke(cover, 11., Stroke::new(1_f32, pale(24)), StrokeKind::Inside);
+                .rect_stroke(cover, 11., Stroke::new(1_f32, pale(34)), StrokeKind::Inside);
         }
         let can_like = self.current.is_some() || self.deck.active();
         let area = rect(

@@ -282,7 +282,7 @@ fn paint(ui: &mut Ui, caption: &Caption<'_>, playing: bool) -> bool {
         let (text, progress) = excerpt(caption.note, sung);
         let bounds = Rect::from_center_size(note_at, vec2(width, 26.));
         let painter = ui.painter_at(bounds);
-        let line = painter.layout_no_wrap(text.to_owned(), font(17., 1), UNSUNG);
+        let line = cached_overlay_galley(ui, &painter, "note", text, 17., 1);
         paint_progress(&painter, bounds, line, progress, playing);
     } else if !caption.note.is_empty() {
         txt(
@@ -321,14 +321,57 @@ fn excerpt(text: &str, sung: f32) -> (&str, f32) {
     (&text[..end], sung - skip as f32)
 }
 
+fn cached_overlay_galley(
+    ui: &Ui,
+    painter: &egui::Painter,
+    slot: &'static str,
+    text: &str,
+    size: f32,
+    weight: u8,
+) -> std::sync::Arc<egui::Galley> {
+    #[derive(Clone)]
+    struct CachedLine {
+        text: String,
+        size_bits: u32,
+        weight: u8,
+        atlas: std::sync::Weak<egui::epaint::mutex::Mutex<egui::epaint::TextureAtlas>>,
+        galley: std::sync::Arc<egui::Galley>,
+    }
+    let id = egui::Id::new(("luma.overlay.galley", slot));
+    let atlas = ui.fonts(|f| f.texture_atlas());
+    let size_bits = size.to_bits();
+    if let Some(hit) = ui.data(|d| d.get_temp::<CachedLine>(id)) {
+        if hit.text == text
+            && hit.size_bits == size_bits
+            && hit.weight == weight
+            && std::ptr::eq(hit.atlas.as_ptr(), std::sync::Arc::as_ptr(&atlas))
+        {
+            return hit.galley;
+        }
+    }
+    let galley = painter.layout_no_wrap(text.to_owned(), font(size, weight), UNSUNG);
+    ui.data_mut(|d| {
+        d.insert_temp(
+            id,
+            CachedLine {
+                text: text.to_owned(),
+                size_bits,
+                weight,
+                atlas: std::sync::Arc::downgrade(&atlas),
+                galley: galley.clone(),
+            },
+        );
+    });
+    galley
+}
+
 fn paint_main(ui: &Ui, at: Pos2, width: f32, caption: &Caption<'_>, playing: bool) {
     let (text, progress) = excerpt(caption.main, caption.sung.unwrap_or_default());
     let bounds = Rect::from_center_size(at, vec2(width, 46.));
     let painter = ui.painter_at(bounds);
-    let layout = |size| painter.layout_no_wrap(text.to_owned(), font(size, 2), UNSUNG);
     // Fit an ordinary long sentence as a whole before following a moving
     // syllable. Keep a readable lower bound even on paragraph-length rows.
-    let mut line = layout(28.);
+    let line = cached_overlay_galley(ui, &painter, "main-base", text, 28., 2);
     let size = (28. * (width - 2.) / line.size().x.max(1.))
         .floor()
         .clamp(20., 28.);
@@ -336,9 +379,11 @@ fn paint_main(ui: &Ui, at: Pos2, width: f32, caption: &Caption<'_>, playing: boo
         txt(ui, at, Align2::CENTER_CENTER, text, size, 2, FG, width);
         return;
     }
-    if size < 28. {
-        line = layout(size);
-    }
+    let line = if size < 28. {
+        cached_overlay_galley(ui, &painter, "main-fit", text, size, 2)
+    } else {
+        line
+    };
     paint_progress(&painter, bounds, line, progress, playing);
 }
 
@@ -404,6 +449,22 @@ fn ease(x: f32) -> f32 {
 /// mark. Each is an affine gradient over the rounded silhouette, so a single
 /// triangle fan painted from the stop line is exact and costs no texture.
 fn lighting(ui: &Ui, r: Rect, radius: f32, playing: bool) {
+    #[derive(Clone)]
+    struct LightingCache {
+        rect: Rect,
+        radius_bits: u32,
+        playing: bool,
+        sheen: std::sync::Arc<Mesh>,
+        bloom: std::sync::Arc<Mesh>,
+    }
+    let cache_id = egui::Id::new("luma.overlay.lighting");
+    if let Some(cached) = ui.data(|d| d.get_temp::<LightingCache>(cache_id)) {
+        if cached.rect == r && cached.radius_bits == radius.to_bits() && cached.playing == playing {
+            ui.painter().add(egui::Shape::Mesh(cached.sheen));
+            ui.painter().add(egui::Shape::Mesh(cached.bloom));
+            return;
+        }
+    }
     let radius = radius.min(r.height() * 0.5).min(r.width() * 0.5);
     let stop = r.top() + r.height() * 0.44;
     let sheen = Color32::from_rgba_unmultiplied(
@@ -460,7 +521,6 @@ fn lighting(ui: &Ui, r: Rect, radius: f32, playing: bool) {
     for i in 0..count {
         mesh.add_triangle(0, 1 + i, 1 + (i + 1) % count);
     }
-    ui.painter().add(mesh);
 
     let mark = pos2(r.left() + 28., r.center().y);
     let glow =
@@ -475,7 +535,22 @@ fn lighting(ui: &Ui, r: Rect, radius: f32, playing: bool) {
     for step in 0..ring as u32 {
         bloom.add_triangle(0, 1 + step, 1 + (step + 1) % ring as u32);
     }
-    ui.painter().add(bloom);
+    let sheen_arc = std::sync::Arc::new(mesh);
+    let bloom_arc = std::sync::Arc::new(bloom);
+    ui.data_mut(|d| {
+        d.insert_temp(
+            cache_id,
+            LightingCache {
+                rect: r,
+                radius_bits: radius.to_bits(),
+                playing,
+                sheen: sheen_arc.clone(),
+                bloom: bloom_arc.clone(),
+            },
+        );
+    });
+    ui.painter().add(egui::Shape::Mesh(sheen_arc));
+    ui.painter().add(egui::Shape::Mesh(bloom_arc));
 }
 
 #[cfg(test)]

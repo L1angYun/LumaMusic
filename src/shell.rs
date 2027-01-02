@@ -159,8 +159,7 @@ impl App {
             ),
         );
         let has_background = self.background.is_some();
-        // The queue overlay samples the background canvas, so its rectangle
-        // does not widen this recording.
+        let bg_id = self.background.as_ref().map_or(0, |b| b.id());
         let queue_rect = (self.queue_open && ui.is_enabled()).then(|| {
             // A compact window still needs room above the queue for the
             // title-bar actions, including Close and Maximize.
@@ -173,16 +172,24 @@ impl App {
         let source = std::sync::Arc::new(miuix::backdrop::LayerBackdrop::new(Id::new(
             "luma-dock-glass",
         )));
-        // A soft album-coloured underlay gives the glass a single ambient wash
-        // across the full width. A chosen background image already supplies
-        // that light, so the synthetic wash is only used without one.
+        let queue_source = (queue_rect.is_some() && self.glass).then(|| {
+            std::sync::Arc::new(miuix::backdrop::LayerBackdrop::new(Id::new(
+                "luma-queue-glass",
+            )))
+        });
+        // A soft album-coloured underlay gives the dock glass a single ambient
+        // wash across the full width when no custom background is set.
         let mut underlay: Vec<Shape> = Vec::new();
         if !has_background {
-            underlay.push(Shape::Mesh(std::sync::Arc::new(
-                super::player::dock_ambient(field, island, &self.palette),
+            underlay.push(Shape::Mesh(super::player::dock_ambient(
+                ui.ctx(),
+                field,
+                island,
+                &self.palette,
             )));
         }
-        source.record_with_underlay(ui, field, underlay, |ui| {
+        let palette_copy = self.palette;
+        let paint_page = |ui: &mut Ui| {
             // Record the opaque canvas behind every panel: the picture plus
             // its scrim, or the flat ink surface. The shapes are drawn here,
             // so the dock's own recording captures them as well.
@@ -194,23 +201,48 @@ impl App {
                     ui.painter().rect_filled(r, 0., BASE);
                 }
             });
-            crate::glass::publish_canvas(ui.ctx(), canvas.clone(), has_background);
-            let (top, bottom) = if has_background {
+            crate::glass::publish_canvas(ui.ctx(), canvas.clone(), has_background, r, bg_id);
+            let (top, mid, bottom) = if has_background {
                 (
                     translucent(
                         PANEL.blend(ACC.gamma_multiply(0.025)),
                         BACKGROUND_SIDEBAR_TOP,
                     ),
                     translucent(BASE.blend(pale(5)), BACKGROUND_SIDEBAR_BOTTOM),
+                    Color32::TRANSPARENT,
                 )
             } else {
-                (PANEL.blend(ACC.gamma_multiply(0.025)), BASE.blend(pale(5)))
+                (
+                    PANEL.blend(ACC.gamma_multiply(0.025)),
+                    BASE.blend(pale(4)),
+                    BASE,
+                )
             };
+            // Smooth vertical transition all the way down into the lower ambient
+            // field so there is no abrupt rectangular edge above the dock.
+            let seam = (sidebar.bottom() - 28.).max(0.);
+            gradient(ui, rect(0., 0., sidebar.width(), seam), top, mid, true);
             gradient(
                 ui,
-                rect(0., 0., sidebar.width(), sidebar.height()),
-                top,
+                rect(0., seam, sidebar.width(), (r.height() - seam).max(1.)),
+                mid,
                 bottom,
+                true,
+            );
+            // Subtle vertical hairline divider fading smoothly before the dock.
+            let px = 1. / ui.pixels_per_point();
+            gradient(
+                ui,
+                rect(sidebar.width() - px, 0., px, seam),
+                pale(14),
+                pale(9),
+                true,
+            );
+            gradient(
+                ui,
+                rect(sidebar.width() - px, seam, px, 64.),
+                pale(9),
+                Color32::TRANSPARENT,
                 true,
             );
             self.sidebar(ui, sidebar);
@@ -337,7 +369,38 @@ impl App {
                     self.catalog(ui, list);
                 }
             }
-        });
+        };
+        if let (Some(q_source), Some(q_rect)) = (queue_source.as_ref(), queue_rect) {
+            let q_band = q_rect.expand(QUEUE_GLASS_CAPTURE_PAD).intersect(r);
+            let mut q_underlay = Vec::new();
+            if !has_background {
+                let p0 = palette_copy[0];
+                let p1 = palette_copy[1];
+                let top_tint = Color32::from_rgb(
+                    (BASE.r() as f32 + p0[0] * 78.).min(255.) as u8,
+                    (BASE.g() as f32 + p0[1] * 78.).min(255.) as u8,
+                    (BASE.b() as f32 + p0[2] * 92.).min(255.) as u8,
+                );
+                let bot_tint = Color32::from_rgb(
+                    (BASE.r() as f32 + p1[0] * 42.).min(255.) as u8,
+                    (BASE.g() as f32 + p1[1] * 42.).min(255.) as u8,
+                    (BASE.b() as f32 + p1[2] * 56.).min(255.) as u8,
+                );
+                let mut m = Mesh::default();
+                m.colored_vertex(q_band.left_top(), top_tint);
+                m.colored_vertex(q_band.right_top(), top_tint);
+                m.colored_vertex(q_band.right_bottom(), bot_tint);
+                m.colored_vertex(q_band.left_bottom(), bot_tint);
+                m.add_triangle(0, 1, 2);
+                m.add_triangle(0, 2, 3);
+                q_underlay.push(Shape::Mesh(std::sync::Arc::new(m)));
+            }
+            q_source.record_with_underlay(ui, q_band, q_underlay, |ui| {
+                source.record_with_underlay(ui, field, underlay, paint_page);
+            });
+        } else {
+            source.record_with_underlay(ui, field, underlay, paint_page);
+        }
         self.dock(ui, r, Some(source.as_ref()));
         if let (true, Some(q)) = (self.queue_open && ui.is_enabled(), queue_rect) {
             Area::new(Id::new("queue-overlay"))
@@ -348,13 +411,12 @@ impl App {
                     ui.set_min_size(q.size());
                     let frame = Rect::from_min_size(ui.min_rect().min, q.size());
                     if self.glass {
-                        crate::glass::overlay(
+                        crate::glass::overlay_live(
                             ui,
-                            "queue",
                             frame,
                             RADIUS_PANEL,
-                            queue_surface(),
-                            if self.reduced { 0. } else { 0.5 },
+                            queue_source.as_deref(),
+                            if self.reduced { 0. } else { 0.48 },
                         );
                     } else {
                         ui.painter().rect(
@@ -687,7 +749,13 @@ impl App {
             }
         } else if !resp.has_focus() {
             let key = center(field.right() - 32., y, 44., 22.);
-            ui.painter().rect_filled(key, 6., pale(14));
+            ui.painter().rect(
+                key,
+                6.,
+                pale(12),
+                Stroke::new(1. / ui.pixels_per_point(), pale(22)),
+                StrokeKind::Inside,
+            );
             txt(
                 ui,
                 key.center(),
@@ -1167,13 +1235,23 @@ impl App {
             };
             let t = center(r.center().x, y, w, 42.);
             ui.interact(t, ui.id().with("notice-guard"), Sense::click());
-            ui.painter().rect(
-                t,
-                18.,
-                NOTICE,
-                Stroke::new(1_f32, pale(30)),
-                StrokeKind::Inside,
-            );
+            if self.glass {
+                crate::glass::plane(
+                    ui,
+                    t,
+                    21.,
+                    Color32::from_rgba_unmultiplied(36, 42, 54, 232),
+                    if self.reduced { 0. } else { 0.35 },
+                );
+            } else {
+                ui.painter().rect(
+                    t,
+                    21.,
+                    NOTICE,
+                    Stroke::new(1_f32, pale(30)),
+                    StrokeKind::Inside,
+                );
+            }
             txt(
                 ui,
                 t.center(),
@@ -1205,18 +1283,51 @@ impl App {
         let response = Modal::new(Id::new("actions"))
             .frame(
                 Frame::window(ui.style())
-                    .inner_margin(24.)
+                    .fill(WINDOW)
+                    .stroke(Stroke::new(1_f32, pale(WINDOW_EDGE_ALPHA)))
+                    .inner_margin(22.)
                     .corner_radius(18.),
             )
             .show(ui.ctx(), |ui| {
-                ui.set_width(338.);
-                ui.spacing_mut().item_spacing.y = 9.;
+                let w = 338.;
+                ui.set_width(w);
+                ui.spacing_mut().item_spacing.y = 4.;
+                let heading = |ui: &mut Ui, title: &str, subtitle: Option<&str>| {
+                    let (_, title_r) = ui.allocate_space(vec2(w, 26.));
+                    label(
+                        ui,
+                        title_r.left(),
+                        title_r.center().y,
+                        title,
+                        TYPE_SECTION,
+                        WEIGHT_BOLD,
+                        FG,
+                        w,
+                    );
+                    if let Some(sub) = subtitle
+                        && !sub.trim().is_empty()
+                    {
+                        let (_, sub_r) = ui.allocate_space(vec2(w, 20.));
+                        label(
+                            ui,
+                            sub_r.left(),
+                            sub_r.center().y,
+                            sub,
+                            TYPE_META,
+                            WEIGHT_REGULAR,
+                            DIM,
+                            w,
+                        );
+                    }
+                    ui.add_space(6.);
+                };
                 if let Some(i) = self.menu {
                     let t = self.lib.tracks[i].clone();
-                    ui.heading(&t.title);
-                    ui.label(&t.artist);
+                    heading(ui, &t.title, Some(&t.artist));
                     ui.separator();
-                    if ui.button("下一首播放").clicked() {
+                    ui.add_space(2.);
+                    if menu_item(ui, w, Some(S::PlayFill), "下一首播放", false, false).clicked()
+                    {
                         if self.current != Some(i) && !self.offer_after_qq(QueueId::Local(i)) {
                             let current = self.active_id();
                             order::play_next(
@@ -1230,19 +1341,24 @@ impl App {
                         }
                         close = true;
                     }
-                    if ui.button("在线查找歌词…").clicked() {
+                    if menu_item(ui, w, Some(S::Search), "在线查找歌词…", false, false).clicked()
+                    {
                         self.find_lyrics(i);
                         close = true;
                     }
-                    if ui.button("编辑歌词与校时…").clicked() {
+                    if menu_item(ui, w, Some(S::Edit), "编辑歌词与校时…", false, false).clicked()
+                    {
                         self.edit_lyrics(i);
                         close = true;
                     }
-                    if ui.button("关联歌词文件…").clicked() {
+                    if menu_item(ui, w, Some(S::Link), "关联歌词文件…", false, false).clicked()
+                    {
                         self.link_lyrics(i);
                         close = true;
                     }
-                    if t.lyric_file.is_some() && ui.button("取消歌词关联").clicked() {
+                    if t.lyric_file.is_some()
+                        && menu_item(ui, w, Some(S::Close), "取消歌词关联", false, false).clicked()
+                    {
                         self.lib.tracks[i].lyric_file = None;
                         self.dirty = true;
                         if self.current == Some(i) {
@@ -1250,61 +1366,138 @@ impl App {
                         }
                         close = true;
                     }
-                    if ui.button("在 QQ 音乐中搜索").clicked() {
+                    if menu_item(ui, w, Some(S::MusicNote), "在 QQ 音乐中搜索", false, false)
+                        .clicked()
+                    {
                         self.page = Page::Qq;
                         self.deep = false;
                         self.queue_open = false;
                         self.qq.submit(ui.ctx(), t.title.clone());
                         close = true;
                     }
+                    ui.add_space(4.);
                     ui.separator();
-                    ui.strong("添加到歌单");
-                    ScrollArea::vertical().max_height(132.).show(ui, |ui| {
-                        for (n, p) in self.lib.playlists.iter_mut().enumerate() {
-                            let has = p.paths.contains(&t.path);
-                            if ui
-                                .push_id(n, |ui| ui.selectable_label(has, &p.name))
-                                .inner
-                                .clicked()
-                            {
-                                self.catalog_cache.invalidate();
-                                if has {
-                                    p.paths.retain(|path| *path != t.path)
-                                } else {
-                                    p.paths.push(t.path.clone())
+                    ui.add_space(4.);
+                    ui.label(
+                        RichText::new("添加到歌单")
+                            .font(font(TYPE_META, WEIGHT_MEDIUM))
+                            .color(QUIET),
+                    );
+                    if !self.lib.playlists.is_empty() {
+                        ScrollArea::vertical().max_height(132.).show(ui, |ui| {
+                            for (n, p) in self.lib.playlists.iter_mut().enumerate() {
+                                let has = p.paths.contains(&t.path);
+                                if ui
+                                    .push_id(n, |ui| {
+                                        menu_item(
+                                            ui,
+                                            w - 8.,
+                                            Some(S::Playlist),
+                                            &p.name,
+                                            has,
+                                            false,
+                                        )
+                                    })
+                                    .inner
+                                    .clicked()
+                                {
+                                    self.catalog_cache.invalidate();
+                                    if has {
+                                        p.paths.retain(|path| *path != t.path)
+                                    } else {
+                                        p.paths.push(t.path.clone())
+                                    }
+                                    self.dirty = true;
+                                    close = true;
                                 }
-                                self.dirty = true;
-                                close = true;
                             }
-                        }
-                    });
-                    if ui.button("＋ 新建歌单").clicked() {
+                        });
+                    }
+                    if menu_item(ui, w, Some(S::Add), "新建歌单…", false, false).clicked() {
                         self.new_list = Some(String::new());
                         self.add_to = Some(i);
                         self.menu = None;
                     }
+                    ui.add_space(4.);
                     ui.separator();
-                    if ui.button("从曲库移除，保留文件").clicked() {
+                    ui.add_space(2.);
+                    if menu_item(
+                        ui,
+                        w,
+                        Some(S::Delete),
+                        "从曲库移除（保留本地文件）",
+                        false,
+                        true,
+                    )
+                    .clicked()
+                    {
                         self.remove(i);
                         close = true;
                     }
-                } else if let Some(name) = self.new_list.as_mut() {
-                    ui.heading("新建歌单");
-                    let resp = ui.add(
-                        TextEdit::singleline(name)
-                            .hint_text("歌单名称")
-                            .char_limit(60)
-                            .desired_width(320.),
-                    );
-                    if !resp.lost_focus() {
-                        resp.request_focus()
+                    ui.add_space(8.);
+                    let (_, cancel_r) = ui.allocate_space(vec2(w, CONTROL_HEIGHT));
+                    if pill(ui, cancel_r, None, "取消", false) {
+                        close = true;
                     }
-                    if (ui
-                        .add_enabled(!name.trim().is_empty(), Button::new("创建"))
-                        .clicked()
-                        || ui.input(|i| i.key_pressed(Key::Enter)))
-                        && !name.trim().is_empty()
-                    {
+                } else if let Some(name) = self.new_list.as_mut() {
+                    heading(ui, "新建歌单", Some("输入名称创建本地歌单"));
+                    let (_, field_r) = ui.allocate_space(vec2(w, INPUT_HEIGHT_COMPACT));
+                    ui.painter().rect(
+                        field_r,
+                        RADIUS_ROW,
+                        CONTROL,
+                        Stroke::new(1_f32, pale(22)),
+                        StrokeKind::Inside,
+                    );
+                    let resp = ui.place(
+                        field_r.shrink2(vec2(12., 0.)),
+                        TextEdit::singleline(name)
+                            .hint_text(RichText::new("歌单名称").color(QUIET))
+                            .font(font(TYPE_INPUT, WEIGHT_REGULAR))
+                            .text_color(FG)
+                            .frame(false)
+                            .vertical_align(Align::Center)
+                            .char_limit(60)
+                            .desired_width(field_r.width() - 24.),
+                    );
+                    if resp.has_focus() {
+                        focus_outline(ui, field_r, RADIUS_ROW);
+                    }
+                    if !resp.lost_focus() {
+                        resp.request_focus();
+                    }
+                    ui.add_space(12.);
+                    let (_, row_r) = ui.allocate_space(vec2(w, CONTROL_HEIGHT));
+                    let half = (w - 10.) * 0.5;
+                    if pill(
+                        ui,
+                        rect(row_r.left(), row_r.top(), half, CONTROL_HEIGHT),
+                        None,
+                        "取消",
+                        false,
+                    ) {
+                        close = true;
+                    }
+                    let ready = !name.trim().is_empty();
+                    let create_r = rect(row_r.right() - half, row_r.top(), half, CONTROL_HEIGHT);
+                    let create_clicked = if ready {
+                        pill(ui, create_r, None, "创建", true)
+                    } else {
+                        ui.painter()
+                            .rect_filled(create_r, CONTROL_HEIGHT * 0.5, pale(14));
+                        txt(
+                            ui,
+                            create_r.center(),
+                            Align2::CENTER_CENTER,
+                            "创建",
+                            TYPE_UI,
+                            WEIGHT_MEDIUM,
+                            QUIET,
+                            half - 8.,
+                        );
+                        false
+                    };
+                    if (create_clicked || ui.input(|i| i.key_pressed(Key::Enter))) && ready {
                         let paths = self
                             .add_to
                             .and_then(|i| self.lib.tracks.get(i))
@@ -1319,12 +1512,49 @@ impl App {
                         close = true;
                     }
                 } else if let Some(i) = self.delete_list {
-                    ui.heading("删除歌单？");
-                    ui.label(format!(
-                        "将移除「{}」，歌曲文件会保留。",
-                        self.lib.playlists[i].name
-                    ));
-                    if ui.button("确认删除").clicked() {
+                    heading(
+                        ui,
+                        "删除歌单？",
+                        Some(&format!(
+                            "将移除「{}」，歌曲文件会保留。",
+                            self.lib.playlists[i].name
+                        )),
+                    );
+                    ui.add_space(8.);
+                    let (_, row_r) = ui.allocate_space(vec2(w, CONTROL_HEIGHT));
+                    let half = (w - 10.) * 0.5;
+                    if pill(
+                        ui,
+                        rect(row_r.left(), row_r.top(), half, CONTROL_HEIGHT),
+                        None,
+                        "取消",
+                        false,
+                    ) {
+                        close = true;
+                    }
+                    let confirm_r = rect(row_r.right() - half, row_r.top(), half, CONTROL_HEIGHT);
+                    let confirm = hit(ui, confirm_r, "confirm-delete-list");
+                    let bg = if confirm.hovered() || confirm.has_focus() {
+                        CLOSE_RED.lerp_to_gamma(WHITE, 0.14)
+                    } else {
+                        CLOSE_RED
+                    };
+                    ui.painter()
+                        .rect_filled(confirm_r, CONTROL_HEIGHT * 0.5, bg);
+                    if confirm.has_focus() {
+                        focus_outline(ui, confirm_r, CONTROL_HEIGHT * 0.5);
+                    }
+                    txt(
+                        ui,
+                        confirm_r.center(),
+                        Align2::CENTER_CENTER,
+                        "确认删除",
+                        TYPE_UI,
+                        WEIGHT_MEDIUM,
+                        WHITE,
+                        half - 8.,
+                    );
+                    if confirm.clicked() {
                         self.lib.playlists.remove(i);
                         self.catalog_cache.invalidate();
                         self.page = Page::Home;
@@ -1332,9 +1562,42 @@ impl App {
                         close = true;
                     }
                 } else if self.clear_history {
-                    ui.heading("清除本机播放记录？");
-                    ui.label("清除后无法恢复播放记录。");
-                    if ui.button("确认清除").clicked() {
+                    heading(ui, "清除本机播放记录？", Some("清除后无法恢复播放记录。"));
+                    ui.add_space(8.);
+                    let (_, row_r) = ui.allocate_space(vec2(w, CONTROL_HEIGHT));
+                    let half = (w - 10.) * 0.5;
+                    if pill(
+                        ui,
+                        rect(row_r.left(), row_r.top(), half, CONTROL_HEIGHT),
+                        None,
+                        "取消",
+                        false,
+                    ) {
+                        close = true;
+                    }
+                    let confirm_r = rect(row_r.right() - half, row_r.top(), half, CONTROL_HEIGHT);
+                    let confirm = hit(ui, confirm_r, "confirm-clear-history");
+                    let bg = if confirm.hovered() || confirm.has_focus() {
+                        CLOSE_RED.lerp_to_gamma(WHITE, 0.14)
+                    } else {
+                        CLOSE_RED
+                    };
+                    ui.painter()
+                        .rect_filled(confirm_r, CONTROL_HEIGHT * 0.5, bg);
+                    if confirm.has_focus() {
+                        focus_outline(ui, confirm_r, CONTROL_HEIGHT * 0.5);
+                    }
+                    txt(
+                        ui,
+                        confirm_r.center(),
+                        Align2::CENTER_CENTER,
+                        "确认清除",
+                        TYPE_UI,
+                        WEIGHT_MEDIUM,
+                        WHITE,
+                        half - 8.,
+                    );
+                    if confirm.clicked() {
                         self.lib.history.clear();
                         self.lib.remote_titles.clear();
                         self.catalog_cache.invalidate();
@@ -1342,9 +1605,6 @@ impl App {
                         self.dirty = true;
                         close = true;
                     }
-                }
-                if ui.button("取消").clicked() {
-                    close = true;
                 }
             });
         if close || response.should_close() {

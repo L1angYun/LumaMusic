@@ -854,8 +854,112 @@ impl<R: Read + Seek> Source for LumaRodioSource<R> {
     }
 }
 
+/// QQ Music's 640 kbps OGG files are four-channel stem containers: the first
+/// stereo pair is the vocal stem and the second stereo pair is the
+/// accompaniment. Rodio's channel converter would keep only the first pair for
+/// a stereo output, so sum both pairs into the stereo mix before mixing. Other
+/// four-channel sources are folded the same way instead of losing channels.
+struct QuadStemSource<S> {
+    inner: S,
+    pending: Option<f32>,
+}
+
+impl<S: Iterator<Item = f32>> Iterator for QuadStemSource<S> {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        if let Some(sample) = self.pending.take() {
+            return Some(sample);
+        }
+        let left = self.inner.next()?;
+        let right = self.inner.next()?;
+        let accompaniment_left = self.inner.next()?;
+        let accompaniment_right = self.inner.next()?;
+        self.pending = Some(right + accompaniment_right);
+        Some(left + accompaniment_left)
+    }
+}
+
+impl<S: Source> Source for QuadStemSource<S> {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+
+    fn channels(&self) -> u16 {
+        2
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.inner.sample_rate()
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.inner.total_duration()
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+        self.pending = None;
+        self.inner.try_seek(pos)
+    }
+}
+
+/// Fold a 5.1 FLAC/Vorbis source (FL, FR, FC, LFE, BL, BR) into stereo.
+///
+/// Rodio's channel converter keeps only the first two channels when the output
+/// device is stereo, which would drop the centre and surround channels. Use
+/// the ITU-R BS.775 coefficients for centre and rear channels and leave the
+/// LFE out of the stereo fold-down.
+struct SurroundDownmixSource<S> {
+    inner: S,
+    pending: Option<f32>,
+}
+
+impl<S: Iterator<Item = f32>> Iterator for SurroundDownmixSource<S> {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        if let Some(sample) = self.pending.take() {
+            return Some(sample);
+        }
+        let left = self.inner.next()?;
+        let right = self.inner.next()?;
+        let center = self.inner.next()?;
+        let _lfe = self.inner.next()?;
+        let back_left = self.inner.next()?;
+        let back_right = self.inner.next()?;
+        const COEF: f32 = std::f32::consts::FRAC_1_SQRT_2;
+        self.pending = Some(right + COEF * (center + back_right));
+        Some(left + COEF * (center + back_left))
+    }
+}
+
+impl<S: Source> Source for SurroundDownmixSource<S> {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+
+    fn channels(&self) -> u16 {
+        2
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.inner.sample_rate()
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.inner.total_duration()
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+        self.pending = None;
+        self.inner.try_seek(pos)
+    }
+}
+
 enum MediaDecoder<R: Read + Seek> {
     Rodio(Decoder<R>),
+    RodioStems(QuadStemSource<Decoder<R>>),
+    RodioSurround(SurroundDownmixSource<Decoder<R>>),
     Luma(LumaRodioSource<R>),
 }
 
@@ -866,6 +970,8 @@ impl<R: Read + Seek> Iterator for MediaDecoder<R> {
     fn next(&mut self) -> Option<f32> {
         match self {
             Self::Rodio(d) => d.next(),
+            Self::RodioStems(d) => d.next(),
+            Self::RodioSurround(d) => d.next(),
             Self::Luma(d) => d.next(),
         }
     }
@@ -875,6 +981,8 @@ impl<R: Read + Seek> Source for MediaDecoder<R> {
     fn current_span_len(&self) -> Option<usize> {
         match self {
             Self::Rodio(d) => d.current_span_len(),
+            Self::RodioStems(d) => d.current_span_len(),
+            Self::RodioSurround(d) => d.current_span_len(),
             Self::Luma(d) => d.current_span_len(),
         }
     }
@@ -882,6 +990,8 @@ impl<R: Read + Seek> Source for MediaDecoder<R> {
     fn channels(&self) -> u16 {
         match self {
             Self::Rodio(d) => d.channels(),
+            Self::RodioStems(d) => d.channels(),
+            Self::RodioSurround(d) => d.channels(),
             Self::Luma(d) => d.channels(),
         }
     }
@@ -889,6 +999,8 @@ impl<R: Read + Seek> Source for MediaDecoder<R> {
     fn sample_rate(&self) -> u32 {
         match self {
             Self::Rodio(d) => d.sample_rate(),
+            Self::RodioStems(d) => d.sample_rate(),
+            Self::RodioSurround(d) => d.sample_rate(),
             Self::Luma(d) => d.sample_rate(),
         }
     }
@@ -896,6 +1008,8 @@ impl<R: Read + Seek> Source for MediaDecoder<R> {
     fn total_duration(&self) -> Option<Duration> {
         match self {
             Self::Rodio(d) => d.total_duration(),
+            Self::RodioStems(d) => d.total_duration(),
+            Self::RodioSurround(d) => d.total_duration(),
             Self::Luma(d) => d.total_duration(),
         }
     }
@@ -903,6 +1017,8 @@ impl<R: Read + Seek> Source for MediaDecoder<R> {
     fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
         match self {
             Self::Rodio(d) => d.try_seek(pos),
+            Self::RodioStems(d) => d.try_seek(pos),
+            Self::RodioSurround(d) => d.try_seek(pos),
             Self::Luma(d) => d.try_seek(pos),
         }
     }
@@ -946,7 +1062,20 @@ fn open_rodio<R: Read + Seek + Send + Sync + 'static>(
     if let Some(ext) = extension {
         builder = builder.with_hint(ext);
     }
-    builder.build().map(MediaDecoder::Rodio)
+    let decoder = builder.build()?;
+    if decoder.channels() == 4 {
+        Ok(MediaDecoder::RodioStems(QuadStemSource {
+            inner: decoder,
+            pending: None,
+        }))
+    } else if decoder.channels() == 6 {
+        Ok(MediaDecoder::RodioSurround(SurroundDownmixSource {
+            inner: decoder,
+            pending: None,
+        }))
+    } else {
+        Ok(MediaDecoder::Rodio(decoder))
+    }
 }
 
 fn open_file(
@@ -2619,5 +2748,166 @@ mod tests {
         assert!(engine.error().is_none());
         assert_eq!(engine.position(), 0.);
         assert!(engine.seek(1.).is_err());
+    }
+
+    #[test]
+    fn quad_stems_are_summed_into_stereo() {
+        let inner = rodio::buffer::SamplesBuffer::new(
+            4,
+            48_000,
+            vec![0.125, 0.25, 0.375, 0.5, -0.5, 0.125, 0.625, -0.375],
+        );
+        let mut source = QuadStemSource {
+            inner,
+            pending: None,
+        };
+        assert_eq!(source.channels(), 2);
+        assert_eq!(source.sample_rate(), 48_000);
+        assert_eq!(source.next(), Some(0.5));
+        assert_eq!(source.next(), Some(0.75));
+        assert_eq!(source.next(), Some(0.125));
+        assert_eq!(source.next(), Some(-0.25));
+        assert_eq!(source.next(), None);
+    }
+
+    #[test]
+    fn quad_stem_seek_discards_the_staged_right_sample() {
+        let inner = rodio::buffer::SamplesBuffer::new(
+            4,
+            48_000,
+            vec![0.125, 0.25, 0.375, 0.5, 0.5, 0.625, 0.75, 0.875],
+        );
+        let mut source = QuadStemSource {
+            inner,
+            pending: None,
+        };
+        assert_eq!(source.next(), Some(0.5));
+        source.try_seek(Duration::ZERO).unwrap();
+        assert_eq!(source.next(), Some(0.5));
+        assert_eq!(source.next(), Some(0.75));
+        assert_eq!(source.next(), Some(1.25));
+        assert_eq!(source.next(), Some(1.5));
+        assert_eq!(source.next(), None);
+    }
+
+    #[test]
+    fn quad_stem_ignores_an_incomplete_final_frame() {
+        let inner =
+            rodio::buffer::SamplesBuffer::new(4, 48_000, vec![0.125, 0.25, 0.375, 0.5, 0.5, 0.625]);
+        let mut source = QuadStemSource {
+            inner,
+            pending: None,
+        };
+        assert_eq!(source.next(), Some(0.5));
+        assert_eq!(source.next(), Some(0.75));
+        assert_eq!(source.next(), None);
+    }
+
+    #[test]
+    fn surround_downmix_folds_center_and_rears_without_the_lfe() {
+        let inner = rodio::buffer::SamplesBuffer::new(
+            6,
+            48_000,
+            vec![
+                0.1, 0.2, 0.3, 0.4, 0.5, 0.6, -0.4, -0.3, 0.2, 0.9, -0.1, 0.0,
+            ],
+        );
+        let mut source = SurroundDownmixSource {
+            inner,
+            pending: None,
+        };
+        assert_eq!(source.channels(), 2);
+        assert_eq!(source.sample_rate(), 48_000);
+        let coef = std::f32::consts::FRAC_1_SQRT_2;
+        let expected = [
+            0.1 + coef * (0.3 + 0.5),
+            0.2 + coef * (0.3 + 0.6),
+            -0.4 + coef * (0.2 - 0.1),
+            -0.3 + coef * (0.2 + 0.0),
+        ];
+        for value in expected {
+            let sample = source.next().expect("folded sample");
+            assert!((sample - value).abs() < 1e-6, "{sample} != {value}");
+        }
+        assert_eq!(source.next(), None);
+    }
+
+    #[test]
+    fn surround_seek_discards_the_staged_right_sample() {
+        let inner = rodio::buffer::SamplesBuffer::new(
+            6,
+            48_000,
+            vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
+        );
+        let mut source = SurroundDownmixSource {
+            inner,
+            pending: None,
+        };
+        let first = source.next().unwrap();
+        source.try_seek(Duration::ZERO).unwrap();
+        let coef = std::f32::consts::FRAC_1_SQRT_2;
+        let left = 0.1 + coef * (0.3 + 0.5);
+        let right = 0.2 + coef * (0.3 + 0.6);
+        assert!((first - left).abs() < 1e-6);
+        assert!((source.next().unwrap() - left).abs() < 1e-6);
+        assert!((source.next().unwrap() - right).abs() < 1e-6);
+        assert!((source.next().unwrap() - left).abs() < 1e-6);
+        assert!((source.next().unwrap() - right).abs() < 1e-6);
+        assert_eq!(source.next(), None);
+    }
+
+    #[test]
+    #[ignore = "requires a 4-channel Ogg Vorbis stream via LUMA_QUAD_OGG"]
+    fn quad_ogg_stems_are_mixed_through_the_decoder() {
+        let path = PathBuf::from(std::env::var_os("LUMA_QUAD_OGG").unwrap());
+        let (mut decoder, _) = open_file(&path, None).unwrap();
+        assert!(matches!(&decoder, MediaDecoder::RodioStems(_)));
+        let (rate, channels) = audio_format(&decoder).unwrap();
+        assert_eq!(rate, 44_100);
+        assert_eq!(channels, 2);
+        let samples: Vec<f32> = decoder.by_ref().take(rate as usize * 2).collect();
+        assert_eq!(samples.len(), rate as usize * 2);
+        assert!(samples.iter().all(|sample| sample.is_finite()));
+        let peak = samples
+            .iter()
+            .fold(0_f32, |peak, sample| peak.max(sample.abs()));
+        let rms = (samples
+            .iter()
+            .map(|sample| f64::from(*sample).powi(2))
+            .sum::<f64>()
+            / samples.len() as f64)
+            .sqrt();
+        eprintln!("quad ogg rate={rate} channels={channels} peak={peak} rms={rms}");
+        assert!(peak > 0.05 && rms > 0.005);
+    }
+
+    #[test]
+    #[ignore = "requires a 5.1 FLAC via LUMA_SURROUND_FLAC"]
+    fn surround_flac_is_folded_through_the_decoder() {
+        let path = PathBuf::from(std::env::var_os("LUMA_SURROUND_FLAC").unwrap());
+        let (mut decoder, _) = open_file(&path, None).unwrap();
+        assert!(matches!(&decoder, MediaDecoder::RodioSurround(_)));
+        let (rate, channels) = audio_format(&decoder).unwrap();
+        assert_eq!(rate, 48_000);
+        assert_eq!(channels, 2);
+        let samples: Vec<f32> = decoder.by_ref().take(4_800).collect();
+        assert_eq!(samples.len(), 4_800);
+        assert!(samples.iter().all(|sample| sample.is_finite()));
+        let coef = std::f32::consts::FRAC_1_SQRT_2;
+        let expected_left = 0.1 + coef * (0.3 + 0.5);
+        let expected_right = 0.2 + coef * (0.3 + 0.6);
+        let (sum_left, sum_right) = samples
+            .chunks_exact(2)
+            .fold((0_f64, 0_f64), |(left, right), frame| {
+                (left + f64::from(frame[0]), right + f64::from(frame[1]))
+            });
+        let count = (samples.len() / 2) as f64;
+        let mean_left = (sum_left / count) as f32;
+        let mean_right = (sum_right / count) as f32;
+        eprintln!(
+            "surround flac rate={rate} channels={channels} mean_left={mean_left} mean_right={mean_right}"
+        );
+        assert!((mean_left - expected_left).abs() < 0.005);
+        assert!((mean_right - expected_right).abs() < 0.005);
     }
 }

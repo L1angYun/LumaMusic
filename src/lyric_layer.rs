@@ -488,12 +488,18 @@ impl Engine {
         let ctx = Context::default();
         crate::design::setup(&ctx);
         ctx.set_pixels_per_point(scale);
-        let renderer = egui_wgpu::Renderer::new(
+        let mut renderer = egui_wgpu::Renderer::new(
             &state.device,
             wgpu::TextureFormat::Bgra8Unorm,
             None,
             1,
             false,
+        );
+        crate::glass_gpu::init_offscreen(
+            &ctx,
+            &mut renderer,
+            state,
+            wgpu::TextureFormat::Bgra8Unorm,
         );
         let (width, height) = (width as u32, height as u32);
         let texture = state.device.create_texture(&wgpu::TextureDescriptor {

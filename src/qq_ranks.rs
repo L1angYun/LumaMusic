@@ -98,16 +98,18 @@ impl Ranks {
             ui.ctx().request_repaint();
         }
         if self.entries.is_empty() {
-            txt(
-                ui,
-                area.center(),
-                Align2::CENTER_CENTER,
-                self.error.as_deref().unwrap_or("正在读取 QQ 音乐榜单…"),
-                TYPE_ROW,
-                WEIGHT_MEDIUM,
-                DIM,
-                area.width() - 40.,
-            );
+            if self.pending.is_some() {
+                loading_state(ui, area, "正在读取 QQ 音乐榜单…");
+            } else {
+                state_message(
+                    ui,
+                    area,
+                    Some(S::MusicNote),
+                    self.error.as_deref().unwrap_or("暂时没有可用榜单"),
+                    "点击右上角刷新重试",
+                    0.09,
+                );
+            }
             return None;
         }
         ui.scope_builder(
@@ -133,6 +135,9 @@ impl Ranks {
                                     12.,
                                     if on { OPTION_SELECTED } else { pale(13) },
                                 );
+                            }
+                            if action.has_focus() {
+                                focus_ring(ui, r, 12.);
                             }
                             txt(
                                 ui,
@@ -186,6 +191,9 @@ impl Ranks {
                 let hot = resp.hovered() || resp.has_focus();
                 if hot {
                     ui.painter().rect_filled(r, 12., pale(13));
+                }
+                if resp.has_focus() {
+                    focus_ring(ui, r, 12.);
                 }
                 let y = r.center().y;
                 txt(

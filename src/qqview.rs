@@ -729,6 +729,17 @@ impl QqView {
                 // narrower page shrinks the track instead of truncating labels.
                 let tab_width = r.width().min(384.);
                 let tab_rect = rect(x, tabs_y, tab_width, tabs_height);
+                if glass {
+                    crate::glass::segmented_track(ui, "qq-section-tabs", tab_rect, reduced);
+                } else {
+                    ui.painter().rect(
+                        tab_rect,
+                        tabs_height * 0.5,
+                        PANEL.blend(pale(8)),
+                        Stroke::new(1_f32, pale(18)),
+                        StrokeKind::Inside,
+                    );
+                }
                 let mut tab_ui = ui.new_child(
                     UiBuilder::new()
                         .id_salt("qq-section-tabs")
@@ -740,10 +751,10 @@ impl QqView {
                     .width(tab_rect.width())
                     .height(tabs_height)
                     .tab_gap(0.)
-                    .track_color(BASE)
-                    .indicator_color(ACC.gamma_multiply(0.19))
-                    .stroke(glass)
-                    .surface_alpha(f32::from(glass))
+                    .track_color(Color32::TRANSPARENT)
+                    .indicator_color(ACC.gamma_multiply(0.24))
+                    .stroke(false)
+                    .surface_alpha(0.)
                     .dynamic_color(true)
                     .shadow(false);
                 if tab_ui.add(tabs).changed() {
@@ -873,6 +884,9 @@ impl QqView {
                     RADIUS_CARD,
                     if on { OPTION_SELECTED } else { pale(13) },
                 );
+            }
+            if resp.has_focus() {
+                focus_ring(ui, tab, RADIUS_CARD);
             }
             txt(
                 ui,
@@ -1027,19 +1041,32 @@ impl QqView {
             self.state = SearchState::Invalid(KEY_WARNING);
         }
         let cy = field.center().y;
+        let field_hot = ui.rect_contains_pointer(field);
         if glass {
             crate::glass::surface(
                 ui,
                 "qq-search",
                 field,
                 RADIUS_CAPSULE,
-                PANEL,
-                if reduced { 0. } else { 0.38 },
+                if field_hot {
+                    PANEL.blend(pale(10))
+                } else {
+                    PANEL
+                },
+                if reduced { 0. } else { 0.36 },
             );
         } else {
-            ui.painter().rect_filled(field, RADIUS_CAPSULE, PANEL);
+            ui.painter().rect(
+                field,
+                RADIUS_CAPSULE,
+                PANEL,
+                Stroke::new(1_f32, pale(20)),
+                StrokeKind::Inside,
+            );
         }
-        draw(ui, field.left() + 24., cy, ICON_MEDIUM, S::Search, DIM);
+        let surface_hit = ui
+            .interact(field, id.with("surface"), Sense::CLICK)
+            .on_hover_cursor(CursorIcon::Text);
         let edit = rect(
             field.left() + 44.,
             field.top(),
@@ -1067,16 +1094,25 @@ impl QqView {
                 .min_size(edit.size())
                 .desired_width(edit.width()),
         );
-        let border = if input.has_focus() { ACC } else { pale(20) };
-        ui.painter().rect_stroke(
-            field,
-            RADIUS_CAPSULE,
-            Stroke::new(1_f32, border),
-            StrokeKind::Inside,
-        );
-        if input.has_focus() {
-            crate::design::focus_ring(ui, field, RADIUS_CAPSULE);
+        if surface_hit.clicked() {
+            input.request_focus();
         }
+        let icon_tint = if input.has_focus() {
+            crate::design::focus_ring(ui, field, RADIUS_CAPSULE);
+            ACC
+        } else if field_hot {
+            FG
+        } else {
+            DIM
+        };
+        draw(
+            ui,
+            field.left() + 24.,
+            cy,
+            ICON_MEDIUM,
+            S::Search,
+            icon_tint,
+        );
         if input.changed() {
             self.discard_results();
             if contains_key(&self.query) {
@@ -1120,6 +1156,9 @@ impl QqView {
             crate::glass::capsule(ui, button, fill);
         } else {
             ui.painter().rect_filled(button, RADIUS_CAPSULE, fill);
+        }
+        if response.as_ref().is_some_and(Response::has_focus) {
+            focus_ring(ui, button, RADIUS_CAPSULE);
         }
         txt(
             ui,

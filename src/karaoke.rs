@@ -1175,18 +1175,96 @@ fn draw_line(painter: &Painter, origin: Pos2, mut galley: Arc<Galley>, style: Li
     let scale = galley.pixels_per_point;
     let snapped = (origin.to_vec2() * scale).round() / scale;
     let offset = origin.to_vec2() - snapped;
-    // Only copy the meshes that can actually reach the scissor. This matters
-    // for lyrics imported as a single very long paragraph.
-    let layout = Arc::make_mut(&mut galley);
-    let first = layout
+    // Determine the visible row slice before mutating the cached Arc<Galley>.
+    let first = galley
         .rows
         .partition_point(|row| origin.y + row.max_y() + blur * 2.0 < clip.top());
-    let end = layout
+    let end = galley
         .rows
         .partition_point(|row| origin.y + row.min_y() - blur * 2.0 <= clip.bottom());
     if first >= end {
         return;
     }
+
+    // Fast path: non-sweeping lines safely inside the vertical clip fade band
+    // need ZERO per-vertex mesh cloning! Keep Arc<Row> completely shared and
+    // apply `alpha` through TextShape::with_opacity_factor.
+    let visible_rows = &galley.rows[first..end];
+    let safely_inside_fade = cursor.is_none()
+        && active.is_none()
+        && visible_rows.iter().all(|placed| {
+            let top = origin.y + placed.min_y();
+            let bottom = origin.y + placed.max_y();
+            top >= clip.top() + fade && bottom <= clip.bottom() - fade
+        });
+    if safely_inside_fade {
+        let mut draw_galley = galley;
+        if first != 0 || end < draw_galley.rows.len() || offset.length_sq() > 1e-6 {
+            let layout = Arc::make_mut(&mut draw_galley);
+            if first != 0 || end < layout.rows.len() {
+                layout.rows.truncate(end);
+                layout.rows.drain(..first);
+                layout.num_vertices = layout
+                    .rows
+                    .iter()
+                    .map(|row| row.visuals.mesh.vertices.len())
+                    .sum();
+                layout.num_indices = layout
+                    .rows
+                    .iter()
+                    .map(|row| row.visuals.mesh.indices.len())
+                    .sum();
+            }
+            if offset.length_sq() > 1e-6 {
+                for placed in &mut layout.rows {
+                    placed.pos += offset;
+                }
+            }
+        }
+        let blend = smooth((blur - 0.16) / 0.86);
+        if blend < 0.02 {
+            let text = egui::epaint::TextShape::new(snapped.to_pos2(), draw_galley, Color32::WHITE);
+            painter.add(text.with_opacity_factor(alpha));
+            return;
+        }
+        let step = blur * 0.84;
+        let paint = |g, weight| {
+            let text = egui::epaint::TextShape::new(snapped.to_pos2(), g, Color32::WHITE);
+            painter.add(text.with_opacity_factor(weight * alpha));
+        };
+        let spread = |directions: [(f32, f32); 4]| {
+            let mut copies = (*draw_galley).clone();
+            copies.rows.clear();
+            copies
+                .rows
+                .reserve(draw_galley.rows.len() * directions.len());
+            for (x, y) in directions {
+                let delta = vec2(x, y) * step;
+                copies
+                    .rows
+                    .extend(draw_galley.rows.iter().cloned().map(|mut row| {
+                        row.pos += delta;
+                        row
+                    }));
+            }
+            copies.mesh_bounds = copies.mesh_bounds.expand(step);
+            copies.num_vertices *= directions.len();
+            copies.num_indices *= directions.len();
+            Arc::new(copies)
+        };
+        let weight = 1.22 * blend / 16.;
+        paint(spread([(-1., -1.), (1., 1.), (-1., 1.), (1., -1.)]), weight);
+        paint(
+            spread([(0., 1.), (0., -1.), (1., 0.), (-1., 0.)]),
+            2. * weight,
+        );
+        paint(draw_galley, 1. - blend + 4. * weight);
+        return;
+    }
+
+    // Only copy the meshes that can actually reach the scissor. This matters
+    // for lyrics imported as a single very long paragraph.
+    let layout = Arc::make_mut(&mut galley);
     let mut glyph_base = Some(0usize);
     if first != 0 || end < layout.rows.len() {
         layout.rows.truncate(end);
@@ -1219,6 +1297,7 @@ fn draw_line(painter: &Painter, origin: Pos2, mut galley: Arc<Galley>, style: Li
         .first()
         .map_or(1.5, |row| (row.height() * 0.045).clamp(1.05, 1.9));
     let mut row_char = glyph_base;
+    let mut mask: Vec<bool> = Vec::new();
     for placed in &mut layout.rows {
         let y = origin.y + placed.pos.y;
         let height = placed.height();
@@ -1251,7 +1330,7 @@ fn draw_line(painter: &Painter, origin: Pos2, mut galley: Arc<Galley>, style: Li
         // epaint emits four vertices per visible glyph. Translate the whole
         // quad together and vary only luminance across the leading edge.
         let glyphs = row.visuals.glyph_vertex_range.clone();
-        let mut mask: Vec<bool> = Vec::new();
+        mask.clear();
         if let (Some(base), Some(span)) = (row_start, active) {
             let row_end = base + row.glyphs.len();
             if span.end > base && span.start < row_end {
@@ -1396,10 +1475,9 @@ fn draw_line(painter: &Painter, origin: Pos2, mut galley: Arc<Galley>, style: Li
     paint(galley, 1. - blend + 4. * weight);
 }
 
-// Build a galley that contains only the emphasized word's glyph quads, once
-// per ring direction. The caller paints it under the main galley. Text meshes
-// are already rasterized in the font atlas, so this is just a handful of
-// vertex copies (two rings of eight for one syllable).
+// Build a single-Row galley containing all 16 directional halo taps (2 rings
+// of 8) packed into one Mesh. Preserves exact glow geometry & weights while
+// avoiding 16 separate Row/Mesh clones per glowing frame.
 fn emphasis_halo(
     galley: &Arc<Galley>,
     base: usize,
@@ -1423,7 +1501,7 @@ fn emphasis_halo(
             let local_start = span.start.saturating_sub(row_start);
             let local_end = span.end.saturating_sub(row_start).min(row.glyphs.len());
             let glyph_range = row.visuals.glyph_vertex_range.clone();
-            let mut vertices = Vec::new();
+            let mut source_verts = Vec::new();
             let mut quad_index = 0;
             for (index, glyph) in row.glyphs.iter().enumerate() {
                 if glyph.uv_rect.is_nothing() {
@@ -1432,50 +1510,63 @@ fn emphasis_halo(
                 if index >= local_start && index < local_end {
                     let start = glyph_range.start + quad_index * 4;
                     if let Some(quad) = row.visuals.mesh.vertices.get(start..start + 4) {
-                        vertices.extend_from_slice(quad);
+                        source_verts.extend_from_slice(quad);
                     }
                 }
                 quad_index += 1;
             }
-            if !vertices.is_empty() && vertices.len() % 4 == 0 {
+            if !source_verts.is_empty() && source_verts.len() % 4 == 0 {
+                let taps = HALO_DIRECTIONS.len() * 2;
+                let quads_per_tap = source_verts.len() / 4;
+                let mut packed_verts = Vec::with_capacity(source_verts.len() * taps);
+                let mut packed_indices = Vec::with_capacity(quads_per_tap * 6 * taps);
                 let mut mesh_bounds = Rect::NOTHING;
-                for vertex in &vertices {
-                    mesh_bounds.extend_with(vertex.pos);
-                }
-                let mut template = (**row).clone();
-                template.visuals.mesh.vertices = vertices;
-                template.visuals.mesh.indices = (0..template.visuals.mesh.vertices.len() / 4)
-                    .flat_map(|quad| {
-                        let base = (quad * 4) as u32;
-                        [base, base + 1, base + 2, base + 2, base + 1, base + 3]
-                    })
-                    .collect();
-                template.visuals.mesh_bounds = mesh_bounds;
-                template.visuals.glyph_index_start = 0;
-                template.visuals.glyph_vertex_range = 0..template.visuals.mesh.vertices.len();
                 for (reach, weight) in [
                     (radius, EMPHASIS_HALO_INNER),
                     (radius * 2., EMPHASIS_HALO_OUTER),
                 ] {
                     for (dx, dy) in HALO_DIRECTIONS {
                         let delta = vec2(dx, dy) * reach;
-                        let mut tap = template.clone();
-                        for vertex in &mut tap.visuals.mesh.vertices {
-                            let screen_y = scene_y + placed.pos.y + delta.y + vertex.pos.y;
+                        let base_v = packed_verts.len() as u32;
+                        for vertex in &source_verts {
+                            let mut v = *vertex;
+                            v.pos += delta;
+                            let screen_y = scene_y + placed.pos.y + v.pos.y;
                             let edge = (screen_y - clip.top()).min(clip.bottom() - screen_y);
                             let alpha = line_alpha * span.strength * weight * smooth(edge / fade);
-                            vertex.color = crate::design::FG.gamma_multiply(alpha);
+                            v.color = crate::design::FG.gamma_multiply(alpha);
+                            mesh_bounds.extend_with(v.pos);
+                            packed_verts.push(v);
                         }
-                        let pos = placed.pos + delta;
-                        bounds = bounds.union(mesh_bounds.translate(pos.to_vec2()));
-                        num_vertices += tap.visuals.mesh.vertices.len();
-                        num_indices += tap.visuals.mesh.indices.len();
-                        rows.push(egui::epaint::text::PlacedRow {
-                            pos,
-                            row: Arc::new(tap),
-                        });
+                        for q in 0..quads_per_tap as u32 {
+                            let b = base_v + q * 4;
+                            packed_indices.extend_from_slice(&[
+                                b,
+                                b + 1,
+                                b + 2,
+                                b + 2,
+                                b + 1,
+                                b + 3,
+                            ]);
+                        }
                     }
                 }
+                let mut packed_row = (**row).clone();
+                packed_row.glyphs.clear();
+                let vert_count = packed_verts.len();
+                let idx_count = packed_indices.len();
+                packed_row.visuals.mesh.vertices = packed_verts;
+                packed_row.visuals.mesh.indices = packed_indices;
+                packed_row.visuals.mesh_bounds = mesh_bounds;
+                packed_row.visuals.glyph_index_start = 0;
+                packed_row.visuals.glyph_vertex_range = 0..vert_count;
+                bounds = bounds.union(mesh_bounds.translate(placed.pos.to_vec2()));
+                num_vertices += vert_count;
+                num_indices += idx_count;
+                rows.push(egui::epaint::text::PlacedRow {
+                    pos: placed.pos,
+                    row: Arc::new(packed_row),
+                });
             }
         }
         if row.ends_with_newline {
@@ -1786,7 +1877,7 @@ mod tests {
         let halo = &shapes[0].galley;
         let main = &shapes[1].galley;
         assert_eq!(main.rows.len(), 1);
-        assert_eq!(halo.rows.len(), 16);
+        assert_eq!(halo.rows.len(), 1);
         assert_eq!(halo.num_vertices, 4 * 4 * 16);
         let row = &baseline.rows[0];
         let base_x = row.pos.x;
@@ -1811,7 +1902,7 @@ mod tests {
         // finished word never stays lit behind it.
         let (shapes, _) = emphasis_shapes(&phrase, 2.5, false, 0.);
         assert_eq!(shapes.len(), 2);
-        assert_eq!(shapes[0].galley.rows.len(), 16);
+        assert_eq!(shapes[0].galley.rows.len(), 1);
         assert_eq!(shapes[0].galley.num_vertices, 2 * 4 * 16);
         let (_, first_max) = word_span_x(&main.rows[0], 0, 5);
         let first_max = first_max + main.rows[0].pos.x;

@@ -226,46 +226,97 @@ fn device_row(ui: &mut Ui, row: Rect, status: &OutputStatus) -> Option<Action> {
 
     let mut action = None;
     let combo_width = width - 86. - if retry { 68. } else { 0. };
+    let trigger_rect = rect(x, y - 17., combo_width, 34.);
     let mut picker = ui.new_child(
         UiBuilder::new()
             .id_salt("settings-output-picker")
-            .max_rect(rect(x, y - 17., combo_width, 34.))
-            .layout(Layout::top_down(Align::Min)),
+            .max_rect(trigger_rect),
     );
     if status.switching {
         picker.disable();
+        picker.set_opacity(0.55);
     }
-    picker.spacing_mut().interact_size.y = 34.;
-    picker.spacing_mut().button_padding.x = 12.;
-    ComboBox::from_id_salt("output-device")
-        .width(combo_width)
-        .height(208.)
-        .truncate()
-        .selected_text(RichText::new(&selection).font(font(14., 1)))
-        .show_ui(&mut picker, |ui| {
-            let w = (combo_width - 12.).max(250.);
-            ui.set_width(w);
-            let mut option = |id: Option<&str>, label: &str| {
-                let label = label.replace(['\n', '\r', '\t'], " ");
-                let response = ui.add_sized(
-                    [w, 32.],
-                    Button::new(RichText::new(&label).font(font(14., 0)))
-                        .selected(desired.as_deref() == id)
-                        .truncate(),
-                );
-                if response.on_hover_text(label).clicked() {
-                    // Re-selecting default also reopens a changed OS endpoint.
-                    action = Some(Action::Select(id.map(str::to_owned)));
-                    ui.close();
+    let button = hit(&mut picker, trigger_rect, "output-device");
+    let popup = Popup::menu(&button)
+        .align(RectAlign::BOTTOM_START)
+        .width(combo_width.max(264.));
+    let open = popup.is_open();
+    let hot = button.hovered() || button.has_focus() || open;
+    let pressed = button.is_pointer_button_down_on();
+    let bg = if pressed || open {
+        CONTROL_ACTIVE
+    } else if hot {
+        CONTROL_HOVER
+    } else {
+        CONTROL
+    };
+    let border = if open || button.has_focus() {
+        ACC.gamma_multiply(0.75)
+    } else if hot {
+        pale(34)
+    } else {
+        pale(18)
+    };
+    picker.painter().rect(
+        trigger_rect,
+        RADIUS_ROW,
+        bg,
+        Stroke::new(1_f32, border),
+        StrokeKind::Inside,
+    );
+    if button.has_focus() {
+        focus_ring(&picker, trigger_rect, RADIUS_ROW);
+    }
+    label(
+        &picker,
+        trigger_rect.left() + 12.,
+        y,
+        &selection,
+        TYPE_UI,
+        WEIGHT_MEDIUM,
+        FG,
+        (combo_width - 36.).max(8.),
+    );
+    draw(
+        &picker,
+        trigger_rect.right() - 16.,
+        y,
+        15.,
+        if open { S::CollapseList } else { S::ExpandList },
+        if hot { FG } else { DIM },
+    );
+    button.widget_info(|| {
+        WidgetInfo::labeled(
+            WidgetType::ComboBox,
+            button.enabled(),
+            format!("播放设备，{selection}"),
+        )
+    });
+    button.clone().on_hover_text(&selection);
+    popup.show(|ui| {
+        let w = (combo_width - 8.).max(252.);
+        ui.set_width(w);
+        ui.spacing_mut().item_spacing.y = 2.;
+        ScrollArea::vertical()
+            .id_salt("output-device-list")
+            .max_height(216.)
+            .show(ui, |ui| {
+                let mut option = |id: Option<&str>, text: &str| {
+                    let clean = text.replace(['\n', '\r', '\t'], " ");
+                    let selected = desired.as_deref() == id;
+                    let resp = menu_item(ui, w, None, &clean, selected, false);
+                    if resp.clicked() {
+                        // Re-selecting default also reopens a changed OS endpoint.
+                        action = Some(Action::Select(id.map(str::to_owned)));
+                        ui.close();
+                    }
+                };
+                option(None, FOLLOW);
+                for device in &status.devices {
+                    option(Some(&device.id), &device.name);
                 }
-            };
-            option(None, FOLLOW);
-            for device in &status.devices {
-                option(Some(&device.id), &device.name);
-            }
-        })
-        .response
-        .on_hover_text(selection);
+            });
+    });
 
     let mut actions = ui.new_child(UiBuilder::new().id_salt("output-actions").max_rect(row));
     if status.refreshing || status.switching {

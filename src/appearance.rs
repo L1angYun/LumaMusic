@@ -205,6 +205,17 @@ fn scene_rate(ui: &mut Ui, row: Rect, fps: &mut u16, reduced: bool, glass: bool)
     let width = controls_width(row);
     caption(ui, row, "沉浸帧率", description, width);
     let track = center(row.right() - width / 2., row.center().y, width, 38.);
+    if glass {
+        crate::glass::segmented_track(ui, "settings-scene-rate", track, reduced);
+    } else {
+        ui.painter().rect(
+            track,
+            track.height() * 0.5,
+            BASE.blend(pale(14)),
+            Stroke::new(1_f32, pale(18)),
+            StrokeKind::Inside,
+        );
+    }
     let mut selector = ui.new_child(
         UiBuilder::new()
             .id_salt("settings-scene-rate")
@@ -217,10 +228,10 @@ fn scene_rate(ui: &mut Ui, row: Rect, fps: &mut u16, reduced: bool, glass: bool)
             .width(width)
             .height(track.height())
             .tab_gap(0.)
-            .track_color(BASE)
-            .indicator_color(ACC.gamma_multiply(0.19))
-            .stroke(glass)
-            .surface_alpha(f32::from(glass))
+            .track_color(Color32::TRANSPARENT)
+            .indicator_color(ACC.gamma_multiply(0.24))
+            .stroke(false)
+            .surface_alpha(0.)
             .dynamic_color(true)
             .shadow(false),
     );

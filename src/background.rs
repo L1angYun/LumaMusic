@@ -5,13 +5,19 @@
 //! `library.json`; when no picture is chosen (or the file can no longer be
 //! read) the app falls back to the solid `BASE` surface.
 use egui::{Context, TextureHandle, TextureOptions, Ui};
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 /// Longest side of the decoded background. Larger pictures are resampled once
 /// at load time so the GPU upload and the software backdrop copy stay bounded.
 const MAX_SIDE: u32 = 2048;
 
+static NEXT_BACKGROUND_ID: AtomicU64 = AtomicU64::new(1);
+
 pub(crate) struct Background {
+    id: u64,
     path: PathBuf,
     texture: TextureHandle,
 }
@@ -26,9 +32,14 @@ impl Background {
         let texture =
             crate::design::texture_image(ctx, "luma-background", color, TextureOptions::LINEAR);
         Ok(Self {
+            id: NEXT_BACKGROUND_ID.fetch_add(1, Ordering::Relaxed),
             path: path.to_path_buf(),
             texture,
         })
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.id
     }
 
     pub(crate) fn path(&self) -> &Path {
