@@ -20,6 +20,16 @@ fn row_height(viewport: f32) -> f32 {
         .clamp(58., 68.)
 }
 
+fn notes_preview(notes: &str, limit: usize) -> String {
+    let mut chars = notes.trim().chars();
+    let preview: String = chars.by_ref().take(limit).collect();
+    if chars.next().is_some() {
+        format!("{preview}…")
+    } else {
+        preview
+    }
+}
+
 fn section<const N: usize>(
     ui: &mut Ui,
     symbol: S,
@@ -356,6 +366,11 @@ impl App {
                 self.clear_history = true;
             }
 
+            ui.add_space(GROUP_GAP);
+            if self.online_update.is_enabled() {
+                self.updates_section(ui, height);
+            }
+
             ui.add_space(SPACE_16);
             ui.set_max_width((ui.available_width() - GUTTER).max(1.));
             ui.label(
@@ -398,8 +413,108 @@ impl App {
                 DIM,
                 about.width() - 210.,
             );
+            ui.add_space(6.);
+            let font_credit = ui.add(
+                Label::new(
+                    RichText::new("字体    MiSans（© Xiaomi）")
+                        .font(font(TYPE_META, WEIGHT_REGULAR))
+                        .color(DIM),
+                )
+                .sense(Sense::click()),
+            );
+            if font_credit.clicked() {
+                ui.ctx()
+                    .open_url(OpenUrl::new_tab("https://hyperos.mi.com/font/"));
+            }
             ui.add_space(16.);
         });
+    }
+
+    /// Software update controls live in settings; checks and downloads run off
+    /// the UI thread and only a verified setup is ever handed to the installer.
+    fn updates_section(&mut self, ui: &mut Ui, height: f32) {
+        let [auto_row, action_row] = section::<2>(
+            ui,
+            S::AppUpdate,
+            "软件更新",
+            height,
+            self.glass,
+            self.reduced,
+        );
+        let mut auto = self.online_update.auto_check();
+        if toggle(
+            ui,
+            auto_row,
+            "启动时自动检查",
+            "只查询 GitHub Releases，不会自动下载或安装",
+            &mut auto,
+        ) {
+            self.online_update.set_auto_check(auto);
+            self.dirty = true;
+        }
+        let offered = self.online_update.available().cloned();
+        caption(
+            ui,
+            action_row,
+            "更新状态",
+            &self.online_update.summary(),
+            216.,
+        );
+        let y = action_row.center().y;
+        if let Some(offered) = &offered
+            && pill(
+                ui,
+                center(action_row.right() - 170., y, 92., 32.),
+                Some(S::Link),
+                "查看发布",
+                false,
+            )
+        {
+            ui.ctx()
+                .open_url(OpenUrl::new_tab(offered.release_url.as_str()));
+        }
+        let action = self.online_update.action_label();
+        if self.online_update.can_action() {
+            let icon = match action {
+                "取消" => S::Close,
+                "安装并重启" => S::Ok,
+                "下载更新" | "重试下载" => S::Download,
+                _ => S::AppUpdate,
+            };
+            if pill(
+                ui,
+                center(action_row.right() - 58., y, 116., 32.),
+                Some(icon),
+                action,
+                true,
+            ) {
+                match action {
+                    "取消" => self.online_update.cancel_download(),
+                    "下载更新" | "重试下载" => self.online_update.start_download(ui.ctx()),
+                    "安装并重启" => {
+                        if let Err(error) = self.online_update.install(ui.ctx()) {
+                            self.say(error);
+                        }
+                    }
+                    _ => self.online_update.start_check(ui.ctx(), true),
+                }
+            }
+        }
+        if let Some(offered) = offered {
+            let notes = notes_preview(&offered.notes, 420);
+            if !notes.is_empty() {
+                ui.add_space(8.);
+                ui.add(
+                    Label::new(
+                        RichText::new(notes)
+                            .font(font(TYPE_META, WEIGHT_REGULAR))
+                            .color(DIM),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(4.);
+            }
+        }
     }
 
     /// Settings row for the custom full-window background. Returns `true`

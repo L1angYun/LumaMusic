@@ -51,6 +51,7 @@ mod source_key;
 mod sources;
 mod system_media;
 mod transcode;
+mod update;
 mod vinyl;
 mod visuals;
 mod water;

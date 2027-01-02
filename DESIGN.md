@@ -286,11 +286,11 @@ Luma Music 是给电脑上听歌的人做的原生桌面播放器：启动后直
 
 ## Typography
 
-**Display Font:** MiSans（Bold），回退 Microsoft YaHei（`msyhbd.ttc`）
-**Body Font:** MiSans（Regular / Medium），回退 Microsoft YaHei（`msyh.ttc`）
+**Display Font:** 内置 MiSans Bold，回退 Microsoft YaHei（`msyhbd.ttc`）
+**Body Font:** 内置 MiSans Regular / Medium，回退 Microsoft YaHei（`msyh.ttc`）
 **Label/Mono Font:** 与正文同一字体；没有单独等宽字体，时间码与数字使用等宽数字（tabular figures）
 
-**Character:** 中性、清晰、略带几何感的无衬线，中文优先。MiSans 提供三档字重（400 / 500 / 700），由 `src/design.rs` 从系统字体目录（Windows Fonts 与用户字体目录）加载，只接受含"歌"字字形的字体；缺失时回退微软雅黑，再回退 egui 默认字体。原生渲染通过平台字体度量（`typography::set_platform_metrics`）排版。
+**Character:** 中性、清晰、略带几何感的无衬线，中文优先。MiSans 提供三档字重（400 / 500 / 700），三份原字体文件位于 `resources/fonts/` 并由 `src/design.rs` 通过 `include_bytes!` 内嵌，运行时只接受含"歌"字字形的字体；内置字体不可用时才从系统字体目录回退微软雅黑，其余缺字由 egui 默认字体补足。原生渲染通过平台字体度量（`typography::set_platform_metrics`）排版。
 
 **字号刻度：** 界面外壳只用令牌档位：11（`TYPE_TINY`）、12（`TYPE_NOTE`）、12.5（`TYPE_CAPTION`）、13（`TYPE_META`）、14（`TYPE_UI`）、14.5（`TYPE_CARD`）、15（`TYPE_ROW`）、16（`TYPE_INPUT`）、19（`TYPE_EMPTY_TITLE`）、20（`TYPE_SECTION`）、28（`TYPE_PAGE`）；沉浸页的 23.5×unit 与歌词层（逐字/对齐/浮窗）保留各自的排版刻度。主要档位是 12 / 14 / 16 / 20 / 28；40px 当前没有使用，不列入基线；不得在组件里写新的字号字面量。
 
@@ -313,7 +313,7 @@ Luma Music 是给电脑上听歌的人做的原生桌面播放器：启动后直
 
 **The Ellipsis Rule.** 所有单行标签走共享的 `LabelLayout::single_line`：超长省略号截断并附完整文本 tooltip；双行标题用 `two_line_title`。不要靠缩小字号把字塞进去。
 
-**The System-Face Rule.** 字体来自系统（MiSans 优先，微软雅黑兜底），不随安装包分发。缺字时不要用图标字体冒充文字；中文不做额外字距（letter-spacing 0），不使用全大写装饰。
+**The Embedded-Face Rule.** 界面字体随应用分发：`resources/fonts/` 的三档 MiSans 原文件保持未修改，许可文本同目录保存，安装包附带的 `THIRD_PARTY_NOTICES.txt` 列出内置字体与许可；源码包含同样字体原文件与许可。设置页注明使用 MiSans 并链接到字体主页。不得拆包字体单独分发；内置字体不可用时回退微软雅黑，其余缺字使用 egui 默认字体，不要用图标字体冒充文字；中文不做额外字距（letter-spacing 0），不使用全大写装饰。
 
 ## Layout
 
@@ -447,6 +447,7 @@ Luma Music 是给电脑上听歌的人做的原生桌面播放器：启动后直
 - 「外观与动态」六行：液态玻璃、音频响应强度、沉浸帧率、减少动态效果、稳定刷新、背景图片。背景图片行有图时显示「已设置：<文件名>」并排 `清除`（72×32）与 `选择图片`（112×32）两个胶囊，空态只留 `选择图片` 与说明「选一张本地图片铺满应用；不选则使用纯色」；选择走系统文件对话框（PNG/JPEG/WebP/BMP/GIF），写入 `settings.background`。
 - 分组标题：图标 18 星蓝、标题 15 Medium `starlight`，标题区 32 高。
 - 页面滚动启用 overscroll 与动画时长（减少动态时关闭）；设置行内可点区域扩展到 `(8, −3)` 以覆盖整行，但键盘焦点只留在原生控件上。
+- 「软件更新」：自动检查开关（默认开启，只查询 GitHub Releases 最新稳定版，不自动下载安装）、当前状态、发布说明、安装包大小与下载进度；「查看发布」打开版本页，「检查更新 / 下载更新 / 取消 / 安装并重启」随状态切换。下载只使用最近一次检查返回的 GH 资产地址与 SHA-256，校验通过才提供安装；安装交接给静默安装器并保留 `LumaData`，失败说明欠什么和下一步。
 
 ### Dock（签名组件）
 - **几何：** 见 Layout；`margin = clamp(窗口宽×0.028, 24, 46)`，岛宽上限 1320，高 82，底距 16，圆角 29。

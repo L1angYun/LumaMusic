@@ -26,8 +26,9 @@ class ReleaseBoundaryTests(unittest.TestCase):
                      "crates/luma-codec/src/dts/xll/frame.rs",
                      "src/session.rs", "crates/luma-core/src/lib.rs", "docs/verification-05.md",
                      "src/background.rs", "src/lyric_layer.rs", "docs/verification-08.md", "docs/verification-09.md", "docs/verification-10.md", "docs/verification-11.md",
-                     "docs/verification-12.md", "docs/verification-13.md", "docs/verification-14.md", "docs/verification-15.md", "docs/verification-16.md", "docs/verification-17.md", "docs/verification-18.md",
-                     "build.rs", "DESIGN.md", "resources/luma.ico", "resources/luma-1024.png"):
+                     "docs/verification-12.md", "docs/verification-13.md", "docs/verification-14.md", "docs/verification-15.md", "docs/verification-16.md", "docs/verification-17.md", "docs/verification-18.md", "docs/verification-19.md",
+                     "build.rs", "DESIGN.md", "resources/luma.ico", "resources/luma-1024.png",
+                     "src/update.rs", notices.FONT_NOTICE, *notices.FONT_FILES):
             package.check_source_path(package.ROOT, path)
         for path in package.INSTALLER_SOURCES:
             self.assertTrue((package.ROOT / path).is_file(), path)
@@ -59,7 +60,8 @@ class ReleaseBoundaryTests(unittest.TestCase):
                      "crates/luma-codec/other.txt", "crates/luma-codec/src/ac4/aspx/input.bin",
                      "crates/luma-codec/src/ac4/acpl/etsi.zip", "crates/luma-codec/src/ac4/asf/input.ts",
                      "crates/luma-codec/src/dts/xll/input.bin", "crates/luma-codec/src/dts/xll/notes.txt",
-                     "resources/luma-icon.py", "resources/other.png", "resources/notes.txt"):
+                     "resources/luma-icon.py", "resources/other.png", "resources/notes.txt",
+                     "resources/fonts/extra.ttf", "resources/fonts/notes.md"):
             with self.subTest(path=path), self.assertRaises(ValueError):
                 package.check_source_path(package.ROOT, path)
 
@@ -100,6 +102,7 @@ class ReleaseBoundaryTests(unittest.TestCase):
                  for path in notices.MIUIX_NOTICES}
         files[notices.QM_NOTICE] = b"YAQMC/qm-api-rs GPL-3.0-or-later"
         files[notices.AC4_NOTICE] = (notices.ROOT / notices.AC4_NOTICE).read_bytes()
+        files[notices.FONT_NOTICE] = (notices.ROOT / notices.FONT_NOTICE).read_bytes()
         files["vendor/miuix/licenses/local.log"] = b"unapproved"
         with patch.object(notices, "dependencies", return_value=({"version": "1"}, [miuix])), \
                 patch.object(Path, "read_text", side_effect=AssertionError("working tree read")):
@@ -113,6 +116,8 @@ class ReleaseBoundaryTests(unittest.TestCase):
             self.assertIn("ETSI TS 102 114 V1.6.1", text)
             self.assertIn("ADPCM and HF VQ", text)
             self.assertIn(files[notices.AC4_NOTICE].decode().replace("\r\n", "\n").strip(), text)
+            self.assertIn("MiSans 4.003", text)
+            self.assertIn(files[notices.FONT_NOTICE].decode("utf-8-sig").replace("\r\n", "\n").strip(), text)
             for path in notices.MIUIX_NOTICES:
                 self.assertIn(f"committed {path}", text)
             del files["vendor/miuix/LICENSE"]
@@ -129,7 +134,7 @@ class ReleaseBoundaryTests(unittest.TestCase):
                 notices.generate(source_files=files)
 
     @staticmethod
-    def installer_payload(version="0.11.5", manifest=None):
+    def installer_payload(version="0.11.6", manifest=None):
         files = {"LumaMusic.exe": b"MZapp", "Uninstall.exe": b"MZuninstall",
                  "README.md": b"readme", "LICENSE": b"license",
                  "THIRD_PARTY_NOTICES.txt": b"notices"}

@@ -7,6 +7,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use luma_installer::engine::{self, InstallError, InstallOptions, InstallSummary, MigrateMode};
 use luma_installer::gui::{self, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, Ui, UiEvent};
@@ -28,6 +29,8 @@ const USAGE: &str = "Luma Music 安装程序\n\
   --migrate-from <路径>    从指定的便携版 LumaData 目录迁移数据\n\
   --no-migrate             不迁移便携版数据\n\
   --force-close            静默安装时自动关闭正在运行的 Luma Music\n\
+  --relaunch               静默安装成功后启动 Luma Music\n\
+  --wait-pid <PID>         开始安装前等待指定进程退出\n\
   --help                   显示此帮助\n\
   --version                显示版本\n\
 \n\
@@ -46,6 +49,8 @@ struct Cli {
     migrate_from: Option<String>,
     no_migrate: bool,
     force_close: bool,
+    relaunch: bool,
+    wait_pid: Option<u32>,
 }
 
 impl Default for Cli {
@@ -60,6 +65,8 @@ impl Default for Cli {
             migrate_from: None,
             no_migrate: false,
             force_close: false,
+            relaunch: false,
+            wait_pid: None,
         }
     }
 }
@@ -105,6 +112,16 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
             }
             "--no-migrate" => cli.no_migrate = true,
             "--force-close" => cli.force_close = true,
+            "--relaunch" => cli.relaunch = true,
+            "--wait-pid" => {
+                let raw = next_value(args, &mut index, inline, &name)?;
+                let pid = raw
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|pid| *pid != 0)
+                    .ok_or_else(|| "选项 --wait-pid 需要有效的进程 ID。".to_string())?;
+                cli.wait_pid = Some(pid);
+            }
             "--help" | "-h" | "/?" | "/h" => cli.help = true,
             "--version" | "-V" => cli.version = true,
             other => return Err(format!("未知选项：{other}")),
@@ -185,6 +202,47 @@ fn real_main() -> i32 {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Result<Cli, String> {
+        parse_args(
+            &values
+                .iter()
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    #[test]
+    fn updater_flags_are_parsed() {
+        let cli = args(&[
+            "/S",
+            "--dir",
+            "C:\\Luma",
+            "--no-migrate",
+            "--no-shortcuts",
+            "--force-close",
+            "--relaunch",
+            "--wait-pid",
+            "4321",
+        ])
+        .unwrap();
+        assert!(cli.silent);
+        assert!(cli.force_close);
+        assert!(cli.relaunch);
+        assert!(cli.no_migrate);
+        assert!(!cli.desktop && !cli.start_menu);
+        assert_eq!(cli.wait_pid, Some(4321));
+        assert_eq!(cli.dir.as_deref(), Some("C:\\Luma"));
+        assert_eq!(args(&["--wait-pid=99"]).unwrap().wait_pid, Some(99));
+        assert!(args(&["--wait-pid", "0"]).is_err());
+        assert!(args(&["--wait-pid", "abc"]).is_err());
+        assert!(args(&["--wait-pid"]).is_err());
+    }
+}
+
 fn run_silent(payload: &EmbeddedPayload, cli: &Cli) -> i32 {
     let target = match resolve_dir(cli) {
         Ok(target) => target,
@@ -200,6 +258,13 @@ fn run_silent(payload: &EmbeddedPayload, cli: &Cli) -> i32 {
     } else {
         MigrateMode::Auto
     };
+    if let Some(pid) = cli.wait_pid {
+        // The updater starts setup before closing Luma, then exits. Wait for
+        // that exact installed executable so its data is saved before files
+        // are replaced; force_close below still handles a slow shutdown.
+        let exe = target.join(luma_installer::uninstall_core::APP_EXE);
+        sys::wait_for_process_at_path(pid, &exe, Duration::from_secs(15));
+    }
     let options = InstallOptions {
         target_dir: target,
         start_menu: cli.start_menu,
@@ -219,6 +284,15 @@ fn run_silent(payload: &EmbeddedPayload, cli: &Cli) -> i32 {
             );
             for warning in &summary.warnings {
                 eprintln!("提示：{warning}");
+            }
+            if cli.relaunch {
+                let exe = summary
+                    .install_dir
+                    .join(luma_installer::uninstall_core::APP_EXE);
+                if let Err(error) = sys::launch_detached(&exe, &[], Some(&summary.install_dir)) {
+                    eprintln!("安装成功，但无法启动 Luma Music：{error}");
+                    return 1;
+                }
             }
             0
         }

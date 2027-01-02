@@ -28,6 +28,12 @@ MPL_NOTICE = "tools/licenses/MPL-2.0.txt"
 AC4_NOTICE = "crates/luma-codec/LICENSE-oxideav-ac4.txt"
 # Upstream oxideav-ac4 0.0.11 LICENSE, normalized to UTF-8 with LF.
 AC4_LICENSE_SHA256 = "4ecae6b086e0d2663c8629e7d3d7ab7d8b39958e8853f9e1371159499a0c3bf2"
+FONT_FILES = (
+    "resources/fonts/MiSans-Regular.ttf",
+    "resources/fonts/MiSans-Medium.ttf",
+    "resources/fonts/MiSans-Bold.ttf",
+)
+FONT_NOTICE = "resources/fonts/MiSans-LICENSE.txt"
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 QM_NOTICE = "docs/qm-api-notices.md"
 QM_CRATE = "qqmusic-api"
@@ -222,8 +228,11 @@ def generate(*, qm_notice=None, source_files=None):
     ac4_license = read_text(ROOT / AC4_NOTICE, source_files)
     if sha256((ac4_license + "\n").encode("utf-8")).hexdigest() != AC4_LICENSE_SHA256:
         raise ValueError(f"Unexpected oxideav-ac4 license in {AC4_NOTICE}")
+    font_notice = read_text(ROOT / FONT_NOTICE, source_files)
+    if "MiSans" not in font_notice or "Xiaomi" not in font_notice:
+        raise ValueError(f"Invalid MiSans license in {FONT_NOTICE}")
     app, packages = dependencies()
-    texts = {}
+    texts = {font_notice: 1}
     entries = []
     references = {}
     allocator_license = None
@@ -283,6 +292,12 @@ def generate(*, qm_notice=None, source_files=None):
         "D129 symbols cross-checked against V1.2.1. The ADPCM and HF VQ",
         "entries were measured from synthetic test signals using FFmpeg",
         "dca as a local reference. No FFmpeg code is bundled here.",
+        "",
+        "Bundled font | MiSans 4.003 (Regular, Medium, Bold) | Xiaomi MiSans Font License",
+        "Copyright © 2020-2023 Beijing Xiaomi Mobile Software Co.,Ltd. All Rights Reserved.",
+        "https://hyperos.mi.com/font/",
+        "Unmodified font files are embedded in Luma Music for interface text.",
+        f"License text | {FONT_NOTICE}",
         "",
         "Cargo packages",
         "License declarations are reproduced from Cargo metadata.",

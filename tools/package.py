@@ -98,6 +98,7 @@ PUBLIC_DIRECTORIES = {
     "crates/luma-installer/uninstaller/src": {".rs"},
     "docs": {".md"},
     "resources": {".ico", ".png"},
+    "resources/fonts": {".ttf", ".txt"},
 }
 PRIVATE_DIRS = {
     ".git", ".ssh", ".gnupg", "checks", "dist", "lumadata", "target",
@@ -165,6 +166,9 @@ def check_source_path(repo, path):
     if repo == ROOT and path not in PUBLIC_FILES:
         if rel.suffix not in PUBLIC_DIRECTORIES.get(rel.parent.as_posix(), ()):
             raise ValueError(f"Unexpected source entry {path}")
+    if repo == ROOT and rel.parent.as_posix() == "resources/fonts":
+        if path not in {notices.FONT_NOTICE, *notices.FONT_FILES}:
+            raise ValueError(f"Unexpected font entry {path}")
     if repo == VENDOR and rel.suffix.casefold() == ".py":
         if rel.parent.as_posix() not in {"tools", "tools/compose-reference"}:
             raise ValueError(f"Unexpected upstream Python entry {path}")
@@ -404,7 +408,8 @@ def main():
                      "docs/qqmusic.md", "docs/qq-access.md", "docs/catalog.md",
                      "docs/verification-05.md", "docs/verification-06.md", "docs/verification-07.md",
                      "docs/verification-08.md", "docs/verification-09.md", "docs/verification-10.md", "docs/verification-11.md",
-                     "docs/verification-12.md", "docs/verification-13.md", "docs/verification-14.md", "docs/verification-15.md", "docs/verification-16.md", "docs/verification-17.md", "docs/verification-18.md", "build.rs", "DESIGN.md", "resources/luma.ico",
+                     "docs/verification-12.md", "docs/verification-13.md", "docs/verification-14.md", "docs/verification-15.md", "docs/verification-16.md", "docs/verification-17.md", "docs/verification-18.md", "docs/verification-19.md", "build.rs", "DESIGN.md", "resources/luma.ico",
+                     "src/update.rs", notices.FONT_NOTICE, *notices.FONT_FILES,
                      "vendor/miuix/Cargo.toml", "vendor/miuix/src/lib.rs",
                      *(f"vendor/miuix/{filename}" for filename in notices.MIUIX_NOTICES)):
         if not files.get(required):

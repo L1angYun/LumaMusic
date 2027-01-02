@@ -343,15 +343,38 @@ pub fn setup_native(ctx: &Context) {
     typography::set_platform_metrics(ctx, cfg!(windows));
 }
 
+const EMBEDDED_FONTS: &[(&str, &[u8])] = &[
+    (
+        "MiSans-Regular.ttf",
+        include_bytes!("../resources/fonts/MiSans-Regular.ttf"),
+    ),
+    (
+        "MiSans-Medium.ttf",
+        include_bytes!("../resources/fonts/MiSans-Medium.ttf"),
+    ),
+    (
+        "MiSans-Bold.ttf",
+        include_bytes!("../resources/fonts/MiSans-Bold.ttf"),
+    ),
+];
+
+fn embedded_face(file: &str) -> Option<egui::FontData> {
+    let (_, bytes) = EMBEDDED_FONTS.iter().find(|(name, _)| *name == file)?;
+    let face = typography::font_from_bytes(bytes.to_vec(), 0)?;
+    typography::font_has_glyph(&face, '歌').then_some(face)
+}
+
 fn player_fonts(dirs: &[PathBuf]) -> FontDefinitions {
     let mut defs = FontDefinitions::default();
     let fallback = defs.families[&FontFamily::Proportional].clone();
     let mut load = |files: &[&'static str]| {
         files.iter().find_map(|&file| {
-            let data = dirs.iter().find_map(|dir| {
-                let bytes = std::fs::read(dir.join(file)).ok()?;
-                let face = typography::font_from_bytes(bytes, 0)?;
-                typography::font_has_glyph(&face, '歌').then_some(face)
+            let data = embedded_face(file).or_else(|| {
+                dirs.iter().find_map(|dir| {
+                    let bytes = std::fs::read(dir.join(file)).ok()?;
+                    let face = typography::font_from_bytes(bytes, 0)?;
+                    typography::font_has_glyph(&face, '歌').then_some(face)
+                })
             })?;
             defs.font_data.insert(file.into(), Arc::new(data));
             Some(file)
@@ -360,8 +383,8 @@ fn player_fonts(dirs: &[PathBuf]) -> FontDefinitions {
     let regular = load(&["MiSans-Regular.ttf", "MiSans-Regular.otf"]);
     let medium = load(&["MiSans-Medium.ttf", "MiSans-Medium.otf"]);
     let bold = load(&["MiSans-Bold.ttf", "MiSans-Bold.otf"]);
-    // Regular and Medium can share a single installed face, including the
-    // large fallback collection. Preserve an actual bold face when available.
+    // MiSans ships with the executable so installed fonts are only a last
+    // resort. Regular and Medium can share one face; keep bold when present.
     let primary = regular.or(medium);
     let normal = primary.or_else(|| load(&["msyh.ttc"]));
     let bold = bold.or_else(|| load(&["msyhbd.ttc"])).or(medium).or(normal);
@@ -1479,10 +1502,38 @@ mod tests {
     }
 
     #[test]
-    fn native_renderer_falls_back_for_every_weight_without_system_fonts() {
+    fn embedded_misans_is_ready_without_system_fonts() {
+        let defs = player_fonts(&[]);
+        let first = |family: FontFamily| {
+            defs.families[&family]
+                .first()
+                .map(|name| name.as_str())
+                .unwrap_or_default()
+        };
+        assert_eq!(first(FontFamily::Proportional), "MiSans-Regular.ttf");
+        assert_eq!(
+            first(FontFamily::Name("Medium".into())),
+            "MiSans-Medium.ttf"
+        );
+        assert_eq!(first(FontFamily::Name("Bold".into())), "MiSans-Bold.ttf");
+        for name in ["MiSans-Regular.ttf", "MiSans-Medium.ttf", "MiSans-Bold.ttf"] {
+            assert!(defs.font_data.contains_key(name), "missing embedded {name}");
+        }
+    }
+
+    #[test]
+    fn native_renderer_falls_back_for_every_weight_without_misans() {
         let ctx = Context::default();
         setup_native(&ctx);
-        ctx.set_fonts(player_fonts(&[]));
+        let mut plain = FontDefinitions::default();
+        let fallback = plain.families[&FontFamily::Proportional].clone();
+        plain
+            .families
+            .insert(FontFamily::Name("Medium".into()), fallback.clone());
+        plain
+            .families
+            .insert(FontFamily::Name("Bold".into()), fallback);
+        ctx.set_fonts(plain);
         let output = ctx.run(RawInput::default(), |ctx| {
             CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
                 assert!(!typography::uses_platform_metrics(ui));

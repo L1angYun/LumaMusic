@@ -149,6 +149,7 @@ pub struct App {
     add_to: Option<usize>,
     clear_history: bool,
     updates: playlist_update::Updates,
+    online_update: crate::update::Updates,
     relocation: Option<relink::Review>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -399,6 +400,10 @@ impl App {
             add_to: None,
             clear_history: false,
             updates: Default::default(),
+            online_update: crate::update::Updates::new(
+                s["check_updates"].as_bool().unwrap_or(true),
+                capture.is_none() && !cfg!(test),
+            ),
             relocation: None,
             tx,
             rx,
@@ -597,6 +602,7 @@ impl App {
             "remember":self.remember, "mode":self.mode, "volume":self.volume,
             "glass":self.glass, "intensity":self.intensity, "scene_fps":self.scene_fps,
             "cycle":self.cycle_mode, "reduced":self.reduced, "steady_desktop":self.steady,
+            "check_updates":self.online_update.auto_check(),
             "background":self.background.as_ref().map(|b| b.path().to_path_buf())
         })
     }
@@ -1050,6 +1056,11 @@ impl App {
         self.poll_qq(ctx);
         self.poll_download(ctx);
         self.poll_account(ctx);
+        self.online_update.poll();
+        if let Some(notice) = self.online_update.take_notice() {
+            self.say(notice);
+        }
+        crate::update::maybe_auto_start(ctx, &mut self.online_update);
         if self
             .timer
             .take_if_due(now, self.loaded && self.engine.ended())
