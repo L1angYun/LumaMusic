@@ -121,6 +121,9 @@ pub struct Karaoke {
     // and scrub previews; absorbed into `offset` immediately if the user drags.
     visual_glide: f32,
     reanchor: ReanchorMode,
+    // Monotonic forward display clock during continuous playback so tiny audio
+    // jitter inside (-0.025..=0.8) never steps word progress backwards.
+    mono_position: Option<f32>,
     last_drawn: Vec<DrawnRow>,
     last_active: Option<usize>,
     departing: Option<Departing>,
@@ -144,6 +147,7 @@ impl Karaoke {
         self.pressed_time = None;
         self.fling = 0.;
         self.visual_glide = 0.0;
+        self.mono_position = None;
         self.reanchor = ReanchorMode::Hard;
     }
 
@@ -158,6 +162,7 @@ impl Karaoke {
         self.browsing_until = 0.0;
         self.pressed_time = None;
         self.fling = 0.;
+        self.mono_position = None;
         self.reanchor = ReanchorMode::Smooth;
     }
 
@@ -170,6 +175,7 @@ impl Karaoke {
         self.browsing_until = 0.0;
         self.pressed_time = None;
         self.fling = 0.;
+        self.mono_position = None;
         self.reanchor = ReanchorMode::Scrub;
     }
 
@@ -183,6 +189,7 @@ impl Karaoke {
         self.velocity = 0.0;
         self.trail = 0.0;
         self.visual_glide = 0.0;
+        self.mono_position = None;
         if self.departing.is_none() && !self.last_drawn.is_empty() {
             self.departing = Some(Departing {
                 rows: std::mem::take(&mut self.last_drawn),
@@ -270,12 +277,12 @@ impl Karaoke {
                 row.galley.clone(),
                 LineStyle {
                     alpha,
+                    unlit_alpha: alpha,
+                    lit_alpha: alpha,
+                    halo_alpha: 0.0,
                     blur,
                     cursor: None,
                     reduced,
-                    playing: false,
-                    play_mix: 0.0,
-                    scale: 1.0,
                     companion_alpha: 1.0,
                     fade: row.fade,
                 },
@@ -449,6 +456,19 @@ impl Karaoke {
                 self.smooth_seek();
             }
         }
+        // Keep a forward-monotonic display position during continuous playback
+        // so sub-25ms audio clock jitter never walks word progress backwards.
+        // Explicit seeks, scrubs, jumps, or track swaps reset it immediately.
+        let sweep_position = if jump || sctx.scrubbing || self.reanchor != ReanchorMode::None {
+            self.mono_position = Some(position);
+            position
+        } else {
+            let clamped = self
+                .mono_position
+                .map_or(position, |prev| prev.max(position));
+            self.mono_position = Some(clamped);
+            clamped
+        };
         self.was_playing = playing;
         self.previous_time = position;
         let mut anchor = self.anchor.unwrap_or(active).min(lines.len() - 1);
@@ -977,8 +997,9 @@ impl Karaoke {
         }
 
         // Paint visible lyric rows with continuous tidal focus, staggered swap
-        // arrival, delayed companion bloom, subtle active scale, and scrub cue.
+        // arrival, delayed companion bloom, steady typography, and scrub cue.
         self.last_drawn.clear();
+        let pause_dim = egui::lerp(0.92..=1.0, play_mix);
         let fade = if timed {
             rect.height() * 0.135
         } else {
@@ -996,10 +1017,10 @@ impl Karaoke {
             let raw_target = if browsing || reduced || !playing || jump {
                 f32::from(selected)
             } else if selected {
-                entering_focus(position - line.time, !line.words.is_empty())
+                entering_focus(sweep_position - line.time, !line.words.is_empty())
             } else if index < active {
                 let end = explicit_phrase_end(line).map_or(focus_start, |t| t.max(focus_start));
-                leaving_focus(position - end, row.distance)
+                leaving_focus(sweep_position - end, row.distance)
             } else {
                 0.0
             };
@@ -1051,21 +1072,24 @@ impl Karaoke {
             let origin = pos2(row.origin.x, row.origin.y + enter_shift);
 
             // Cinematic depth-of-field luminance blending smoothly with browse mode.
+            // Peak matches UNLIT_FLOOR (0.54) so entering a word-timed line never
+            // double-dims unsung characters.
             let synced_base = if !timed {
                 0.89
             } else {
-                let depth_drop = 0.28 * smooth((row.distance.abs() - 0.72) / 2.25);
+                let depth_drop = 0.26 * smooth((row.distance.abs() - 0.72) / 2.25);
                 let past_dim = if row.distance < -0.45 {
-                    0.045 * smooth((-row.distance - 0.45) / 1.2)
+                    0.04 * smooth((-row.distance - 0.45) / 1.2)
                 } else {
                     0.0
                 };
-                (0.58 - depth_drop - past_dim).clamp(0.24, 0.62)
+                (UNLIT_FLOOR - depth_drop - past_dim).clamp(0.24, 0.58)
             };
-            let mut alpha = egui::lerp(synced_base..=0.76, browse_mix);
-            alpha += (1.0 - alpha) * focus_amount;
+            let base_alpha = egui::lerp(synced_base..=0.76, browse_mix);
+            let active_dim = if selected && timed { pause_dim } else { 1.0 };
+            let mut alpha = base_alpha + (1.0 - base_alpha) * focus_amount;
             alpha += (0.92 - alpha).max(0.0) * intent;
-            alpha *= enter_alpha;
+            alpha *= enter_alpha * active_dim;
 
             // Smooth camera rack-focus defocus: clears smoothly on focus, hover, or browse.
             let blur = if reduced {
@@ -1074,13 +1098,6 @@ impl Karaoke {
                 let raw_blur =
                     (size * 0.068).min(2.75) * smooth((row.distance.abs() - 0.58) / 1.95);
                 raw_blur * (1.0 - browse_mix) * (1.0 - focus_amount) * (1.0 - intent)
-            };
-
-            // Subtle active-line depth prominence (+3% scale anchored at left-center).
-            let row_scale = if reduced || !timed {
-                1.0
-            } else {
-                1.0 + 0.030 * focus_amount * (1.0 - browse_mix)
             };
 
             // Delayed translation / romanization luminance lift.
@@ -1116,9 +1133,27 @@ impl Karaoke {
             }
 
             let cursor = if selected && !line.words.is_empty() {
-                Some(sweep_at(line, position, cue.until))
+                Some(sweep_at(line, sweep_position, cue.until))
             } else {
                 None
+            };
+
+            // Word-timed line luminance: unsung characters remain seamlessly at
+            // `base_alpha` -> `UNLIT_FLOOR` (no double-dimming dip on entry),
+            // while sung characters rise cleanly to `1.0 * enter_alpha * pause_dim`.
+            // Pausing gently settles the whole active line uniformly (0.92..1.0)
+            // without shifting or erasing the sung/unsung boundary.
+            let (unlit_alpha, lit_alpha, halo_alpha) = if let Some(sweep) = cursor {
+                let onset_mix = if reduced { 1.0 } else { sweep.onset };
+                let unlit_target = egui::lerp(UNLIT_FLOOR..=0.76, browse_mix);
+                let unlit =
+                    egui::lerp(base_alpha..=unlit_target, focus_amount) * enter_alpha * pause_dim;
+                let peak = (enter_alpha * pause_dim).max(unlit);
+                let lit = egui::lerp(unlit..=peak, onset_mix);
+                let halo = enter_alpha * pause_dim * onset_mix;
+                (unlit, lit, halo)
+            } else {
+                (alpha, alpha, 0.0)
             };
 
             self.last_drawn.push(DrawnRow {
@@ -1135,12 +1170,12 @@ impl Karaoke {
                 row.galley,
                 LineStyle {
                     alpha,
+                    unlit_alpha,
+                    lit_alpha,
+                    halo_alpha,
                     blur,
                     cursor,
                     reduced,
-                    playing,
-                    play_mix,
-                    scale: row_scale,
                     companion_alpha,
                     fade,
                 },
@@ -1701,40 +1736,14 @@ fn reading_offset(rect: Rect, focus: f32, first_height: f32, height: f32, progre
     }
 }
 
-// Work in Unicode scalar units, the same coordinate system as egui's glyphs.
-// This preserves inter-word spaces and words split across two visual rows.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Emphasis {
-    start: usize,
-    end: usize,
-    strength: f32,
-}
-
-// Apple Music's word-level emphasis: every timed syllable glows while it is
-// being sung, and a held note glows stronger than a quick one. Requiring a
-// syllable to outlast a beat made the effect vanish for most of a song; only
-// a word without a known end stays flat, because it has no span to follow.
-fn emphasis_factor(duration: f32, chars: f32, known: bool) -> f32 {
-    if !known || chars <= 0. || !duration.is_finite() || duration <= 0. {
-        return 0.;
-    }
-    let held = ((duration - 0.18) / 0.82).clamp(0., 1.);
-    EMPHASIS_FLOOR + (1. - EMPHASIS_FLOOR) * held
-}
-
-fn faded(span: Emphasis, amount: f32) -> Option<Emphasis> {
-    let strength = span.strength * amount;
-    (strength > 0.001).then_some(Emphasis { strength, ..span })
-}
-
-// The emphasized word grows by at most 7%. Its halo is two rings of offset
-// glyph copies, so the whole effect stays on the CPU font atlas and needs no
-// off-screen blur. Weights are deliberately small; overlap near the outline
-// builds the soft bloom while the center glyphs stay crisp and untouched.
-const EMPHASIS_SCALE: f32 = 0.07;
-const EMPHASIS_FLOOR: f32 = 0.55;
-const EMPHASIS_HALO_INNER: f32 = 0.06;
-const EMPHASIS_HALO_OUTER: f32 = 0.025;
+// Monotonic word-by-word illumination without glyph or line scaling.
+// Unsung letters rest cleanly at UNLIT_FLOOR; sung letters rise smoothly to
+// full brightness with a restrained soft edge (SWEEP_SOFTNESS) and a quiet,
+// non-retreating luminous halo behind already-sung glyphs only.
+const UNLIT_FLOOR: f32 = 0.54;
+const SWEEP_SOFTNESS: f32 = 1.25;
+const SUNG_HALO_INNER: f32 = 0.030;
+const SUNG_HALO_OUTER: f32 = 0.011;
 const HALO_DIRECTIONS: [(f32, f32); 8] = [
     (1., 0.),
     (-1., 0.),
@@ -1762,13 +1771,9 @@ const HALO_DIRECTIONS: [(f32, f32); 8] = [
 pub(crate) struct Sweep {
     chars: f32,
     moving: bool,
-    // Independent of sung character count, so the accent can settle during
-    // an explicit rest without illuminating the next word.
-    lift: f32,
-    // The word being sung when its end is known. The glow fades to zero inside
-    // the word, so the next syllable starts from the same zero and the light
-    // never steps back to an earlier word. Not part of the sweep clock.
-    emphasis: Option<Emphasis>,
+    // Smooth 0..1 onset ramp from `line.time` over 70ms so merged word timing
+    // that starts slightly before the line boundary still enters smoothly.
+    onset: f32,
 }
 
 impl Sweep {
@@ -1783,10 +1788,31 @@ impl Sweep {
     }
 }
 
+/// Monotonic per-vertex illumination in [0, 1] for glyph `char_index` at
+/// normalized horizontal coordinate `frac_x` in [0, 1].
+///
+/// Continuous at u=0 (0.0 across entire glyph, zero bleed into next unsung
+/// word) and u=1 (1.0 across entire glyph, zero unfinished trailing edge
+/// before rests), and strictly non-decreasing in `local_cursor` independent
+/// of `moving` or `play_mix`.
+fn glyph_lit(local_cursor: f32, char_index: usize, frac_x: f32, reduced: bool) -> f32 {
+    let u = local_cursor - char_index as f32;
+    if u <= 0.0 {
+        return 0.0;
+    }
+    if u >= 1.0 {
+        return 1.0;
+    }
+    if reduced {
+        return f32::from(u >= 0.5);
+    }
+    smooth((u * (1.0 + SWEEP_SOFTNESS) - frac_x) / SWEEP_SOFTNESS)
+}
+
 pub(crate) fn sweep_at(line: &Line, position: f32, next: f32) -> Sweep {
     let mut count = 0.0;
-    let mut tail = 0.;
     let line_end = declared_line_end(line);
+    let onset = smooth(((position - line.time) / 0.07).clamp(0.0, 1.0));
     // A new vocal may start before this one finishes. Keep the explicitly
     // timed tail, but never stretch an untimed syllable over another line.
     let limit = explicit_phrase_end(line).unwrap_or(next);
@@ -1819,52 +1845,30 @@ pub(crate) fn sweep_at(line: &Line, position: f32, next: f32) -> Sweep {
             .unwrap_or_else(|| *start + (len * 0.21).max(1.2))
             .min(boundary);
         if position < end {
-            let duration = end - *start;
-            // Merged word timing may place the first syllable up to a beat
-            // before its line's timestamp. Its glow still rises from zero when
-            // the line becomes active, so it never flashes already lit.
-            let onset = (*start).max(line.time);
-            let attack = smooth((position - onset) / 0.09);
-            // Finish the glow inside its own word so the handover to the next
-            // syllable starts from the same zero, never from a leftover.
-            let release = smooth((end - position) / 0.12);
-            let sustain = smooth((duration - 0.55) / 0.65);
-            let held = 0.78 + 0.22 * sustain;
-            let factor = emphasis_factor(duration, len, known.is_some());
-            let emphasis = faded(
-                Emphasis {
-                    start: count as usize,
-                    end: (count + len) as usize,
-                    strength: factor * attack * release,
-                },
-                1.,
-            );
+            let frac = ((position - *start) / (end - *start).max(0.001)).clamp(0.0, 1.0);
             return Sweep {
-                chars: count + len * (position - start) / (end - start).max(0.001),
+                chars: count + len * frac,
                 moving: true,
-                lift: (tail + attack * (1. - tail)) * held,
-                emphasis,
+                onset,
             };
         }
         count += len;
-        tail = 1. - smooth((position - end) / 0.13);
     }
     Sweep {
         chars: count,
         moving: false,
-        lift: tail,
-        emphasis: None,
+        onset,
     }
 }
 
 struct LineStyle {
     alpha: f32,
+    unlit_alpha: f32,
+    lit_alpha: f32,
+    halo_alpha: f32,
     blur: f32,
     cursor: Option<Sweep>,
     reduced: bool,
-    playing: bool,
-    play_mix: f32,
-    scale: f32,
     companion_alpha: f32,
     fade: f32,
 }
@@ -1872,31 +1876,17 @@ struct LineStyle {
 fn draw_line(painter: &Painter, origin: Pos2, mut galley: Arc<Galley>, style: LineStyle) {
     let LineStyle {
         alpha,
+        unlit_alpha,
+        lit_alpha,
+        halo_alpha,
         blur,
         cursor,
         reduced,
-        playing,
-        play_mix,
-        scale: row_scale,
         companion_alpha,
         fade,
     } = style;
-    let play_mix = play_mix.clamp(0.0, 1.0);
-    let row_scale = if reduced { 1.0 } else { row_scale };
     let companion_alpha = companion_alpha.clamp(0.0, 1.0);
-    let has_row_scale = (row_scale - 1.0).abs() > 0.0005;
     let has_companion_mod = (companion_alpha - 1.0).abs() > 0.005;
-    let lift = cursor
-        .filter(|_| !reduced && play_mix > 0.01)
-        .map_or(0., |s| s.lift * play_mix);
-    let sweeping = !reduced && cursor.is_some_and(|s| s.moving) && (playing || play_mix > 0.01);
-    // Emphasis follows the vocal position, so a paused word keeps its static
-    // highlight. Reduced motion removes both the halo and the scale.
-    let active = if reduced {
-        None
-    } else {
-        cursor.and_then(|s| s.emphasis)
-    };
     let mut cursor = cursor.map(|s| s.display_chars(reduced));
     let clip = painter.clip_rect();
     let scale = galley.pixels_per_point;
@@ -1913,14 +1903,12 @@ fn draw_line(painter: &Painter, origin: Pos2, mut galley: Arc<Galley>, style: Li
         return;
     }
 
-    // Fast path: non-sweeping, unscaled lines safely inside the vertical clip
-    // fade band need ZERO per-vertex mesh cloning! Keep Arc<Row> shared and
-    // apply `alpha` through TextShape::with_opacity_factor.
+    // Fast path: non-sweeping lines safely inside the vertical clip fade band
+    // need ZERO per-vertex mesh cloning! Keep Arc<Row> shared and apply `alpha`
+    // through TextShape::with_opacity_factor.
     let visible_rows = &galley.rows[first..end];
     let has_companion_rows = galley.rows.iter().any(|r| r.ends_with_newline);
     let safely_inside_fade = cursor.is_none()
-        && active.is_none()
-        && !has_row_scale
         && !(has_companion_mod && has_companion_rows)
         && visible_rows.iter().all(|placed| {
             let top = origin.y + placed.min_y();
@@ -1994,24 +1982,16 @@ fn draw_line(painter: &Painter, origin: Pos2, mut galley: Arc<Galley>, style: Li
 
     // Only copy the meshes that can actually reach the scissor. This matters
     // for lyrics imported as a single very long paragraph.
-    let total_mid_y = galley.size().y * 0.5;
     let layout = Arc::make_mut(&mut galley);
-    let mut glyph_base = Some(0usize);
     let mut in_companion = false;
     if first != 0 || end < layout.rows.len() {
         layout.rows.truncate(end);
         for row in layout.rows.drain(..first) {
             if row.ends_with_newline {
                 cursor = None;
-                glyph_base = None;
                 in_companion = true;
-            } else {
-                if let Some(n) = &mut cursor {
-                    *n -= row.glyphs.len() as f32;
-                }
-                if let Some(base) = &mut glyph_base {
-                    *base += row.glyphs.len();
-                }
+            } else if let Some(n) = &mut cursor {
+                *n -= row.glyphs.len() as f32;
             }
         }
         layout.num_vertices = layout
@@ -2028,176 +2008,84 @@ fn draw_line(painter: &Painter, origin: Pos2, mut galley: Arc<Galley>, style: Li
     let glow_radius = layout
         .rows
         .first()
-        .map_or(1.5, |row| (row.height() * 0.045).clamp(1.05, 1.9));
-    let mut row_char = glyph_base;
-    let mut mask: Vec<bool> = Vec::new();
+        .map_or(1.2, |row| (row.height() * 0.036).clamp(0.95, 1.50));
+    let halo_cursor = if !in_companion { cursor } else { None };
     for placed in &mut layout.rows {
         let is_companion = in_companion;
-        let row_y_before = placed.pos.y;
-        if has_row_scale {
-            // Anchor subtle active-line scale at left-center so left alignment
-            // stays razor-straight while the phrase gently steps forward.
-            placed.pos.y = total_mid_y + (placed.pos.y - total_mid_y) * row_scale;
-        }
         let y = origin.y + placed.pos.y;
-        let height = placed.height();
         placed.pos += offset;
         let row = Arc::make_mut(&mut placed.row);
-        let sweep = cursor.map(|n| {
-            let i = n.max(0.0) as usize;
-            if n < 0.0 {
-                -height
-            } else if let Some(glyph) = row.glyphs.get(i) {
-                glyph.pos.x + glyph.advance_width * n.fract()
-            } else if n == row.glyphs.len() as f32 {
-                row.size.x
-            } else {
-                row.size.x + height
-            }
-        });
-        let row_start = row_char;
+        let local_cursor = if is_companion { None } else { cursor };
         if row.ends_with_newline {
             cursor = None; // The translated line follows the original's overall focus.
-            row_char = None;
             in_companion = true;
-        } else {
-            if let Some(n) = &mut cursor {
-                *n -= row.glyphs.len() as f32;
-            }
-            if let Some(base) = &mut row_char {
-                *base += row.glyphs.len();
-            }
+        } else if let Some(n) = &mut cursor {
+            *n -= row.glyphs.len() as f32;
         }
-        // epaint emits four vertices per visible glyph. Translate the whole
-        // quad together and vary only luminance across the leading edge.
         let glyphs = row.visuals.glyph_vertex_range.clone();
-        mask.clear();
-        if let (Some(base), Some(span)) = (row_start, active) {
-            let row_end = base + row.glyphs.len();
-            if span.end > base && span.start < row_end {
-                mask.reserve(row.glyphs.len());
-                for (index, glyph) in row.glyphs.iter().enumerate() {
-                    if glyph.uv_rect.is_nothing() {
-                        continue;
-                    }
-                    mask.push(base + index >= span.start && base + index < span.end);
-                }
-            }
-        }
-        // Measure each emphasized word before touching its vertices, then
-        // grow the whole word around its center so the tracking stays intact.
-        let mut pivot: Option<(f32, f32, f32)> = None;
-        if !mask.is_empty()
-            && let Some(span) = active
-        {
-            let quads = row.visuals.mesh.vertices[glyphs.clone()].as_chunks::<4>().0;
-            let mut bounds = Rect::NOTHING;
-            let mut seen = false;
-            for (index, &lit) in mask.iter().enumerate() {
-                if !lit {
-                    continue;
-                }
-                let Some(quad) = quads.get(index) else {
-                    continue;
-                };
-                for vertex in &*quad {
-                    bounds.extend_with(vertex.pos);
-                }
-                seen = true;
-            }
-            if seen {
-                let strength = span.strength.clamp(0., 1.);
-                let center = bounds.center();
-                // A long word is wide enough that 7% would push it into its
-                // neighbours; cap the spread at about 2.7 pt on each side.
-                let reach = (row.height() * 0.075).max(1.5);
-                let grow = (EMPHASIS_SCALE * strength).min(reach / (bounds.width() * 0.5).max(1.));
-                pivot = Some((1. + grow, center.x, center.y));
-            }
-        }
         let row_opacity_mult = if is_companion { companion_alpha } else { 1.0 };
-        let _ = row_y_before;
-        for (quad_index, quad) in row.visuals.mesh.vertices[glyphs]
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .enumerate()
-        {
-            let lit = mask.get(quad_index).copied().unwrap_or(false);
-            let center = (quad[0].pos.x + quad[1].pos.x) * 0.5;
-            let dy = if let Some(x) = sweep
-                && lift > 0.
-                && (sweeping || center < x)
-            {
-                let distance = ((x - center) / height).abs();
-                height * 0.041 * lift * (1. - smooth(distance / 1.18))
-            } else {
-                0.
-            };
-            for vertex in quad {
-                if lit && let Some((grow, cx, cy)) = pivot {
-                    vertex.pos.x = cx + (vertex.pos.x - cx) * grow;
-                    vertex.pos.y = cy + (vertex.pos.y - cy) * grow;
+        if let Some(n) = local_cursor {
+            let quads = row.visuals.mesh.vertices[glyphs].as_chunks_mut::<4>().0;
+            let mut quad_index = 0usize;
+            for (char_index, glyph) in row.glyphs.iter().enumerate() {
+                if glyph.uv_rect.is_nothing() {
+                    continue;
                 }
-                let unscaled_x = vertex.pos.x;
-                if has_row_scale {
-                    vertex.pos.x *= row_scale;
-                    vertex.pos.y *= row_scale;
+                let Some(quad) = quads.get_mut(quad_index) else {
+                    break;
+                };
+                quad_index += 1;
+                let mut x_min = f32::INFINITY;
+                let mut x_max = f32::NEG_INFINITY;
+                for v in quad.iter() {
+                    x_min = x_min.min(v.pos.x);
+                    x_max = x_max.max(v.pos.x);
                 }
-                vertex.pos.y -= dy;
-                let screen_y = y + vertex.pos.y;
-                let edge = (screen_y - clip.top()).min(clip.bottom() - screen_y);
-                let mut opacity = alpha * row_opacity_mult * smooth(edge / fade);
-                if let Some(x) = sweep {
-                    let phase = (x - unscaled_x) / height;
-                    let floor = egui::lerp(0.76..=0.56, play_mix);
-                    let lit_factor = if sweeping {
-                        let softness = egui::lerp(12.0..=1.32, play_mix);
-                        smooth(0.5 + phase * softness)
-                    } else if play_mix > 0.01 && play_mix < 0.99 {
-                        smooth(0.5 + phase * egui::lerp(14.0..=1.45, play_mix))
+                let span_x = x_max - x_min;
+                for vertex in quad.iter_mut() {
+                    let frac_x = if span_x > 1e-4 {
+                        ((vertex.pos.x - x_min) / span_x).clamp(0.0, 1.0)
                     } else {
-                        f32::from(center < x)
+                        0.5
                     };
-                    opacity *= floor + (1.0 - floor) * lit_factor;
+                    let lit = glyph_lit(n, char_index, frac_x, reduced);
+                    let screen_y = y + vertex.pos.y;
+                    let edge = (screen_y - clip.top()).min(clip.bottom() - screen_y);
+                    let base = egui::lerp(unlit_alpha..=lit_alpha, lit);
+                    let opacity = base * smooth(edge / fade);
+                    vertex.color = vertex.color.gamma_multiply(opacity);
                 }
-                vertex.color = vertex.color.gamma_multiply(opacity);
             }
-        }
-        if has_row_scale {
-            row.visuals.mesh_bounds = Rect::from_min_max(
-                pos2(
-                    row.visuals.mesh_bounds.min.x * row_scale,
-                    row.visuals.mesh_bounds.min.y * row_scale,
-                ),
-                pos2(
-                    row.visuals.mesh_bounds.max.x * row_scale,
-                    row.visuals.mesh_bounds.max.y * row_scale,
-                ),
-            );
-        }
-    }
-    if has_row_scale {
-        let mut bounds = Rect::NOTHING;
-        for placed in &layout.rows {
-            bounds = bounds.union(placed.visuals.mesh_bounds.translate(placed.pos.to_vec2()));
-        }
-        if bounds.is_positive() {
-            layout.mesh_bounds = bounds;
+        } else {
+            for quad in row.visuals.mesh.vertices[glyphs].as_chunks_mut::<4>().0 {
+                for vertex in quad.iter_mut() {
+                    let screen_y = y + vertex.pos.y;
+                    let edge = (screen_y - clip.top()).min(clip.bottom() - screen_y);
+                    let opacity = alpha * row_opacity_mult * smooth(edge / fade);
+                    vertex.color = vertex.color.gamma_multiply(opacity);
+                }
+            }
         }
     }
 
-    // The halo is laid down first, under the crisp main glyphs. Only the
-    // emphasized word's quads are copied, never the whole phrase.
+    // A 3×3 binomial kernel. Pack equal-weight samples into three shapes
+    // and shift only PlacedRow, leaving the rasterized glyph meshes shared.
+    // Ease in the outer taps to avoid a change in brightness near focus.
+    let blend = smooth((blur - 0.16) / 0.86);
+
+    // Quiet luminous sheen laid down underneath the crisp sung glyphs only.
+    // Never scales text, never lights unsung characters, and never collapses
+    // to zero across word handovers. Disabled in reduced motion or when defocused.
+    let effective_halo = halo_alpha * (1.0 - blend);
     if !reduced
-        && alpha > 0.001
-        && let (Some(base), Some(span)) = (glyph_base, active)
-        && let Some(halo) = emphasis_halo(
+        && effective_halo > 0.001
+        && let Some(n) = halo_cursor
+        && n > 0.0
+        && let Some(halo) = sung_halo(
             &galley,
-            base,
-            span,
+            n,
             glow_radius,
-            alpha,
+            effective_halo,
             snapped.y,
             clip,
             fade,
@@ -2206,10 +2094,6 @@ fn draw_line(painter: &Painter, origin: Pos2, mut galley: Arc<Galley>, style: Li
         painter.galley(snapped.to_pos2(), halo, Color32::WHITE);
     }
 
-    // A 3×3 binomial kernel. Pack equal-weight samples into three shapes
-    // and shift only PlacedRow, leaving the rasterized glyph meshes shared.
-    // Ease in the outer taps to avoid a change in brightness near focus.
-    let blend = smooth((blur - 0.16) / 0.86);
     if blend < 0.02 {
         painter.galley(snapped.to_pos2(), galley, Color32::WHITE);
         return;
@@ -2247,14 +2131,14 @@ fn draw_line(painter: &Painter, origin: Pos2, mut galley: Arc<Galley>, style: Li
 }
 
 // Build a single-Row galley containing all 16 directional halo taps (2 rings
-// of 8) packed into one Mesh. Preserves exact glow geometry & weights while
-// avoiding 16 separate Row/Mesh clones per glowing frame.
-fn emphasis_halo(
+// of 8) packed into one Mesh, covering only glyphs with positive `glyph_lit`.
+// Because `glyph_lit` is strictly monotonic across words and rests, already-
+// sung characters keep a steady quiet glow with zero handover valley.
+fn sung_halo(
     galley: &Arc<Galley>,
-    base: usize,
-    span: Emphasis,
+    mut local_cursor: f32,
     radius: f32,
-    line_alpha: f32,
+    halo_alpha: f32,
     scene_y: f32,
     clip: Rect,
     fade: f32,
@@ -2264,86 +2148,100 @@ fn emphasis_halo(
     let mut bounds = Rect::NOTHING;
     let mut num_vertices = 0;
     let mut num_indices = 0;
-    let mut row_start = base;
     for placed in &galley.rows {
         let row = &placed.row;
-        let row_end = row_start + row.glyphs.len();
-        if span.end > row_start && span.start < row_end {
-            let local_start = span.start.saturating_sub(row_start);
-            let local_end = span.end.saturating_sub(row_start).min(row.glyphs.len());
-            let glyph_range = row.visuals.glyph_vertex_range.clone();
-            let mut source_verts = Vec::new();
-            let mut quad_index = 0;
-            for (index, glyph) in row.glyphs.iter().enumerate() {
-                if glyph.uv_rect.is_nothing() {
-                    continue;
+        if local_cursor <= 0.0 {
+            break;
+        }
+        let glyph_range = row.visuals.glyph_vertex_range.clone();
+        let mut source_verts: Vec<(egui::epaint::Vertex, f32)> = Vec::new();
+        let mut quad_index = 0usize;
+        for (char_index, glyph) in row.glyphs.iter().enumerate() {
+            if glyph.uv_rect.is_nothing() {
+                continue;
+            }
+            if char_index as f32 >= local_cursor {
+                break;
+            }
+            let start = glyph_range.start + quad_index * 4;
+            quad_index += 1;
+            let Some(quad) = row.visuals.mesh.vertices.get(start..start + 4) else {
+                break;
+            };
+            let mut x_min = f32::INFINITY;
+            let mut x_max = f32::NEG_INFINITY;
+            for v in quad {
+                x_min = x_min.min(v.pos.x);
+                x_max = x_max.max(v.pos.x);
+            }
+            let span_x = x_max - x_min;
+            let mut lits = [0.0f32; 4];
+            let mut any_lit = false;
+            for (slot, v) in lits.iter_mut().zip(quad) {
+                let frac_x = if span_x > 1e-4 {
+                    ((v.pos.x - x_min) / span_x).clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
+                let lit = glyph_lit(local_cursor, char_index, frac_x, false);
+                *slot = lit;
+                if lit > 0.002 {
+                    any_lit = true;
                 }
-                if index >= local_start && index < local_end {
-                    let start = glyph_range.start + quad_index * 4;
-                    if let Some(quad) = row.visuals.mesh.vertices.get(start..start + 4) {
-                        source_verts.extend_from_slice(quad);
+            }
+            if any_lit {
+                for (v, lit) in quad.iter().zip(lits) {
+                    source_verts.push((*v, lit));
+                }
+            }
+        }
+        if !source_verts.is_empty() && source_verts.len() % 4 == 0 {
+            let taps = HALO_DIRECTIONS.len() * 2;
+            let quads_per_tap = source_verts.len() / 4;
+            let mut packed_verts = Vec::with_capacity(source_verts.len() * taps);
+            let mut packed_indices = Vec::with_capacity(quads_per_tap * 6 * taps);
+            let mut mesh_bounds = Rect::NOTHING;
+            for (reach, weight) in [(radius, SUNG_HALO_INNER), (radius * 2., SUNG_HALO_OUTER)] {
+                for (dx, dy) in HALO_DIRECTIONS {
+                    let delta = vec2(dx, dy) * reach;
+                    let base_v = packed_verts.len() as u32;
+                    for &(vertex, lit) in &source_verts {
+                        let mut v = vertex;
+                        v.pos += delta;
+                        let screen_y = scene_y + placed.pos.y + v.pos.y;
+                        let edge = (screen_y - clip.top()).min(clip.bottom() - screen_y);
+                        let alpha = halo_alpha * lit * weight * smooth(edge / fade);
+                        v.color = crate::design::FG.gamma_multiply(alpha);
+                        mesh_bounds.extend_with(v.pos);
+                        packed_verts.push(v);
+                    }
+                    for q in 0..quads_per_tap as u32 {
+                        let b = base_v + q * 4;
+                        packed_indices.extend_from_slice(&[b, b + 1, b + 2, b + 2, b + 1, b + 3]);
                     }
                 }
-                quad_index += 1;
             }
-            if !source_verts.is_empty() && source_verts.len() % 4 == 0 {
-                let taps = HALO_DIRECTIONS.len() * 2;
-                let quads_per_tap = source_verts.len() / 4;
-                let mut packed_verts = Vec::with_capacity(source_verts.len() * taps);
-                let mut packed_indices = Vec::with_capacity(quads_per_tap * 6 * taps);
-                let mut mesh_bounds = Rect::NOTHING;
-                for (reach, weight) in [
-                    (radius, EMPHASIS_HALO_INNER),
-                    (radius * 2., EMPHASIS_HALO_OUTER),
-                ] {
-                    for (dx, dy) in HALO_DIRECTIONS {
-                        let delta = vec2(dx, dy) * reach;
-                        let base_v = packed_verts.len() as u32;
-                        for vertex in &source_verts {
-                            let mut v = *vertex;
-                            v.pos += delta;
-                            let screen_y = scene_y + placed.pos.y + v.pos.y;
-                            let edge = (screen_y - clip.top()).min(clip.bottom() - screen_y);
-                            let alpha = line_alpha * span.strength * weight * smooth(edge / fade);
-                            v.color = crate::design::FG.gamma_multiply(alpha);
-                            mesh_bounds.extend_with(v.pos);
-                            packed_verts.push(v);
-                        }
-                        for q in 0..quads_per_tap as u32 {
-                            let b = base_v + q * 4;
-                            packed_indices.extend_from_slice(&[
-                                b,
-                                b + 1,
-                                b + 2,
-                                b + 2,
-                                b + 1,
-                                b + 3,
-                            ]);
-                        }
-                    }
-                }
-                let mut packed_row = (**row).clone();
-                packed_row.glyphs.clear();
-                let vert_count = packed_verts.len();
-                let idx_count = packed_indices.len();
-                packed_row.visuals.mesh.vertices = packed_verts;
-                packed_row.visuals.mesh.indices = packed_indices;
-                packed_row.visuals.mesh_bounds = mesh_bounds;
-                packed_row.visuals.glyph_index_start = 0;
-                packed_row.visuals.glyph_vertex_range = 0..vert_count;
-                bounds = bounds.union(mesh_bounds.translate(placed.pos.to_vec2()));
-                num_vertices += vert_count;
-                num_indices += idx_count;
-                rows.push(egui::epaint::text::PlacedRow {
-                    pos: placed.pos,
-                    row: Arc::new(packed_row),
-                });
-            }
+            let mut packed_row = (**row).clone();
+            packed_row.glyphs.clear();
+            let vert_count = packed_verts.len();
+            let idx_count = packed_indices.len();
+            packed_row.visuals.mesh.vertices = packed_verts;
+            packed_row.visuals.mesh.indices = packed_indices;
+            packed_row.visuals.mesh_bounds = mesh_bounds;
+            packed_row.visuals.glyph_index_start = 0;
+            packed_row.visuals.glyph_vertex_range = 0..vert_count;
+            bounds = bounds.union(mesh_bounds.translate(placed.pos.to_vec2()));
+            num_vertices += vert_count;
+            num_indices += idx_count;
+            rows.push(egui::epaint::text::PlacedRow {
+                pos: placed.pos,
+                row: Arc::new(packed_row),
+            });
         }
         if row.ends_with_newline {
             break;
         }
-        row_start = row_end;
+        local_cursor -= row.glyphs.len() as f32;
     }
     if rows.is_empty() {
         return None;
@@ -2501,14 +2399,11 @@ mod tests {
     }
 
     #[test]
-    fn the_accent_settles_without_advancing_the_word_clock() {
+    fn rest_between_syllables_holds_word_clock_and_geometry_steady() {
         let rows = crate::qrc::parse("[1000,4000]甲(1000,1500)乙(3000,1200)");
         let at = |t| sweep_at(&rows[0], t, 6.);
-        let first = at(2.50);
-        let tail = at(2.57);
-        assert!(first.lift > tail.lift && tail.lift > 0.);
-        assert_eq!(at(2.65).lift, 0.);
-        for sample in [first, tail, at(2.65), at(2.99)] {
+        for t in [2.50, 2.57, 2.65, 2.99] {
+            let sample = at(t);
             assert_eq!(sample.chars, 1.);
             assert!(!sample.moving);
         }
@@ -2525,14 +2420,21 @@ mod tests {
         phrase
     }
 
-    fn emphasis_shapes(
+    fn sweep_shapes_with_play_mix(
         phrase: &Line,
         at: f32,
         reduced: bool,
         blur: f32,
+        play_mix: f32,
     ) -> (Vec<egui::epaint::TextShape>, Arc<Galley>) {
         let ctx = test_context();
         let mut baseline = None;
+        let pause_dim = egui::lerp(0.92..=1.0, play_mix.clamp(0.0, 1.0));
+        let sweep = sweep_at(phrase, at, 99.);
+        let onset_mix = if reduced { 1.0 } else { sweep.onset };
+        let unlit_alpha = UNLIT_FLOOR * pause_dim;
+        let lit_alpha = egui::lerp(unlit_alpha..=pause_dim, onset_mix);
+        let halo_alpha = pause_dim * onset_mix;
         let out = ctx.run(egui::RawInput::default(), |ctx| {
             let painter = ctx.layer_painter(egui::LayerId::background());
             baseline = Some(layout_line(&painter, phrase, 30., 1200.));
@@ -2541,13 +2443,13 @@ mod tests {
                 pos2(50., 100.),
                 layout_line(&painter, phrase, 30., 1200.),
                 LineStyle {
-                    alpha: 1.,
+                    alpha: pause_dim,
+                    unlit_alpha,
+                    lit_alpha,
+                    halo_alpha,
                     blur,
-                    cursor: Some(sweep_at(phrase, at, 99.)),
+                    cursor: Some(sweep),
                     reduced,
-                    playing: true,
-                    play_mix: 1.,
-                    scale: 1.,
                     companion_alpha: 1.,
                     fade: 12.,
                 },
@@ -2564,15 +2466,28 @@ mod tests {
         (shapes, baseline.unwrap())
     }
 
-    fn row_span_x(row: &egui::epaint::text::Row) -> (f32, f32) {
+    fn emphasis_shapes(
+        phrase: &Line,
+        at: f32,
+        reduced: bool,
+        blur: f32,
+    ) -> (Vec<egui::epaint::TextShape>, Arc<Galley>) {
+        sweep_shapes_with_play_mix(phrase, at, reduced, blur, 1.0)
+    }
+
+    fn row_bbox(row: &egui::epaint::text::Row) -> (f32, f32, f32, f32) {
         let range = row.visuals.glyph_vertex_range.clone();
-        let mut min = f32::INFINITY;
-        let mut max = f32::NEG_INFINITY;
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
         for vertex in &row.visuals.mesh.vertices[range] {
-            min = min.min(vertex.pos.x);
-            max = max.max(vertex.pos.x);
+            min_x = min_x.min(vertex.pos.x);
+            max_x = max_x.max(vertex.pos.x);
+            min_y = min_y.min(vertex.pos.y);
+            max_y = max_y.max(vertex.pos.y);
         }
-        (min, max)
+        (min_x, max_x, min_y, max_y)
     }
 
     fn word_span_x(row: &egui::epaint::text::Row, start: usize, end: usize) -> (f32, f32) {
@@ -2597,206 +2512,369 @@ mod tests {
         (min, max)
     }
 
-    #[test]
-    fn emphasis_glows_for_every_known_syllable_and_stronger_when_held() {
-        assert_eq!(emphasis_factor(0.9, 4., false), 0.);
-        assert_eq!(emphasis_factor(0., 4., true), 0.);
-        assert_eq!(emphasis_factor(0.9, 0., true), 0.);
-        assert!((emphasis_factor(0.1, 4., true) - EMPHASIS_FLOOR).abs() < 1e-6);
-        assert!((emphasis_factor(1.0, 4., true) - 1.).abs() < 1e-6);
-        assert_eq!(emphasis_factor(2.5, 4., true), 1.);
-        assert_eq!(emphasis_factor(2.5, 8., true), 1.);
+    fn quad_alphas(row: &egui::epaint::text::Row) -> Vec<[u8; 4]> {
+        row.visuals.mesh.vertices[row.visuals.glyph_vertex_range.clone()]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|q| {
+                [
+                    q[0].color.a(),
+                    q[1].color.a(),
+                    q[2].color.a(),
+                    q[3].color.a(),
+                ]
+            })
+            .collect()
+    }
 
-        let strength = |duration: f32| {
-            let phrase = timed(&[("Hold", 1., 1. + duration)]);
-            let at = 1. + 0.5_f32.min(duration * 0.5);
-            let sweep = sweep_at(&phrase, at, 99.);
-            assert!(sweep.moving);
-            sweep.emphasis.map(|span| span.strength)
-        };
-        // A quick syllable still lights up, just softer than a long note.
-        let (a, b, c) = (
-            strength(0.3).unwrap(),
-            strength(0.8).unwrap(),
-            strength(2.2).unwrap(),
-        );
-        assert!(0. < a && a < b && b < c);
-        assert!(a > EMPHASIS_FLOOR && b > a);
-        assert!((c - 1.).abs() < 1e-3);
-        assert!((strength(3.5).unwrap() - 1.).abs() < 1e-3);
-
-        let cjk = timed(&[("星", 1., 1.4)]);
-        let span = sweep_at(&cjk, 1.2, 99.).emphasis.unwrap();
-        assert_eq!((span.start, span.end), (0, 1));
-        let wide = timed(&[("Wonderful", 1., 3.)]);
-        let span = sweep_at(&wide, 2., 99.).emphasis.unwrap();
-        assert_eq!((span.start, span.end), (0, 9));
-
-        let mut untimed = line(1., "Hold");
-        untimed.words = vec![(1., "Hold".into())];
-        let sweep = sweep_at(&untimed, 1.5, 99.);
-        assert!(sweep.moving && sweep.emphasis.is_none());
-        assert_eq!(emphasis_shapes(&untimed, 1.5, false, 0.).0.len(), 1);
+    fn quad_mean_alpha(row: &egui::epaint::text::Row, quad_idx: usize) -> f32 {
+        let start = row.visuals.glyph_vertex_range.start + quad_idx * 4;
+        let quad = &row.visuals.mesh.vertices[start..start + 4];
+        quad.iter().map(|v| f32::from(v.color.a())).sum::<f32>() * 0.25
     }
 
     #[test]
-    fn emphasis_halo_only_covers_the_current_word_and_follows_consecutive_words() {
+    fn sung_halo_covers_only_sung_prefix_and_stays_lit_across_handover() {
         let phrase = timed(&[("Hold ", 1., 2.4), ("On", 2.4, 4.0)]);
-        let before = sweep_at(&phrase, 0.5, 99.);
-        assert!(before.emphasis.is_none());
+        // Before the first word starts, no halo is emitted.
         assert_eq!(emphasis_shapes(&phrase, 0.5, false, 0.).0.len(), 1);
 
+        // Mid-word in "Hold ": halo stays strictly behind the live cursor and
+        // never lights up the unsung word "On".
         let (shapes, baseline) = emphasis_shapes(&phrase, 1.3, false, 0.);
         assert_eq!(shapes.len(), 2);
         let halo = &shapes[0].galley;
         let main = &shapes[1].galley;
         assert_eq!(main.rows.len(), 1);
         assert_eq!(halo.rows.len(), 1);
-        assert_eq!(halo.num_vertices, 4 * 4 * 16);
-        let row = &baseline.rows[0];
-        let base_x = row.pos.x;
-        let on_x = row
+        let on_x = baseline.rows[0]
             .glyphs
             .iter()
             .find(|glyph| glyph.chr == 'O')
             .unwrap()
             .pos
             .x
-            + base_x;
-        let held = sweep_at(&phrase, 1.3, 99.).emphasis.unwrap();
-        let (word_min, word_max) = word_span_x(&main.rows[0], held.start, held.end);
-        let row_x = main.rows[0].pos.x;
-        let (word_min, word_max) = (word_min + row_x, word_max + row_x);
-        let radius = (main.rows[0].height() * 0.045).clamp(1.05, 1.9);
-        assert!(halo.mesh_bounds.min.x >= word_min - 2. * radius - 0.01);
-        assert!(halo.mesh_bounds.max.x > word_max);
+            + baseline.rows[0].pos.x;
         assert!(halo.mesh_bounds.max.x < on_x);
 
-        // The halo moves to the next syllable as soon as it starts, and the
-        // finished word never stays lit behind it.
+        // At word handover into "On", the finished word "Hold" remains lit in
+        // BOTH crisp main glyphs and the quiet sung halo — never collapsing to 0.
         let (shapes, _) = emphasis_shapes(&phrase, 2.5, false, 0.);
         assert_eq!(shapes.len(), 2);
-        assert_eq!(shapes[0].galley.rows.len(), 1);
-        assert_eq!(shapes[0].galley.num_vertices, 2 * 4 * 16);
-        let (_, first_max) = word_span_x(&main.rows[0], 0, 5);
-        let first_max = first_max + main.rows[0].pos.x;
-        assert!(shapes[0].galley.mesh_bounds.min.x > first_max);
-
-        // The rest of "On" keeps its own halo, and once the line is finished
-        // nothing glows at all.
-        for at in [2.7, 3.2] {
-            assert!(sweep_at(&phrase, at, 99.).emphasis.is_some());
-            assert_eq!(emphasis_shapes(&phrase, at, false, 0.).0.len(), 2);
+        let halo = &shapes[0].galley;
+        let main = &shapes[1].galley;
+        let (first_min, _) = word_span_x(&main.rows[0], 0, 4);
+        assert!(halo.mesh_bounds.min.x <= first_min + main.rows[0].pos.x);
+        for q in 0..4 {
+            assert_eq!(quad_mean_alpha(&main.rows[0], q), 255.0);
         }
-        for at in [4.1, 5.0] {
-            assert!(sweep_at(&phrase, at, 99.).emphasis.is_none());
-            assert_eq!(emphasis_shapes(&phrase, at, false, 0.).0.len(), 1);
+
+        // After finishing the line, all sung glyphs stay full bright and steady.
+        for at in [4.0, 4.5] {
+            let (shapes, _) = emphasis_shapes(&phrase, at, false, 0.);
+            assert_eq!(shapes.len(), 2);
+            let main = &shapes[1].galley;
+            for q in 0..6 {
+                assert_eq!(quad_mean_alpha(&main.rows[0], q), 255.0);
+            }
+        }
+
+        // Reduced motion disables the halo completely while keeping crisp progress.
+        let (flat, _) = emphasis_shapes(&phrase, 2.5, true, 0.);
+        assert_eq!(flat.len(), 1);
+    }
+
+    #[test]
+    fn word_handover_progress_and_brightness_are_strictly_monotonic() {
+        // Exercises rapid syllables, sustained note, trailing space, direct
+        // handover ("Hold " -> "On"), 180ms inter-word rest, and simultaneous timestamps.
+        let phrase = timed(&[
+            ("星", 1.20, 1.55),
+            ("光", 1.55, 1.90),
+            ("落", 1.90, 3.10),
+            (" Hold ", 3.10, 4.20),
+            ("On", 4.20, 5.00),
+            ("微", 5.18, 5.80),
+            ("光", 5.18, 5.80),
+            ("夜", 5.80, 6.60),
+        ]);
+        let mut prev_chars = 0.0f32;
+        let mut prev_main_alphas: Option<Vec<[u8; 4]>> = None;
+        let mut prev_halo_max_x = f32::NEG_INFINITY;
+        let mut prev_halo_verts = 0usize;
+
+        // Step every 10ms across the entire phrase including every boundary & rest.
+        for step in 115..=680 {
+            let t = step as f32 * 0.01;
+            let sweep = sweep_at(&phrase, t, 99.);
+            assert!(
+                sweep.chars >= prev_chars - 1e-6,
+                "sweep.chars stepped back at t={t:.2}: {prev_chars} -> {}",
+                sweep.chars
+            );
+            prev_chars = sweep.chars;
+
+            let (shapes, _) = emphasis_shapes(&phrase, t, false, 0.);
+            let main = &shapes.last().unwrap().galley.rows[0];
+            let cur_alphas = quad_alphas(main);
+            if let Some(prev) = &prev_main_alphas {
+                assert_eq!(prev.len(), cur_alphas.len());
+                for (qi, (p, c)) in prev.iter().zip(&cur_alphas).enumerate() {
+                    for vi in 0..4 {
+                        assert!(
+                            c[vi] >= p[vi],
+                            "main vertex dimmed at t={t:.2} quad={qi} v={vi}: {} -> {}",
+                            p[vi],
+                            c[vi]
+                        );
+                    }
+                }
+            }
+            prev_main_alphas = Some(cur_alphas);
+
+            if shapes.len() == 2 {
+                let halo = &shapes[0].galley;
+                assert!(
+                    halo.num_vertices >= prev_halo_verts,
+                    "halo vertex count dropped at t={t:.2}: {prev_halo_verts} -> {}",
+                    halo.num_vertices
+                );
+                assert!(
+                    halo.mesh_bounds.max.x >= prev_halo_max_x - 0.01,
+                    "halo frontier stepped back at t={t:.2}: {prev_halo_max_x} -> {}",
+                    halo.mesh_bounds.max.x
+                );
+                prev_halo_verts = halo.num_vertices;
+                prev_halo_max_x = halo.mesh_bounds.max.x;
+            } else {
+                assert_eq!(
+                    prev_halo_verts, 0,
+                    "halo vanished mid-phrase at t={t:.2} (handover valley!)"
+                );
+            }
+        }
+        assert!(prev_halo_verts > 0);
+        // Every visible glyph reaches full brightness by the end of the phrase.
+        for a in prev_main_alphas.unwrap() {
+            assert_eq!(a, [255, 255, 255, 255]);
         }
     }
 
     #[test]
-    fn emphasis_release_finishes_inside_the_word_before_the_next_syllable() {
-        let phrase = timed(&[("Hold ", 1., 2.5), ("Fast", 2.5, 4.7)]);
-        let at = |t| sweep_at(&phrase, t, 99.);
-        let span = at(2.4).emphasis.unwrap();
-        assert!(span.strength > 0.8 && span.strength < 1.);
-        let mut last = span.strength;
-        for t in [2.43, 2.46, 2.49] {
-            let now = at(t).emphasis.unwrap();
-            assert!(now.strength < last && now.strength > 0.);
-            last = now.strength;
-        }
-        // At the exact handover neither word glows, so the light never jumps
-        // back to the finished word when the next one starts quietly.
-        assert!(at(2.5).emphasis.is_none());
-        let mut previous = 0.;
-        for step in [0.01, 0.04, 0.07, 0.10, 0.12] {
-            let now = at(2.5 + step);
-            let current = now.emphasis.unwrap();
-            assert_eq!((current.start, current.end), (5, 9));
-            assert!((current.strength - smooth(step / 0.09)).abs() < 1e-3);
-            assert!(current.strength >= previous);
-            previous = current.strength;
-        }
-        assert!((previous - 1.).abs() < 1e-3);
-        assert!(at(3.5).emphasis.is_some());
-    }
-
-    #[test]
-    fn a_leading_syllable_glows_from_zero_when_its_line_becomes_active() {
+    fn a_leading_syllable_enters_smoothly_when_its_line_becomes_active() {
         // Merged word timing may place the first syllable up to 0.6 s before
         // its line's own timestamp (the AMLL projection window). Selecting the
-        // line must not pop that syllable in already lit; the attack still
-        // starts from zero at the line boundary.
+        // line must not pop that syllable in already at full brightness; `onset`
+        // starts at zero at `line.time` and rises monotonically to 1.0.
         let mut phrase = line(3., "星河");
         phrase.words = vec![(2.7, "星".into()), (3.4, "河".into())];
         phrase.word_ends = vec![Some(3.2), Some(4.2)];
         let at = |t| sweep_at(&phrase, t, 99.);
-        assert!(at(3.).emphasis.is_none());
-        let early = at(3.01).emphasis.unwrap();
-        assert_eq!((early.start, early.end), (0, 1));
-        assert!(early.strength > 0. && early.strength < 0.05);
-        let mut last = early.strength;
-        for step in [0.02, 0.04, 0.06] {
-            let now = at(3.0 + step).emphasis.unwrap();
-            assert!(now.strength > last, "the glow must keep rising");
-            last = now.strength;
+        assert_eq!(at(3.0).onset, 0.0);
+        let mut last = 0.0;
+        for step in [0.01, 0.02, 0.04, 0.06, 0.08] {
+            let now = at(3.0 + step).onset;
+            assert!(now >= last, "onset must rise monotonically");
+            last = now;
         }
-        assert!(last > 0.5, "the glow builds up within the syllable");
-        // A syllable whose timing agrees with the line is untouched.
+        assert_eq!(last, 1.0);
+        // A syllable well inside the line has full onset == 1.0.
         let mut aligned = line(3., "Hold ");
         aligned.words = vec![(3., "Hold ".into())];
         aligned.word_ends = vec![Some(4.4)];
-        let peak = sweep_at(&aligned, 3.5, 99.).emphasis.unwrap();
-        assert!((peak.strength - 1.).abs() < 1e-3);
+        assert_eq!(sweep_at(&aligned, 3.5, 99.).onset, 1.0);
     }
 
     #[test]
-    fn emphasis_grows_within_its_own_box_and_reduced_motion_disables_it() {
-        let phrase = timed(&[("Hold ", 1., 3.)]);
-        let (shapes, baseline) = emphasis_shapes(&phrase, 2., false, 0.);
-        assert_eq!(shapes.len(), 2);
-        let sweep = sweep_at(&phrase, 2., 99.);
-        assert!((sweep.emphasis.unwrap().strength - 1.).abs() < 1e-3);
-        let main = &shapes[1].galley;
-        let (base_min, base_max) = row_span_x(&baseline.rows[0]);
-        let (min, max) = row_span_x(&main.rows[0]);
-        let grow = (max - min) / (base_max - base_min);
-        let reach = (baseline.rows[0].height() * 0.075).max(1.5);
-        let capped = (EMPHASIS_SCALE).min(reach / ((base_max - base_min) * 0.5).max(1.));
-        assert!((grow - (1. + capped)).abs() < 0.002, "grew {grow}");
-        assert!(grow <= 1.07 + 0.002);
-        assert!((main.rows[0].pos.x - baseline.rows[0].pos.x).abs() < 0.001);
+    fn playback_never_scales_glyphs_or_line_box_across_words_and_focus() {
+        let phrase = timed(&[
+            ("星", 1.0, 1.3),
+            ("光", 1.3, 1.6),
+            ("Hold ", 1.6, 3.2),
+            ("UnbreakableWord", 3.2, 5.0),
+        ]);
+        for reduced in [false, true] {
+            for at in [0.5, 1.15, 1.45, 2.4, 3.2, 4.1, 5.2] {
+                let (shapes, baseline) = emphasis_shapes(&phrase, at, reduced, 0.);
+                let main = &shapes.last().unwrap().galley;
+                let base_box = row_bbox(&baseline.rows[0]);
+                let main_box = row_bbox(&main.rows[0]);
+                assert!((main_box.0 - base_box.0).abs() < 1e-4, "min_x shifted");
+                assert!((main_box.1 - base_box.1).abs() < 1e-4, "max_x shifted");
+                assert!((main_box.2 - base_box.2).abs() < 1e-4, "min_y shifted");
+                assert!((main_box.3 - base_box.3).abs() < 1e-4, "max_y shifted");
+                assert_eq!(main.rows[0].pos, baseline.rows[0].pos);
+            }
+        }
 
-        let (flat, baseline) = emphasis_shapes(&phrase, 2., true, 0.);
-        assert_eq!(flat.len(), 1);
-        let (min, max) = row_span_x(&flat[0].galley.rows[0]);
-        let (base_min, base_max) = row_span_x(&baseline.rows[0]);
-        assert!((min - base_min).abs() < 0.001 && (max - base_max).abs() < 0.001);
+        // Verify full Karaoke::show across line focus entry (focus_amount 0 -> 1)
+        // never scales row width or height on either word-timed or plain LRC lines.
+        let ctx = test_context();
+        let area = Rect::from_min_size(Pos2::ZERO, vec2(520., 600.));
+        let lines = [
+            timed(&[("星", 1.0, 1.5), ("Hold", 1.5, 3.0)]),
+            line(3.5, "Plain LRC Line"),
+        ];
+        let mut state = Karaoke::default();
+        let mut ref_line0: Option<(f32, f32)> = None;
+        for step in 0..40 {
+            let t = 0.8 + step as f32 * 0.05;
+            let input = egui::RawInput {
+                screen_rect: Some(area),
+                time: Some(step as f64 * 0.05),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        state.show(ui, area, &lines, t, true, false);
+                    });
+            });
+            for shape in &out.shapes {
+                if let egui::Shape::Text(text) = &shape.shape
+                    && text.galley.job.text == "星Hold"
+                    && text.galley.rows.len() == 1
+                    && !text.galley.rows[0].glyphs.is_empty()
+                {
+                    let (min_x, max_x, min_y, max_y) = row_bbox(&text.galley.rows[0]);
+                    let dims = (max_x - min_x, max_y - min_y);
+                    if let Some((rw, rh)) = ref_line0 {
+                        assert!((dims.0 - rw).abs() < 1e-3, "width scaled at t={t:.2}");
+                        assert!((dims.1 - rh).abs() < 1e-3, "height scaled at t={t:.2}");
+                    } else {
+                        ref_line0 = Some(dims);
+                    }
+                }
+            }
+        }
+        assert!(ref_line0.is_some());
+    }
 
-        let weaker = timed(&[("Hold ", 1., 1.8)]);
-        let strength = sweep_at(&weaker, 1.4, 99.).emphasis.unwrap().strength;
-        assert!(strength > EMPHASIS_FLOOR && strength < 1.);
-        let (shapes, baseline) = emphasis_shapes(&weaker, 1.4, false, 0.);
-        let (base_min, base_max) = row_span_x(&baseline.rows[0]);
-        let (min, max) = row_span_x(&shapes.last().unwrap().galley.rows[0]);
-        let grow = (max - min) / (base_max - base_min);
+    #[test]
+    fn play_mix_pause_and_resume_preserve_sweep_frontier_and_never_dim_sung_chars() {
+        let phrase = timed(&[("Hold ", 1.0, 2.5), ("On", 2.5, 4.0)]);
+        // Mid-word at t=2.0: 'H','o','l' are sung, 'd' is mid-sweep, 'O','n' unsung.
+        let (playing_shapes, _) = sweep_shapes_with_play_mix(&phrase, 2.0, false, 0., 1.0);
+        let playing_row = &playing_shapes.last().unwrap().galley.rows[0];
+        let playing_alphas = quad_alphas(playing_row);
+
+        // Pausing gently settles overall luminance (~92%) while preserving the exact
+        // sung/unsung boundary and ratio — unsung chars NEVER brighten above playing!
+        let (paused_shapes, _) = sweep_shapes_with_play_mix(&phrase, 2.0, false, 0., 0.0);
+        let paused_row = &paused_shapes.last().unwrap().galley.rows[0];
+        let paused_alphas = quad_alphas(paused_row);
+
+        // Sung 'H' (quad 0) stays clearly brighter than unsung 'O' (quad 4) when paused.
+        let paused_sung = quad_mean_alpha(paused_row, 0);
+        let paused_unsung = quad_mean_alpha(paused_row, 4);
         assert!(
-            (grow - (1. + EMPHASIS_SCALE * strength)).abs() < 0.002,
-            "grew {grow} at strength {strength}"
+            paused_sung > paused_unsung + 80.0,
+            "pause erased sung/unsung contrast: sung={paused_sung}, unsung={paused_unsung}"
         );
+        // Unsung 'O' must NOT brighten on pause (regression guard for old 0.76 floor bug).
+        assert!(paused_unsung <= quad_mean_alpha(playing_row, 4) + 1.0);
 
-        // A word much wider than the row height is capped instead of
-        // spreading into its neighbours.
-        let long = timed(&[("UnbreakableWord", 1., 3.)]);
-        let (shapes, baseline) = emphasis_shapes(&long, 2., false, 0.);
-        let (base_min, base_max) = row_span_x(&baseline.rows[0]);
-        let (min, max) = row_span_x(&shapes.last().unwrap().galley.rows[0]);
-        let grow = (max - min) / (base_max - base_min);
-        let reach = (baseline.rows[0].height() * 0.075).max(1.5);
-        let capped = reach / ((base_max - base_min) * 0.5).max(1.);
-        assert!(grow < 1.07, "long word grew {grow}");
-        assert!((grow - (1. + capped)).abs() < 0.002);
+        // Resuming (play_mix: 0.0 -> 1.0) strictly brightens every vertex; already-sung
+        // glyphs NEVER dim and the frontier NEVER steps backwards.
+        let mut prev = paused_alphas;
+        for step in 1..=10 {
+            let mix = step as f32 * 0.1;
+            let (shapes, _) = sweep_shapes_with_play_mix(&phrase, 2.0, false, 0., mix);
+            let cur = quad_alphas(&shapes.last().unwrap().galley.rows[0]);
+            for (qi, (p, c)) in prev.iter().zip(&cur).enumerate() {
+                for vi in 0..4 {
+                    assert!(
+                        c[vi] >= p[vi],
+                        "resume dimmed vertex at play_mix={mix:.1} quad={qi} v={vi}: {} -> {}",
+                        p[vi],
+                        c[vi]
+                    );
+                }
+            }
+            prev = cur;
+        }
+        assert_eq!(prev, playing_alphas);
+    }
+
+    #[test]
+    fn word_timed_line_entry_never_double_dims_unsung_characters() {
+        let ctx = test_context();
+        let area = Rect::from_min_size(Pos2::ZERO, vec2(520., 600.));
+        let mut l0 = timed(&[("星", 1.2, 1.6), ("光", 1.6, 2.0), ("夜", 2.0, 2.8)]);
+        l0.time = 1.2;
+        let lines = [l0, line(4.0, "下一句")];
+        let mut state = Karaoke::default();
+
+        let sample_last_char_alpha = |state: &mut Karaoke, frame_t: f64, pos: f32| -> Option<f32> {
+            let input = egui::RawInput {
+                screen_rect: Some(area),
+                time: Some(frame_t),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        state.show(ui, area, &lines, pos, true, false);
+                    });
+            });
+            for shape in out.shapes.iter().rev() {
+                if let egui::Shape::Text(t) = &shape.shape
+                    && t.galley.job.text == "星光夜"
+                    && !t.galley.rows[0].glyphs.is_empty()
+                {
+                    let base = quad_mean_alpha(&t.galley.rows[0], 2);
+                    return Some(base * t.opacity_factor);
+                }
+            }
+            None
+        };
+
+        let before = sample_last_char_alpha(&mut state, 0.0, 1.10).unwrap();
+        for step in 1..=20 {
+            let pos = 1.20 + step as f32 * 0.016;
+            let after = sample_last_char_alpha(&mut state, step as f64 * 0.016, pos).unwrap();
+            assert!(
+                after >= before - 2.0,
+                "unsung char double-dimmed at pos={pos:.3}: before={before:.1} -> after={after:.1}"
+            );
+        }
+    }
+
+    #[test]
+    fn small_negative_clock_jitter_does_not_regress_sweep_while_seek_resets_it() {
+        let ctx = test_context();
+        let area = Rect::from_min_size(Pos2::ZERO, vec2(520., 600.));
+        let mut l0 = timed(&[("Hold ", 1.0, 2.5), ("On", 2.5, 4.0)]);
+        l0.time = 1.0;
+        let lines = [l0];
+        let mut state = Karaoke::default();
+        let run = |state: &mut Karaoke, frame_t: f64, pos: f32| {
+            let input = egui::RawInput {
+                screen_rect: Some(area),
+                time: Some(frame_t),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        state.show(ui, area, &lines, pos, true, false);
+                    });
+            });
+        };
+
+        run(&mut state, 0.0, 2.00);
+        assert_eq!(state.mono_position, Some(2.00));
+        // Tiny -18ms audio jitter inside (-0.025..=0.8) must NOT walk sweep backwards.
+        run(&mut state, 0.016, 1.982);
+        assert_eq!(state.mono_position, Some(2.00));
+        // Explicit seek backwards resets mono_position cleanly.
+        state.smooth_seek();
+        run(&mut state, 0.032, 1.20);
+        assert_eq!(state.mono_position, Some(1.20));
     }
 
     fn drawn_text(blur: f32, reduced: bool) -> Vec<egui::epaint::TextShape> {
@@ -2812,12 +2890,12 @@ mod tests {
                 galley,
                 LineStyle {
                     alpha: 0.9,
+                    unlit_alpha: 0.9 * UNLIT_FLOOR,
+                    lit_alpha: 0.9,
+                    halo_alpha: 0.9,
                     blur,
                     cursor: Some(sweep_at(&phrase, 1.6, 3.)),
                     reduced,
-                    playing: true,
-                    play_mix: 1.,
-                    scale: 1.,
                     companion_alpha: 1.,
                     fade: 12.,
                 },
@@ -2833,29 +2911,20 @@ mod tests {
     }
 
     #[test]
-    fn lift_moves_whole_glyphs_and_leaves_translation_in_place() {
+    fn word_sweep_keeps_all_glyph_positions_stationary_including_translation() {
         let normal = drawn_text(0., false);
         let flat = drawn_text(0., true);
-        let moving = &normal[0].galley.rows;
-        let still = &flat[0].galley.rows;
+        let moving = &normal.last().unwrap().galley.rows;
+        let still = &flat.last().unwrap().galley.rows;
         assert_eq!(moving.len(), 2);
-        let mut lifted = 0;
-        for (line, (a, b)) in moving.iter().zip(still).enumerate() {
+        for (a, b) in moving.iter().zip(still) {
             let a = &a.visuals.mesh.vertices;
             let b = &b.visuals.mesh.vertices;
-            for (q, p) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0) {
-                let delta = p[0].pos.y - q[0].pos.y;
-                if delta > 0.01 {
-                    assert_eq!(line, 0);
-                    lifted += 1;
-                }
-                for (v, u) in q.iter().zip(p) {
-                    assert!((u.pos.y - v.pos.y - delta).abs() < 0.0001);
-                    assert_eq!(v.pos.x, u.pos.x);
-                }
+            for (v, u) in a.iter().zip(b) {
+                assert!((v.pos.x - u.pos.x).abs() < 1e-4);
+                assert!((v.pos.y - u.pos.y).abs() < 1e-4);
             }
         }
-        assert!(lifted > 0);
     }
 
     #[test]
@@ -2876,7 +2945,9 @@ mod tests {
                 }
             }
         }
-        assert_eq!(drawn_text(0.16, false).len(), 1);
+        // Focused word-timed line emits quiet sung halo + 1 crisp text shape (no blur taps).
+        assert_eq!(drawn_text(0.16, false).len(), 2);
+        assert_eq!(drawn_text(0.16, true).len(), 1);
     }
 
     #[test]
@@ -3552,6 +3623,76 @@ mod tests {
         }
         assert!(!state.has_departing());
         assert_eq!(state.enter_duration, 0.0);
+    }
+
+    #[test]
+    fn departing_ghost_rows_never_carry_sweep_cursor_or_halo() {
+        let ctx = test_context();
+        let area = Rect::from_min_size(Pos2::ZERO, vec2(440., 560.));
+        let mut l0 = timed(&[("Hold ", 1.0, 2.5), ("On", 2.5, 4.0)]);
+        l0.time = 1.0;
+        let lines = [l0];
+        let mut state = Karaoke::default();
+        // Render active mid-word line first so `last_drawn` captures it.
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(area),
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        state.show(ui, area, &lines, 2.0, true, false);
+                    });
+            },
+        );
+        state.begin_track_change();
+        assert!(state.has_departing());
+
+        // Render departing ghost rows: must have uniform glyph alpha (no partial
+        // sweep cursor) and zero halo mesh (exactly one text shape per row).
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(area),
+                time: Some(0.03),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        state.show_departing(ui, area, false);
+                    });
+            },
+        );
+        let texts: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert!(!texts.is_empty());
+        // None of the departing shapes may be a packed halo (empty glyphs vec).
+        for t in &texts {
+            for r in &t.galley.rows {
+                assert!(
+                    !r.glyphs.is_empty(),
+                    "departing ghost must never emit a halo mesh"
+                );
+                let alphas = quad_alphas(r);
+                let first = alphas[0];
+                for a in &alphas {
+                    assert_eq!(
+                        *a, first,
+                        "departing ghost must stay uniformly shaded without a sweep frontier"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
