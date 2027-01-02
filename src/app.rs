@@ -159,6 +159,7 @@ pub struct App {
     busy: usize,
     qq: qqview::QqView,
     deck: qq_transport::Deck,
+    qq_report: crate::qq_report::Tracker,
     download: qq_download::Downloads,
     account: qq_account::Account,
     sources: sources::Sources,
@@ -408,6 +409,7 @@ impl App {
             busy: 0,
             qq: qqview::QqView::landing(),
             deck: qq_transport::Deck::new(quality),
+            qq_report: Default::default(),
             download: Default::default(),
             account: Default::default(),
             sources: Default::default(),
@@ -1064,12 +1066,16 @@ impl App {
                 self.engine.pause();
             }
             self.say("定时播放已结束");
+            self.qq_report.observe(None, None, 0.0, false, false);
         }
         if let Some(left) = self.timer.remaining(now) {
             ctx.request_repaint_after(left.min(Duration::from_secs(1)));
         }
         let dt = self.last.elapsed().as_secs_f32();
         self.last = Instant::now();
+        let mut played = 0.0_f32;
+        let mut report_end = false;
+        let mut natural_end = false;
         if self.loaded {
             if let Some(message) = self.engine.take_output_warning() {
                 self.dirty = true;
@@ -1082,9 +1088,11 @@ impl App {
                 self.say(e);
                 self.engine.stop();
                 self.loaded = false;
+                report_end = true;
             } else {
                 let pos = self.engine.position();
                 let delta = self.ledger.delta(pos, dt);
+                played = delta;
                 if !self.deck.active() && self.remember && delta > 0. {
                     self.record_progress(delta);
                 }
@@ -1092,9 +1100,22 @@ impl App {
                     self.poll_lyric_loop();
                 }
                 if self.engine.ended() {
-                    self.step(false, true);
+                    report_end = true;
+                    natural_end = true;
                 }
             }
+        }
+        let report_mid = self.deck.current_mid().map(str::to_owned);
+        let report_meta = self.deck.report_meta();
+        self.qq_report.observe(
+            report_mid.as_deref(),
+            report_meta.as_ref(),
+            played,
+            self.engine.is_playing(),
+            report_end,
+        );
+        if natural_end {
+            self.step(false, true);
         }
         self.poll_server(ctx);
         self.poll_versions();
@@ -1302,13 +1323,11 @@ impl eframe::App for App {
                     if self.reveal.lifting() {
                         ui.ctx().request_repaint();
                     }
-                    // Skip the desktop while the scene still covers the frame
-                    // opaquely on the way out too, so the first exit frame does
-                    // not pay for a desktop redraw hidden behind the scene.
-                    if amount < 1.
-                        && !self.reveal.entering()
-                        && !(self.reveal.lifting() && amount > 0.995)
-                    {
+                    // Keep the desktop underneath both directions of the cover
+                    // flight. Entering fades the stage in over the page that
+                    // launched it, so opening never cuts to a dark frame; the
+                    // lifted sleeve is hidden by its source while in flight.
+                    if amount < 1. && !(self.reveal.lifting() && amount > 0.995) {
                         let mut desk =
                             ui.new_child(UiBuilder::new().id_salt("desktop").max_rect(r));
                         if self.reveal.lifting() {
@@ -1347,6 +1366,7 @@ impl eframe::App for App {
         self.snapshot(ctx);
     }
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.qq_report.finish();
         self.account.close();
         crate::qq_native::disconnect();
         self.save_now();

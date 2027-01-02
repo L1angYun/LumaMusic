@@ -38,6 +38,7 @@ mod qq_lineup;
 mod qq_local_words;
 mod qq_native;
 mod qq_phone_stream;
+mod qq_report;
 mod qq_stream;
 mod qq_text_import;
 mod qqmeta;

@@ -20,6 +20,13 @@ use std::{
 };
 
 const COVER_LIMIT: usize = 40;
+const GRID_COLUMNS_MAX: usize = 9;
+
+/// Keep phone-feed artwork near its intended size on wide windows. Rounding
+/// down keeps cards at least as large as their target before the column cap.
+fn columns_for(width: f32, target: f32, gap: f32, min: usize, max: usize) -> usize {
+    (((width + gap) / (target + gap)).floor() as usize).clamp(min, max)
+}
 
 pub(super) struct Phone {
     data: Option<PhoneHome>,
@@ -371,10 +378,8 @@ fn entries_grid(
         .peekable();
     let columns = if compact {
         2
-    } else if width < 620. {
-        3
     } else {
-        4
+        columns_for(width, 190., 8., 3, GRID_COLUMNS_MAX)
     };
     let gap = 8.;
     let w = (width - gap * (columns - 1) as f32) / columns as f32;
@@ -496,8 +501,8 @@ fn exclusive_grid(
     }
     let gap = 12.;
     let target = if compact { 130. } else { 150. };
-    let max_columns = if compact { 3 } else { 4 };
-    let columns = (((width + gap) / (target + gap)).ceil() as usize).clamp(2, max_columns);
+    let max_columns = if compact { 3 } else { GRID_COLUMNS_MAX };
+    let columns = columns_for(width, target, gap, 2, max_columns);
     let card_w = (width - gap * (columns - 1) as f32) / columns as f32;
     let mut index = 0;
     for chunk in cards.chunks(columns) {
@@ -706,7 +711,8 @@ fn playlists_grid(
     }
     let gap = 12.;
     let target = if compact { 150. } else { 175. };
-    let columns = (((width + gap) / (target + gap)).ceil() as usize).clamp(2, 4);
+    let max_columns = if compact { 4 } else { GRID_COLUMNS_MAX };
+    let columns = columns_for(width, target, gap, 2, max_columns);
     let side = (width - gap * (columns - 1) as f32) / columns as f32;
     let strip_h = side + 51.;
     let mut index = 0;
@@ -743,7 +749,8 @@ fn podcasts_grid(
     }
     let gap = 12.;
     let target = if compact { 130. } else { 160. };
-    let columns = (((width + gap) / (target + gap)).ceil() as usize).clamp(2, 4);
+    let max_columns = if compact { 4 } else { GRID_COLUMNS_MAX };
+    let columns = columns_for(width, target, gap, 2, max_columns);
     let card_w = (width - gap * (columns - 1) as f32) / columns as f32;
     let height = card_w + 72.;
     for chunk in podcasts.chunks(columns) {
@@ -1124,5 +1131,19 @@ mod tests {
         };
         assert_eq!(song.album, "甲专辑");
         assert_eq!(song.mid, "SAME");
+    }
+
+    #[test]
+    fn recommendation_grids_grow_to_nine_columns_on_wide_pages() {
+        assert_eq!(columns_for(520., 190., 8., 3, GRID_COLUMNS_MAX), 3);
+        assert_eq!(columns_for(884., 190., 8., 3, GRID_COLUMNS_MAX), 4);
+        assert_eq!(columns_for(1230., 190., 8., 3, GRID_COLUMNS_MAX), 6);
+        assert_eq!(columns_for(1840., 190., 8., 3, GRID_COLUMNS_MAX), 9);
+        assert_eq!(
+            columns_for(2560., 175., 12., 2, GRID_COLUMNS_MAX),
+            GRID_COLUMNS_MAX
+        );
+        let card = (1840. - 8. * 12.) / GRID_COLUMNS_MAX as f32;
+        assert!((170. ..=210.).contains(&card));
     }
 }

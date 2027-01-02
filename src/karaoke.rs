@@ -1788,20 +1788,41 @@ fn reading_offset(rect: Rect, focus: f32, first_height: f32, height: f32, progre
     }
 }
 
-// Soft, layered word-by-word motion ("柔和版"):
+// Soft, layered word-by-word motion ("柔和版" + 慢速逐字扫光增强):
 // - Slow C2 smootherstep word swell (<= +3.0% over 0.28..0.40s) and subtle
 //   active-line focus scale (+0.8% over tau=0.22s).
 // - Whisper-gentle vertical float (<= 0.62pt, ~0.93px @ 150% DPI) synced with
-//   each word's breathing envelope and seamless 0.28s afterglow relay.
-// - Four-tone luminous sweep: unsung base (0.50) -> wide velvety leading
-//   feather (1.45..1.85) -> radiant active core (1.00) + warm dual-ring aura
-//   -> warm afterglow -> settled bright sung white (0.90) + quiet sheen.
+//   each word's breathing envelope and seamless afterglow relay.
+// - Four-tone luminous sweep: unsung base (0.50) -> velvety leading feather
+//   -> radiant active core (1.00) + warm dual-ring aura -> warm afterglow ->
+//   settled bright sung white (0.90) + quiet sheen.
+// - Adaptive slow-word sweep enhancement (activates smoothly only when per-char
+//   pace > 0.45s/char or sustained word > 0.85s; fast words stay 0.0, identical
+//   to 0.11.3): dual-layer crisp core inside wide feather, progressive halo bloom
+//   past 0.35s, and a gentle trailing luminous ripple across the sung prefix —
+//   all inside the same single 16-tap Mesh with zero extra layout/scale.
 // - Strictly non-retreating progress frontier: `glyph_lit` stays C1-continuous
-//   at 0 and 1 independent of `moving` or `play_mix`.
+//   at 0 and 1 and strictly monotonic across each word independent of `play_mix`.
 const UNLIT_FLOOR: f32 = 0.50;
 const SUNG_SETTLED_LEVEL: f32 = 0.90;
 const SWEEP_SOFTNESS_BASE: f32 = 1.48;
 const SWEEP_SOFTNESS_BREATH: f32 = 0.34;
+const SWEEP_CORE_SOFTNESS: f32 = 0.40;
+const SWEEP_SLOW_CORE_MIX: f32 = 0.68;
+const SLOW_CHAR_PACE_START: f32 = 0.45;
+const SLOW_CHAR_PACE_SPAN: f32 = 1.00;
+const SLOW_WORD_DUR_START: f32 = 0.85;
+const SLOW_WORD_DUR_SPAN: f32 = 1.15;
+const SLOW_CHARGE_DELAY: f32 = 0.35;
+const SLOW_CHARGE_BUILD: f32 = 0.60;
+const SLOW_HALO_RADIUS_BOOST: f32 = 0.18;
+const SLOW_HALO_OUTER_REACH_BOOST: f32 = 0.18;
+const SLOW_HALO_INNER_GAIN_BOOST: f32 = 0.32;
+const SLOW_HALO_OUTER_GAIN_BOOST: f32 = 0.56;
+const SLOW_HALO_ACTIVE_BOOST: f32 = 0.66;
+const SLOW_HALO_FRONTIER_BOOST: f32 = 0.44;
+const SLOW_HALO_PREFIX_RIPPLE: f32 = 0.34;
+const SLOW_PREFIX_MAIN_LIFT: f32 = 0.055;
 const WORD_SWELL_SCALE: f32 = 0.030;
 const LINE_FOCUS_SCALE: f32 = 0.008;
 const LINE_SCALE_TAU_IN: f32 = 0.22;
@@ -1810,6 +1831,7 @@ const WORD_FLOAT_RATIO: f32 = 0.014;
 const WORD_FLOAT_MAX_PT: f32 = 0.62;
 const WORD_AFTERGLOW_CARRY: f32 = 0.35;
 const WORD_AFTERGLOW_DURATION: f32 = 0.28;
+const WORD_SLOW_AFTERGLOW_EXTRA: f32 = 0.10;
 const SUNG_HALO_INNER: f32 = 0.048;
 const SUNG_HALO_OUTER: f32 = 0.021;
 const HALO_STEADY_SHARE: f32 = 0.34;
@@ -1860,6 +1882,15 @@ pub(crate) struct Sweep {
     // Smooth 0..1 onset ramp from `line.time` over 70ms so merged word timing
     // that starts slightly before the line boundary still enters smoothly.
     onset: f32,
+    // Constant per-word envelope factor (0.58..1.0) so sweep softness never
+    // shrinks mid-word during a long slow note.
+    word_factor: f32,
+    // Continuous 0..1 slowness of the current word (0 for fast/normal words,
+    // rising smoothly for slow ballad syllables >= 0.45s/char or >= 0.85s word).
+    slowness: f32,
+    // Progressive luminous surge (0..1) that builds gently after ~0.35s inside
+    // a slow word and carries seamlessly through the afterglow relay.
+    slow_charge: f32,
     // Active word breathing envelope (slow smootherstep swell, mid-word crest).
     current: Option<WordAccent>,
     // Immediately finished word exhaling softly from WORD_AFTERGLOW_CARRY -> 0
@@ -1876,12 +1907,6 @@ impl Sweep {
         } else {
             self.chars
         }
-    }
-
-    fn active_breath(self) -> f32 {
-        let a = self.current.map_or(0.0, |w| w.strength);
-        let b = self.afterglow.map_or(0.0, |w| w.strength);
-        a.max(b).clamp(0.0, 1.0)
     }
 
     fn accent_at(self, char_index: usize) -> f32 {
@@ -1912,18 +1937,32 @@ fn word_envelope_params(duration: f32, known: bool) -> (f32, f32, f32) {
     (factor, rise, fall)
 }
 
+fn word_slowness(duration: f32, chars: f32, known: bool) -> f32 {
+    if !known || duration <= 0.0 || !duration.is_finite() {
+        return 0.0;
+    }
+    let char_pace = (duration / chars.max(1.0)).max(0.0);
+    let by_char = smootherstep((char_pace - SLOW_CHAR_PACE_START) / SLOW_CHAR_PACE_SPAN);
+    let by_word = smootherstep((duration - SLOW_WORD_DUR_START) / SLOW_WORD_DUR_SPAN) * 0.55;
+    by_char.max(by_word).clamp(0.0, 1.0)
+}
+
 /// Monotonic per-vertex illumination in [0, 1] for glyph `char_index` at
 /// normalized horizontal coordinate `frac_x` in [0, 1].
 ///
+/// For fast/normal words (`slowness == 0`), uses a single velvety wide feather.
+/// For slow words (`slowness > 0`), blends a clear flowing luminous core inside
+/// the wide soft feather so slow moving edges remain vividly readable.
 /// Continuous at u=0 (0.0 across entire glyph, zero bleed into next unsung
 /// word) and u=1 (1.0 across entire glyph, zero unfinished trailing edge
-/// before rests) for EVERY `softness > 0`, so gentle breathing modulation of
-/// `softness` never causes boundary snaps or progress retreat.
+/// before rests), and strictly non-decreasing in `local_cursor` independent
+/// of `moving` or `play_mix`.
 fn glyph_lit(
     local_cursor: f32,
     char_index: usize,
     frac_x: f32,
     softness: f32,
+    slowness: f32,
     reduced: bool,
 ) -> f32 {
     let u = local_cursor - char_index as f32;
@@ -1937,12 +1976,19 @@ fn glyph_lit(
         return f32::from(u >= 0.5);
     }
     let s = softness.max(0.25);
-    smooth((u * (1.0 + s) - frac_x) / s)
+    let wide = smooth((u * (1.0 + s) - frac_x) / s);
+    let slow = slowness.clamp(0.0, 1.0);
+    if slow <= 0.001 {
+        return wide;
+    }
+    let core = smooth((u * (1.0 + SWEEP_CORE_SOFTNESS) - frac_x) / SWEEP_CORE_SOFTNESS);
+    egui::lerp(wide..=core, SWEEP_SLOW_CORE_MIX * slow)
 }
 
 pub(crate) fn sweep_at(line: &Line, position: f32, next: f32) -> Sweep {
     let mut count = 0.0;
     let mut afterglow: Option<WordAccent> = None;
+    let mut tail_slow_charge = 0.0f32;
     let line_end = declared_line_end(line);
     let onset_line = smooth(((position - line.time) / 0.07).clamp(0.0, 1.0));
     // A new vocal may start before this one finishes. Keep the explicitly
@@ -1981,6 +2027,7 @@ pub(crate) fn sweep_at(line: &Line, position: f32, next: f32) -> Sweep {
         let word_onset = (*start).max(line.time);
         let word_dur = (end - word_onset).max(0.001);
         let (factor, rise, fall) = word_envelope_params(word_dur, known.is_some());
+        let slowness = word_slowness(word_dur, len, known.is_some());
         if position < end {
             let frac = ((position - *start) / (end - *start).max(0.001)).clamp(0.0, 1.0);
             let elapsed = (position - word_onset).max(0.0);
@@ -1996,29 +2043,53 @@ pub(crate) fn sweep_at(line: &Line, position: f32, next: f32) -> Sweep {
                 end: span_end,
                 strength,
             });
+            // Progressive slow-word surge builds gently past ~0.35s and breathes
+            // softly through long sustained notes, carrying smoothly into afterglow.
+            let slow_charge = if slowness > 0.001 {
+                let build = smootherstep((elapsed - SLOW_CHARGE_DELAY) / SLOW_CHARGE_BUILD);
+                let ease_end = 0.42 + 0.58 * smootherstep(remaining / 0.45);
+                let surge_wave = 0.90 + 0.10 * ((elapsed - SLOW_CHARGE_DELAY).max(0.0) * 2.0).sin();
+                (slowness * build * ease_end * surge_wave).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             return Sweep {
                 chars: count + len * frac,
                 moving: true,
                 onset: onset_line,
+                word_factor: factor,
+                slowness,
+                slow_charge: slow_charge.max(tail_slow_charge),
                 current,
                 afterglow,
             };
         }
         // Compute exact continuous handoff strength at `position == end` and
-        // exhale smoothly over WORD_AFTERGLOW_DURATION so adjacent words overlap
+        // exhale smoothly over the afterglow span so adjacent words overlap
         // gracefully with zero snap or brightness valley.
         let since_end = position - end;
-        if since_end >= 0.0 && since_end < WORD_AFTERGLOW_DURATION && span_end > span_start {
+        let tail_dur = WORD_AFTERGLOW_DURATION + WORD_SLOW_AFTERGLOW_EXTRA * slowness;
+        if since_end >= 0.0 && since_end < tail_dur && span_end > span_start {
             let end_attack = smootherstep(word_dur / rise);
             let carry = factor * end_attack * WORD_AFTERGLOW_CARRY * 0.90;
-            let tail = carry * smootherstep(1.0 - since_end / WORD_AFTERGLOW_DURATION);
+            let tail_fade = smootherstep(1.0 - since_end / tail_dur);
+            let tail = carry * tail_fade;
             afterglow = (tail > 0.001).then_some(WordAccent {
                 start: span_start,
                 end: span_end,
                 strength: tail,
             });
+            if slowness > 0.001 {
+                let end_build = smootherstep((word_dur - SLOW_CHARGE_DELAY) / SLOW_CHARGE_BUILD);
+                let end_wave = 0.90 + 0.10 * ((word_dur - SLOW_CHARGE_DELAY).max(0.0) * 2.0).sin();
+                tail_slow_charge =
+                    (slowness * end_build * 0.42 * end_wave * tail_fade).clamp(0.0, 1.0);
+            } else {
+                tail_slow_charge = 0.0;
+            }
         } else {
             afterglow = None;
+            tail_slow_charge = 0.0;
         }
         count += len;
     }
@@ -2026,6 +2097,9 @@ pub(crate) fn sweep_at(line: &Line, position: f32, next: f32) -> Sweep {
         chars: count,
         moving: false,
         onset: onset_line,
+        word_factor: 0.62,
+        slowness: 0.0,
+        slow_charge: tail_slow_charge,
         current: None,
         afterglow,
     }
@@ -2116,13 +2190,24 @@ fn draw_line(painter: &Painter, origin: Pos2, mut galley: Arc<Galley>, style: Li
         energy.clamp(0.0, 1.0) * play_mix
     };
     let sweep_meta = cursor;
+    let slowness = if reduced {
+        0.0
+    } else {
+        sweep_meta.map_or(0.0, |s| s.slowness)
+    };
+    let slow_charge = if reduced {
+        0.0
+    } else {
+        sweep_meta.map_or(0.0, |s| s.slow_charge)
+    };
     let softness = if reduced {
         SWEEP_SOFTNESS_BASE
     } else {
-        // Keep feather width driven by the lyric envelope (not `play_mix`) so
-        // pausing never narrows the leading edge or shifts the lit frontier.
-        let breath = sweep_meta.map_or(0.0, |s| s.active_breath());
-        SWEEP_SOFTNESS_BASE + SWEEP_SOFTNESS_BREATH * breath + 0.06 * energy
+        // Keep wide feather width constant within each word (driven by per-word
+        // `word_factor`, independent of `play_mix` or `release`) so ultra-slow
+        // held notes remain strictly monotonic across every frame.
+        let word_factor = sweep_meta.map_or(0.62, |s| s.word_factor);
+        SWEEP_SOFTNESS_BASE + SWEEP_SOFTNESS_BREATH * word_factor
     };
     let mut cursor_chars = cursor.map(|s| s.display_chars(reduced));
     let clip = painter.clip_rect();
@@ -2351,7 +2436,7 @@ fn draw_line(painter: &Painter, origin: Pos2, mut galley: Arc<Galley>, style: Li
                 };
                 // Gentle vertical float (<= 0.62pt) moves the whole glyph quad
                 // uniformly so strokes stay crisp and upright with zero shear.
-                let center_lit = glyph_lit(n, char_index, 0.5, softness, reduced);
+                let center_lit = glyph_lit(n, char_index, 0.5, softness, slowness, reduced);
                 let dy = if max_float > 0.0 && word_strength > 0.001 {
                     max_float * word_strength * (0.35 + 0.65 * center_lit)
                 } else {
@@ -2364,12 +2449,24 @@ fn draw_line(painter: &Painter, origin: Pos2, mut galley: Arc<Galley>, style: Li
                 // Driven purely by sweep position (not `play_mix`) so pausing
                 // preserves the exact lit/unlit frontier with only uniform `pause_dim`.
                 let frontier_dist = (n - (char_index as f32 + 0.5)).abs();
+                let frontier_reach = 1.15 + 0.45 * slow_charge;
                 let frontier_kiss = if reduced {
                     0.0
                 } else {
-                    1.0 - smooth(frontier_dist / 1.15)
+                    1.0 - smooth(frontier_dist / frontier_reach)
                 };
-                let core_boost = word_strength.max(frontier_kiss * 0.82).clamp(0.0, 1.0);
+                let behind_dist = (n - (char_index as f32 + 0.5)).max(0.0);
+                // During slow sustained notes, a subtle luminous wave washes back
+                // across the already-sung prefix without ever dimming settled text.
+                let prefix_wave = if slow_charge > 0.001 && !reduced {
+                    slow_charge * (-behind_dist / 2.8).exp() * 0.48
+                } else {
+                    0.0
+                };
+                let core_boost = word_strength
+                    .max(frontier_kiss * (0.82 + 0.18 * slow_charge))
+                    .max(prefix_wave)
+                    .clamp(0.0, 1.0);
 
                 for vertex in quad.iter_mut() {
                     let frac_x = if span_x > 1e-4 {
@@ -2377,7 +2474,7 @@ fn draw_line(painter: &Painter, origin: Pos2, mut galley: Arc<Galley>, style: Li
                     } else {
                         0.5
                     };
-                    let lit = glyph_lit(n, char_index, frac_x, softness, reduced);
+                    let lit = glyph_lit(n, char_index, frac_x, softness, slowness, reduced);
                     if let Some((grow, cx, cy)) = word_pivot {
                         vertex.pos.x = cx + (vertex.pos.x - cx) * grow;
                         vertex.pos.y = cy + (vertex.pos.y - cy) * grow;
@@ -2390,11 +2487,23 @@ fn draw_line(painter: &Painter, origin: Pos2, mut galley: Arc<Galley>, style: Li
                     row_bounds.extend_with(vertex.pos);
                     let screen_y = y + vertex.pos.y;
                     let edge = (screen_y - clip.top()).min(clip.bottom() - screen_y);
-                    // Layered brightness: calm unsung -> velvety feather ->
-                    // radiant active core (1.00) -> afterglow -> steady sung (0.90).
-                    let settled = egui::lerp(unlit_alpha..=settled_peak, lit);
-                    let base = settled + (lit_alpha - settled_peak) * lit * core_boost;
-                    let opacity = base * smooth(edge / fade);
+                    // Layered brightness: calm unsung -> dual-layer velvety feather
+                    // -> radiant active core (1.00) -> afterglow -> steady sung (0.90)
+                    // (+ gentle slow-note prefix lift).
+                    let prefix_lift = if slow_charge > 0.001 && !reduced {
+                        (lit_alpha - settled_peak)
+                            * SLOW_PREFIX_MAIN_LIFT
+                            * slow_charge
+                            * (-behind_dist / 2.6).exp()
+                    } else {
+                        0.0
+                    };
+                    let settled = egui::lerp(
+                        unlit_alpha..=(settled_peak + prefix_lift).min(lit_alpha),
+                        lit,
+                    );
+                    let base = settled + (lit_alpha - settled_peak).max(0.0) * lit * core_boost;
+                    let opacity = base.min(lit_alpha) * smooth(edge / fade);
                     vertex.color = vertex.color.gamma_multiply(opacity);
                 }
             }
@@ -2524,6 +2633,16 @@ fn layered_sung_halo(
     let mut num_indices = 0;
     let mut row_start = base_char;
     let energy_charge = 1.0 + 0.08 * energy;
+    let halo_presence = egui::lerp(0.75..=1.0, play_mix);
+    let slowness = sweep.slowness;
+    let slow_bloom = sweep.slow_charge * halo_presence;
+    // On slow sustained words, smoothly expand the single 16-tap halo's reach
+    // and outer atmospheric weight — zero extra vertices or draw calls, yet a
+    // noticeably warmer, broader moonlight aura as the slow syllable unfolds.
+    let inner_reach = radius * (1.0 + SLOW_HALO_RADIUS_BOOST * slow_bloom);
+    let outer_reach = inner_reach * (2.0 + SLOW_HALO_OUTER_REACH_BOOST * slow_bloom);
+    let inner_weight = SUNG_HALO_INNER * (1.0 + SLOW_HALO_INNER_GAIN_BOOST * slow_bloom);
+    let outer_weight = SUNG_HALO_OUTER * (1.0 + SLOW_HALO_OUTER_GAIN_BOOST * slow_bloom);
     for placed in &galley.rows {
         let row = &placed.row;
         if local_cursor <= 0.0 {
@@ -2547,11 +2666,30 @@ fn layered_sung_halo(
             let abs_char = row_start + char_index;
             let accent = sweep.accent_at(abs_char);
             let frontier_dist = (local_cursor - (char_index as f32 + 0.5)).abs();
-            let frontier_spark = (1.0 - smooth(frontier_dist / 1.05)) * 0.22;
-            let halo_presence = egui::lerp(0.75..=1.0, play_mix);
+            let frontier_span = 1.05 + 0.40 * slow_bloom;
+            let frontier_spark = (1.0 - smooth(frontier_dist / frontier_span))
+                * (0.22 + SLOW_HALO_FRONTIER_BOOST * slow_bloom);
+            // Active sweeping glyph gets a crisp moving beam emphasis across its
+            // mid-character sweep (vanishing cleanly at u=0 and u=1) so slow notes
+            // visibly flow without any step at character or rest boundaries.
+            let u = (local_cursor - char_index as f32).clamp(0.0, 1.0);
+            let moving_beam = if u > 0.0 && u < 1.0 && slowness > 0.001 {
+                0.42 * slowness * (4.0 * u * (1.0 - u))
+            } else {
+                0.0
+            };
+            let behind_dist = (local_cursor - (char_index as f32 + 0.5)).max(0.0);
+            let prefix_ripple = if slow_bloom > 0.001 {
+                SLOW_HALO_PREFIX_RIPPLE * slow_bloom * (-behind_dist / 3.2).exp()
+            } else {
+                0.0
+            };
+            let active_glow = (HALO_ACTIVE_SHARE + SLOW_HALO_ACTIVE_BOOST * slow_bloom) * accent;
             let glyph_glow_gain = (HALO_STEADY_SHARE
-                + (HALO_ACTIVE_SHARE * accent + frontier_spark) * halo_presence * energy_charge)
-                .min(1.18);
+                + (active_glow + frontier_spark + moving_beam + prefix_ripple)
+                    * halo_presence
+                    * energy_charge)
+                .min(1.85);
 
             let mut x_min = f32::INFINITY;
             let mut x_max = f32::NEG_INFINITY;
@@ -2568,7 +2706,7 @@ fn layered_sung_halo(
                 } else {
                     0.5
                 };
-                let lit = glyph_lit(local_cursor, char_index, frac_x, softness, false);
+                let lit = glyph_lit(local_cursor, char_index, frac_x, softness, slowness, false);
                 let w = lit * glyph_glow_gain;
                 *slot = w;
                 if w > 0.002 {
@@ -2587,7 +2725,7 @@ fn layered_sung_halo(
             let mut packed_verts = Vec::with_capacity(source_verts.len() * taps);
             let mut packed_indices = Vec::with_capacity(quads_per_tap * 6 * taps);
             let mut mesh_bounds = Rect::NOTHING;
-            for (reach, weight) in [(radius, SUNG_HALO_INNER), (radius * 2., SUNG_HALO_OUTER)] {
+            for (reach, weight) in [(inner_reach, inner_weight), (outer_reach, outer_weight)] {
                 for (dx, dy) in HALO_DIRECTIONS {
                     let delta = vec2(dx, dy) * reach;
                     let base_v = packed_verts.len() as u32;
@@ -3278,6 +3416,248 @@ mod tests {
             prev = cur;
         }
         assert_eq!(prev, playing_alphas);
+    }
+
+    #[test]
+    fn slow_word_sweep_enhances_front_and_halo_progressively_and_monotonically() {
+        // Ballad phrase: slow 1.2s..2.2s/char words with a 200ms rest after 慢.
+        let slow_phrase = timed(&[
+            ("星", 1.00, 2.20),
+            ("海", 2.20, 3.60),
+            ("慢", 3.60, 5.80),
+            ("光", 6.00, 7.40),
+        ]);
+        // Confirm slowness & progressive slow_charge build past ~0.35s on fresh
+        // slow onset (星), relay continuously from 海 into 慢, and carry
+        // seamlessly across the end of 慢 into the 200ms rest.
+        let fresh_early = sweep_at(&slow_phrase, 1.15, 99.);
+        let fresh_late = sweep_at(&slow_phrase, 1.85, 99.);
+        let relay_early = sweep_at(&slow_phrase, 3.75, 99.);
+        let mid = sweep_at(&slow_phrase, 4.70, 99.);
+        let just_before_rest = sweep_at(&slow_phrase, 5.799, 99.);
+        let just_after_rest = sweep_at(&slow_phrase, 5.801, 99.);
+        assert!(fresh_early.slowness > 0.85);
+        assert!(fresh_early.slow_charge < 0.01);
+        assert!(fresh_late.slow_charge > 0.55);
+        assert!(
+            relay_early.slow_charge > 0.05,
+            "consecutive slow words should relay slow_charge smoothly: {}",
+            relay_early.slow_charge
+        );
+        assert!(
+            mid.slow_charge > 0.70,
+            "slow_charge should bloom mid-sustain: {}",
+            mid.slow_charge
+        );
+        assert!(
+            (just_before_rest.slow_charge - just_after_rest.slow_charge).abs() < 0.02,
+            "slow_charge discontinuity across word end: {} -> {}",
+            just_before_rest.slow_charge,
+            just_after_rest.slow_charge
+        );
+
+        // Dual-layer glyph_lit must be exact at endpoints, strictly monotonic
+        // in local_cursor, and produce sharper left-vs-right contrast than the
+        // fast baseline (slowness == 0.0).
+        let softness = SWEEP_SOFTNESS_BASE + SWEEP_SOFTNESS_BREATH;
+        assert_eq!(glyph_lit(2.0, 2, 0.0, softness, 1.0, false), 0.0);
+        assert_eq!(glyph_lit(3.0, 2, 1.0, softness, 1.0, false), 1.0);
+        let mut prev_l = 0.0f32;
+        let mut prev_r = 0.0f32;
+        for step in 0..=100 {
+            let cur = 2.0 + step as f32 * 0.01;
+            let l = glyph_lit(cur, 2, 0.0, softness, 1.0, false);
+            let r = glyph_lit(cur, 2, 1.0, softness, 1.0, false);
+            assert!(l >= prev_l - 1e-6 && r >= prev_r - 1e-6);
+            assert!(l >= r - 1e-6);
+            prev_l = l;
+            prev_r = r;
+        }
+        let slow_early = glyph_lit(2.25, 2, 0.0, softness, 1.0, false)
+            - glyph_lit(2.25, 2, 1.0, softness, 1.0, false);
+        let fast_early = glyph_lit(2.25, 2, 0.0, softness, 0.0, false)
+            - glyph_lit(2.25, 2, 1.0, softness, 0.0, false);
+        assert!(
+            slow_early > fast_early + 0.25,
+            "slow dual-layer front should light up clearly earlier: slow={slow_early:.3} vs fast={fast_early:.3}"
+        );
+        let slow_lr_contrast = glyph_lit(2.5, 2, 0.0, softness, 1.0, false)
+            - glyph_lit(2.5, 2, 1.0, softness, 1.0, false);
+        let fast_lr_contrast = glyph_lit(2.5, 2, 0.0, softness, 0.0, false)
+            - glyph_lit(2.5, 2, 1.0, softness, 0.0, false);
+        assert!(
+            slow_lr_contrast > fast_lr_contrast + 0.14,
+            "slow dual-layer front should have clearly richer mid-char L/R contrast: slow={slow_lr_contrast:.3} vs fast={fast_lr_contrast:.3}"
+        );
+
+        // Step every 20ms across the slow ballad: strictly non-retreating
+        // frontier, zero sung dimming, single packed halo Mesh, and scale <= +3.8%.
+        let (_, base) = emphasis_shapes(&slow_phrase, 0.5, false, 0.);
+        let (bmin, bmax) = word_span_x(&base.rows[0], 2, 3);
+        let base_char_w = (bmax - bmin).max(1.0);
+
+        let mut prev_lit_quads = 0usize;
+        let mut prev_halo_verts = 0usize;
+        let mut prev_halo_max_x = f32::NEG_INFINITY;
+        let mut peak_char_scale = 1.0f32;
+        let mut peak_slow_halo_alpha = 0u8;
+        for step in 50..=375 {
+            let t = step as f32 * 0.02;
+            let (shapes, _) = emphasis_shapes(&slow_phrase, t, false, 0.);
+            assert!(shapes.len() <= 2, "halo must remain a single packed Mesh");
+            let main = &shapes.last().unwrap().galley.rows[0];
+            let alphas = quad_alphas(main);
+            let lit_quads = alphas
+                .iter()
+                .filter(|q| q.iter().all(|&a| a >= 224))
+                .count();
+            assert!(
+                lit_quads >= prev_lit_quads,
+                "slow lit frontier stepped back at t={t:.2}: {prev_lit_quads} -> {lit_quads}"
+            );
+            for (qi, q) in alphas.iter().take(prev_lit_quads).enumerate() {
+                assert!(
+                    q.iter().all(|&a| a >= 224),
+                    "slow sung quad {qi} dimmed at t={t:.2}: {q:?}"
+                );
+            }
+            prev_lit_quads = lit_quads;
+
+            let (cmin, cmax) = word_span_x(main, 2, 3);
+            peak_char_scale = peak_char_scale.max((cmax - cmin) / base_char_w);
+
+            if shapes.len() == 2 {
+                let halo = &shapes[0].galley;
+                assert!(halo.num_vertices >= prev_halo_verts);
+                assert!(
+                    halo.mesh_bounds.max.x >= prev_halo_max_x - 2.0,
+                    "slow halo max_x retracted too far at t={t:.2}: {prev_halo_max_x} -> {}",
+                    halo.mesh_bounds.max.x
+                );
+                prev_halo_verts = halo.num_vertices;
+                prev_halo_max_x = prev_halo_max_x.max(halo.mesh_bounds.max.x);
+                if (4.2..=5.4).contains(&t) {
+                    let max_a = halo.rows[0]
+                        .visuals
+                        .mesh
+                        .vertices
+                        .iter()
+                        .map(|v| v.color.a())
+                        .max()
+                        .unwrap_or(0);
+                    peak_slow_halo_alpha = peak_slow_halo_alpha.max(max_a);
+                }
+            }
+        }
+        assert!(
+            peak_char_scale > 1.020 && peak_char_scale < 1.038,
+            "slow word scale must stay in 0.11.3 soft band: {peak_char_scale:.4}"
+        );
+        assert!(
+            peak_slow_halo_alpha >= 18,
+            "expected richer slow-word halo alpha mid-sustain, got {peak_slow_halo_alpha}"
+        );
+    }
+
+    #[test]
+    fn fast_syllables_keep_zero_slow_enhancement_and_match_baseline() {
+        let fast_phrase = timed(&[
+            ("快", 1.00, 1.20),
+            ("速", 1.20, 1.40),
+            ("节", 1.40, 1.60),
+            ("拍", 1.60, 1.82),
+            ("轻", 1.82, 2.02),
+            ("跃", 2.02, 2.24),
+        ]);
+        let slow_phrase = timed(&[("快", 1.00, 2.20), ("速", 2.20, 3.60), ("节", 3.60, 5.80)]);
+        for step in 50..=115 {
+            let t = step as f32 * 0.02;
+            let s = sweep_at(&fast_phrase, t, 99.);
+            assert_eq!(s.slowness, 0.0, "fast syllable got slowness at t={t:.2}");
+            assert_eq!(
+                s.slow_charge, 0.0,
+                "fast syllable got slow_charge at t={t:.2}"
+            );
+        }
+        // At mid-3rd-char (char index 2, u = 0.5), slow sustain has visibly
+        // stronger halo vertex alpha and wider halo bounds than fast staccato.
+        let (fast_shapes, _) = emphasis_shapes(&fast_phrase, 1.50, false, 0.);
+        let (slow_shapes, _) = emphasis_shapes(&slow_phrase, 4.70, false, 0.);
+        let fast_halo = &fast_shapes[0].galley;
+        let slow_halo = &slow_shapes[0].galley;
+        let fast_max_a = fast_halo.rows[0]
+            .visuals
+            .mesh
+            .vertices
+            .iter()
+            .map(|v| v.color.a())
+            .max()
+            .unwrap_or(0);
+        let slow_max_a = slow_halo.rows[0]
+            .visuals
+            .mesh
+            .vertices
+            .iter()
+            .map(|v| v.color.a())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            slow_max_a > fast_max_a + 4,
+            "slow sustain halo should be clearly richer than fast staccato: slow={slow_max_a}, fast={fast_max_a}"
+        );
+        assert!(
+            slow_halo.mesh_bounds.height() > fast_halo.mesh_bounds.height() + 1.0,
+            "slow sustain halo should bloom slightly wider than fast staccato: slow={:.2}, fast={:.2}",
+            slow_halo.mesh_bounds.height(),
+            fast_halo.mesh_bounds.height()
+        );
+    }
+
+    #[test]
+    fn slow_word_reduced_motion_and_pause_preserve_frontier_without_regression() {
+        let slow_phrase = timed(&[
+            ("停", 1.00, 2.20),
+            ("顿", 2.20, 3.40),
+            ("长", 3.40, 5.60),
+            ("音", 5.60, 6.80),
+        ]);
+        // Mid-sustain of 长 (t = 4.50, u = 0.5, high slow_charge).
+        let (reduced_shapes, base) = emphasis_shapes(&slow_phrase, 4.50, true, 0.);
+        assert_eq!(reduced_shapes.len(), 1, "reduced motion must disable halo");
+        let (rmin, rmax) = word_span_x(&reduced_shapes[0].galley.rows[0], 2, 3);
+        let (bmin, bmax) = word_span_x(&base.rows[0], 2, 3);
+        assert!(
+            (rmin - bmin).abs() < 1e-4 && (rmax - bmax).abs() < 1e-4,
+            "reduced motion must disable slow word scaling"
+        );
+
+        // Pausing mid-slow-word must keep the exact frontier and never brighten
+        // unsung char 音 (quad 3); resuming monotonically brightens every vertex.
+        let (playing, _) = sweep_shapes_with_play_mix(&slow_phrase, 4.50, false, 0., 1.0);
+        let (paused, _) = sweep_shapes_with_play_mix(&slow_phrase, 4.50, false, 0., 0.0);
+        let play_row = &playing.last().unwrap().galley.rows[0];
+        let pause_row = &paused.last().unwrap().galley.rows[0];
+        assert!(quad_mean_alpha(pause_row, 0) > quad_mean_alpha(pause_row, 3) + 75.0);
+        assert!(quad_mean_alpha(pause_row, 3) <= quad_mean_alpha(play_row, 3) + 1.0);
+
+        let mut prev = quad_alphas(pause_row);
+        for step in 1..=10 {
+            let mix = step as f32 * 0.1;
+            let (shapes, _) = sweep_shapes_with_play_mix(&slow_phrase, 4.50, false, 0., mix);
+            let cur = quad_alphas(&shapes.last().unwrap().galley.rows[0]);
+            for (qi, (p, c)) in prev.iter().zip(&cur).enumerate() {
+                for vi in 0..4 {
+                    assert!(
+                        c[vi] >= p[vi].saturating_sub(1),
+                        "slow resume dimmed quad {qi} v{vi} at mix={mix:.1}: {} -> {}",
+                        p[vi],
+                        c[vi]
+                    );
+                }
+            }
+            prev = cur;
+        }
+        assert_eq!(prev, quad_alphas(play_row));
     }
 
     #[test]

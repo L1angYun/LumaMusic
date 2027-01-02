@@ -420,6 +420,10 @@ pub(crate) struct Recording {
     pub(crate) song: QqSong,
     pub(crate) album_mid: String,
     pub(crate) available: Vec<Quality>,
+    pub(crate) song_id: i64,
+    pub(crate) singer_id: i64,
+    pub(crate) co_singer: String,
+    pub(crate) song_type: i32,
 }
 pub(crate) struct Source {
     pub(crate) url: Zeroizing<String>,
@@ -441,10 +445,21 @@ fn recording(api: &Client, row: &qqmusic_api::Song, mid: &str) -> Result<Recordi
     // carry the stream) are otherwise missing from the picker.
     let codes = crate::qq_phone_stream::available_codes(api, row);
     let available = Quality::available_from_codes(&codes);
+    let co_singer = row
+        .singer
+        .iter()
+        .map(|singer| singer.name.trim())
+        .filter(|name| !name.is_empty())
+        .collect::<Vec<_>>()
+        .join(",");
     Ok(Recording {
         song,
         album_mid,
         available,
+        song_id: row.id,
+        singer_id: row.singer.first().map_or(0, |singer| singer.id),
+        co_singer,
+        song_type: row.r#type.clamp(0, i32::MAX as i64) as i32,
     })
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -763,7 +778,9 @@ async fn validated(
 fn login_mode(method: LoginMethod) -> qqmusic_api::models::login::QRLoginType {
     use qqmusic_api::models::login::QRLoginType;
     match method {
-        LoginMethod::Music => QRLoginType::Pc,
+        // Use the mobile QR entry so the account's device list records this
+        // client as a phone rather than the PC web session ("电脑版").
+        LoginMethod::Music => QRLoginType::Mobile,
         LoginMethod::Qq => QRLoginType::Qq,
         LoginMethod::Wechat => QRLoginType::Wx,
     }
@@ -778,9 +795,9 @@ fn login_feedback(event: qqmusic_api::modules::login::MobileLoginEvent) -> Optio
     }
 }
 
-// The PC code uses a single SDK-managed push subscription, unlike the
+// The music-app scan uses a single SDK-managed push subscription, unlike the
 // ordinary QQ and WeChat polling API. Only typed progress reaches the UI.
-async fn wait_for_pc(
+async fn wait_for_music(
     session: &Client,
     qr: &qqmusic_api::models::login::QR,
     update: &impl Fn(Stage),
@@ -870,7 +887,7 @@ async fn login_attempt(
         return Err("已取消登录".into());
     }
     if method == LoginMethod::Music {
-        return wait_for_pc(session, &qr, update).await;
+        return wait_for_music(session, &qr, update).await;
     }
     let mut scanned = false;
     loop {
@@ -903,10 +920,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn desktop_scan_uses_pc_mode_and_requires_an_sdk_completion() {
+    fn mobile_scan_uses_the_phone_entry_and_requires_an_sdk_completion() {
         use qqmusic_api::models::login::QRLoginType;
         use qqmusic_api::modules::login::MobileLoginEvent as E;
-        assert_eq!(login_mode(LoginMethod::Music), QRLoginType::Pc);
+        assert_eq!(login_mode(LoginMethod::Music), QRLoginType::Mobile);
         assert_eq!(login_mode(LoginMethod::Qq), QRLoginType::Qq);
         assert_eq!(login_mode(LoginMethod::Wechat), QRLoginType::Wx);
         assert!(matches!(login_feedback(E::Scanned), Some(Stage::Confirm)));

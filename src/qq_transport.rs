@@ -48,6 +48,7 @@ pub(super) struct Deck {
     failed: Option<String>,
     words: song_words::State,
     formats: format_labels::Catalog,
+    report: Option<crate::qq_report::Meta>,
 }
 impl Deck {
     pub(super) fn new(quality: Quality) -> Self {
@@ -68,6 +69,7 @@ impl Deck {
             failed: None,
             words: Default::default(),
             formats: Default::default(),
+            report: None,
         }
     }
     pub(super) fn current_mid(&self) -> Option<&str> {
@@ -75,6 +77,45 @@ impl Deck {
     }
     pub(super) fn active(&self) -> bool {
         self.track.is_some()
+    }
+    pub(super) fn report_meta(&self) -> Option<crate::qq_report::Meta> {
+        self.report.clone()
+    }
+    fn note_vkey(&mut self, vkey: String) {
+        if vkey.is_empty() {
+            return;
+        }
+        let Some(mid) = self.current_mid().map(str::to_owned) else {
+            return;
+        };
+        let duration_ms = self
+            .track
+            .as_ref()
+            .map(|track| {
+                let seconds = if track.duration.is_finite() {
+                    track.duration.max(0.0)
+                } else {
+                    0.0
+                };
+                (f64::from(seconds) * 1000.0).round() as u64
+            })
+            .unwrap_or(0);
+        match self.report.as_mut() {
+            Some(meta) if meta.mid == mid => {
+                meta.vkey = vkey;
+                if meta.duration_ms == 0 {
+                    meta.duration_ms = duration_ms;
+                }
+            }
+            _ => {
+                self.report = Some(crate::qq_report::Meta {
+                    mid,
+                    duration_ms,
+                    vkey,
+                    ..Default::default()
+                });
+            }
+        }
     }
     pub(super) fn pending(&self) -> bool {
         self.pending
@@ -240,6 +281,7 @@ impl App {
             self.deck.stream = None;
             self.deck.actual = None;
             self.deck.available.clear();
+            self.deck.report = None;
             self.deck.apply_track(&song, &self.lib.qq_lists);
             self.resume_at = 0.;
             self.ledger.reset(0.);
@@ -451,11 +493,24 @@ impl App {
             };
             match reply {
                 Update::Details(meta) => {
+                    let report = crate::qq_report::Meta::from_recording(&meta);
                     if let Some(song) = self.deck.lineup.update_current(meta.song) {
                         self.deck.apply_track(&song, &self.lib.qq_lists);
                         if !meta.available.is_empty() {
                             self.deck.available = meta.available;
                         }
+                    }
+                    if self.deck.current_mid() == Some(report.mid.as_str()) {
+                        let vkey = self
+                            .deck
+                            .report
+                            .as_ref()
+                            .filter(|old| old.mid == report.mid)
+                            .map(|old| old.vkey.clone())
+                            .unwrap_or_default();
+                        let mut report = report;
+                        report.vkey = vkey;
+                        self.deck.report = Some(report);
                     }
                 }
                 Update::Art(img, palette) => {
@@ -463,13 +518,21 @@ impl App {
                     self.palette = palette;
                 }
                 Update::Audio(result) => {
+                    let vkey = result
+                        .as_ref()
+                        .map(|source| crate::qq_report::Meta::vkey_from_url(source.url.as_str()))
+                        .unwrap_or_default();
                     match result.and_then(|s| Ok((crate::qq_stream::open(s.url)?, s.quality))) {
-                        Ok(s) => self.deck.next = Some(s),
+                        Ok(s) => {
+                            self.deck.note_vkey(vkey);
+                            self.deck.next = Some(s);
+                        }
                         Err(e) => self.qq_failure(e),
                     }
                 }
                 Update::PhoneAudio(result) => match result {
                     Ok(audio) => {
+                        let vkey = crate::qq_report::Meta::vkey_from_url(audio.source.url.as_str());
                         let quality = audio.source.quality;
                         let available = audio.available.clone();
                         let note = (!audio.fallback_reason.is_empty())
@@ -477,6 +540,7 @@ impl App {
                         match crate::qq_stream::open_phone(audio.source) {
                             Ok(stream) => {
                                 self.deck.next = Some((stream, quality));
+                                self.deck.note_vkey(vkey);
                                 if !available.is_empty() {
                                     self.deck.available = available;
                                 }
@@ -1355,6 +1419,10 @@ mod tests {
             },
             album_mid: String::new(),
             available: vec![Quality::Auto, Quality::Standard],
+            song_id: 0,
+            singer_id: 0,
+            co_singer: String::new(),
+            song_type: 0,
         }))
         .ok()
         .unwrap();

@@ -294,6 +294,23 @@ fn hero_regions(content: Rect) -> (Rect, Rect) {
     (banner, feed)
 }
 
+/// The QQ page keeps its controls and feed in one bounded column. Without a
+/// cap, a 4K window stretches four recommendation tiles into posters and the
+/// now-playing strip into a banner with almost no content.
+const PAGE_MAX_WIDTH: f32 = 1840.;
+
+fn page_rect(r: Rect) -> Rect {
+    if r.width() <= PAGE_MAX_WIDTH {
+        return r;
+    }
+    rect(
+        r.center().x - PAGE_MAX_WIDTH * 0.5,
+        r.top(),
+        PAGE_MAX_WIDTH,
+        r.height(),
+    )
+}
+
 impl QqView {
     pub(crate) fn sample_radio(&mut self) {
         if crate::qq_catalog_port::enabled() {
@@ -660,9 +677,10 @@ impl QqView {
                 if !background {
                     ui.painter().rect_filled(r, 0, BASE);
                 }
-                let x = r.left();
-                let y = r.top();
-                let right = r.right();
+                let page = page_rect(r);
+                let x = page.left();
+                let y = page.top();
+                let right = page.right();
                 let compact = r.height() < 510.;
                 let compact_width = r.width() < 405.;
                 let action_width = if compact_width { 80. } else { 116. };
@@ -727,7 +745,7 @@ impl QqView {
                     .unwrap_or(0);
                 // Wide enough for the four-character label on every tab; a
                 // narrower page shrinks the track instead of truncating labels.
-                let tab_width = r.width().min(384.);
+                let tab_width = page.width().min(384.);
                 let tab_rect = rect(x, tabs_y, tab_width, tabs_height);
                 if glass {
                     crate::glass::segmented_track(ui, "qq-section-tabs", tab_rect, reduced);
@@ -787,7 +805,7 @@ impl QqView {
                 }
                 let gap = if compact { SPACE_12 } else { SPACE_16 };
                 let top = tabs_y + tabs_height + gap;
-                let content = rect(x, top, r.width(), r.bottom() - top);
+                let content = rect(x, top, page.width(), page.bottom() - top);
                 if let Some(detail) = &mut self.detail {
                     self.feed.poll(ui.ctx());
                     return match detail.show(
@@ -841,7 +859,7 @@ impl QqView {
                 let bar = rect(
                     x,
                     top,
-                    r.width(),
+                    page.width(),
                     if compact {
                         INPUT_HEIGHT_COMPACT
                     } else {
@@ -850,7 +868,7 @@ impl QqView {
                 );
                 self.search_bar(ui, bar, glass, reduced);
                 let top = bar.bottom() + gap;
-                let body = rect(x, top, r.width(), r.bottom() - top);
+                let body = rect(x, top, page.width(), page.bottom() - top);
                 if let SearchState::Link(share) = &self.state {
                     return self.share_panel(ui, body, share.clone(), tracks, lists);
                 }
@@ -2724,5 +2742,16 @@ mod tests {
         };
         assert_eq!(slot, 2);
         assert_eq!(tracks, [4, 9, 4, 6]);
+    }
+
+    #[test]
+    fn wide_qq_pages_keep_one_centered_bounded_column() {
+        let wide = rect(0., 0., 2560., 1400.);
+        let page = page_rect(wide);
+        assert_eq!(page.width(), PAGE_MAX_WIDTH);
+        assert!((page.center().x - wide.center().x).abs() < 0.01);
+        assert_eq!(page.height(), wide.height());
+        let narrow = rect(40., 20., 1200., 800.);
+        assert_eq!(page_rect(narrow), narrow);
     }
 }
