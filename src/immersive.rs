@@ -37,9 +37,6 @@ pub(super) struct Reveal {
     queue_mix_init: bool,
     scene_queue_mix: f32,
     scene_queue_init: bool,
-    // Slow, rate-limited album breathing. Kept separate from the cover
-    // handoff tween so a musical accent can never make the artwork jerk.
-    breath: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -55,10 +52,6 @@ struct Tween {
 /// the full trip back.
 const OPEN_SECONDS: f32 = crate::design::MOTION_ENTER;
 const CLOSE_SECONDS: f32 = crate::design::MOTION_EXIT;
-const ALBUM_BREATH_RISE: f32 = 0.50;
-const ALBUM_BREATH_FALL: f32 = 0.85;
-const ALBUM_BREATH_SLEW: f32 = 0.65;
-const ALBUM_BREATH_GAIN: f32 = 0.012;
 
 /// Solves a CSS-style cubic Bézier timing curve for `x` in 0..=1.
 fn cubic_bezier(x: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
@@ -378,43 +371,6 @@ impl Reveal {
         }
         self.scene_queue_mix
     }
-
-    fn advance_breath(
-        &mut self,
-        ui: &Ui,
-        analysis: Option<&audio::Analysis>,
-        playing: bool,
-        reduced: bool,
-        dt: f32,
-    ) -> f32 {
-        if reduced {
-            self.breath = 0.0;
-            return 0.0;
-        }
-        let target = if playing {
-            analysis
-                .map(|a| (a.beat * 0.45 + a.energy * 0.55).clamp(0.0, 1.0))
-                .unwrap_or(0.0)
-        } else {
-            0.0
-        };
-        let dt = dt.clamp(0.0, 1. / 30.);
-        let tau = if target > self.breath {
-            ALBUM_BREATH_RISE
-        } else {
-            ALBUM_BREATH_FALL
-        };
-        let wanted = (target - self.breath) * (1.0 - (-dt / tau).exp());
-        let limit = ALBUM_BREATH_SLEW * dt;
-        self.breath += wanted.clamp(-limit, limit);
-        if self.breath < 0.001 && target == 0.0 {
-            self.breath = 0.0;
-        }
-        if (target - self.breath).abs() > 0.001 {
-            ui.ctx().request_repaint();
-        }
-        self.breath
-    }
 }
 
 // Compose two scene passes over the desktop. Their total coverage is always
@@ -431,9 +387,6 @@ fn scene_weights(reveal: f32, mix: f32) -> (f32, f32) {
 
 struct AlbumGeometry {
     art: Rect,
-    /// Artwork geometry without the slow breath sway. Shadows and the cover
-    /// flight use this stable rect so the breath never rebuilds their shapes.
-    shadow_art: Rect,
     controls_top: f32,
     split: bool,
     x: f32,
@@ -686,7 +639,13 @@ impl App {
             self.mode = mode;
         }
         let diagnostic = self.capture.as_ref().is_some_and(|c| !c.window_trial());
-        let gallery = !diagnostic || self.preview_picker || super::scene_picker::is_open(ui.ctx());
+        let capturing = self.capture.is_some();
+        // Warm the gallery only where previews are actually visible. Auto-
+        // warming every scene during a normal entry puts D3DCompile on the
+        // same driver as the cover handoff. Captures still warm every mode
+        // because their scene checks wait on the full gallery.
+        let gallery = capturing || self.preview_picker || super::scene_picker::is_open(ui.ctx());
+        self.fx.pause_warm(!capturing && self.reveal.lifting());
         self.fx.prepare(ui.ctx(), self.mode, gallery, diagnostic);
         let palette = self.fx.palette(ui.ctx(), self.palette, self.reduced);
         let scale = player_scale(r.size());
@@ -785,7 +744,7 @@ impl App {
             0.
         };
         let stage = album_stage(r);
-        let geom = self.album_geometry(ui, stage, scale, analysis.as_ref());
+        let geom = self.album_geometry(ui, stage, scale);
         let opacity = ui.opacity();
         let (album_alpha, scene_alpha) = scene_ui_weights(amount);
         if album_alpha > 0.005 {
@@ -938,13 +897,7 @@ impl App {
             || self.karaoke.has_departing()
     }
 
-    fn album_geometry(
-        &mut self,
-        ui: &Ui,
-        r: Rect,
-        s: f32,
-        analysis: Option<&audio::Analysis>,
-    ) -> AlbumGeometry {
+    fn album_geometry(&mut self, ui: &Ui, r: Rect, s: f32) -> AlbumGeometry {
         let dt = ui.input(|i| i.unstable_dt.clamp(0., 0.065));
         let split = (self.lyric_open && self.has_lyric_panel()) || self.queue_open;
         if split {
@@ -986,13 +939,8 @@ impl App {
                 smooth,
             )
         };
-        let breath =
-            self.reveal
-                .advance_breath(ui, analysis, self.engine.is_playing(), self.reduced, dt);
         let pulse_scale = 0.89 + 0.11 * pulse;
-        let shadow_art = Rect::from_center_size(artwork.center(), artwork.size() * pulse_scale);
-        let scale_factor = pulse_scale * (1.0 + ALBUM_BREATH_GAIN * breath);
-        let art = Rect::from_center_size(artwork.center(), artwork.size() * scale_factor);
+        let art = Rect::from_center_size(artwork.center(), artwork.size() * pulse_scale);
         let showing_split = a >= 0.5;
         let (panel_alpha, panel_slide_x) = right_panel_reveal(a, self.reduced);
         let queue_mix = self
@@ -1000,7 +948,6 @@ impl App {
             .advance_queue(ui, self.queue_open, self.reduced, dt);
         AlbumGeometry {
             art,
-            shadow_art,
             controls_top: artwork.bottom().min(small.bottom() + 12. * s),
             split: showing_split,
             x,
@@ -1028,7 +975,6 @@ impl App {
         reveal: f32,
     ) {
         let target = moving_cover(scene_cover(r, s), album.art, amount);
-        let shadow_target = moving_cover(scene_cover(r, s), album.shadow_art, amount);
         let radius = egui::lerp(8. * s..=(album.art.width() * 0.041).clamp(9., 27.), amount);
         let (art, corner) = if let Some((source, rounding)) = self.reveal.source {
             (
@@ -1037,14 +983,6 @@ impl App {
             )
         } else {
             (target, radius)
-        };
-        let (shadow_art, shadow_corner) = if let Some((source, rounding)) = self.reveal.source {
-            (
-                moving_cover(source, shadow_target, reveal),
-                egui::lerp(rounding..=radius, reveal),
-            )
-        } else {
-            (shadow_target, radius)
         };
         let dt = ui.input(|i| i.unstable_dt.clamp(0., 0.065));
         let lift = amount * reveal;
@@ -1057,50 +995,47 @@ impl App {
                 key: [i32; 7],
                 shapes: [Shape; 2],
             }
-            let depth = shadow_art.width().min(560.) * (0.68 + 0.32 * album.pulse);
+            let depth = art.width().min(560.) * (0.68 + 0.32 * album.pulse);
             let q = [
-                (shadow_art.min.x * 2.).round() as i32,
-                (shadow_art.min.y * 2.).round() as i32,
-                (shadow_art.max.x * 2.).round() as i32,
-                (shadow_art.max.y * 2.).round() as i32,
-                (shadow_corner * 2.).round() as i32,
+                (art.min.x * 2.).round() as i32,
+                (art.min.y * 2.).round() as i32,
+                (art.max.x * 2.).round() as i32,
+                (art.max.y * 2.).round() as i32,
+                (corner * 2.).round() as i32,
                 (depth * 2.).round() as i32,
                 (lift * 255.).round() as i32,
             ];
             let cache_id = Id::new("luma.immersive.art.shadow");
-            let shapes =
-                ui.data(|d| d.get_temp::<ArtShadowCache>(cache_id))
-                    .filter(|c| c.key == q)
-                    .map(|c| c.shapes)
-                    .unwrap_or_else(|| {
-                        let built = [
-                            (0.046_f32, 0.139_f32, 0.014_f32, 82.0_f32),
-                            (0.009, 0.031, 0.002, 44.),
-                        ]
-                        .map(|(offset, blur, inset, alpha)| {
-                            let inset = depth * inset;
-                            let shadow = Shadow {
-                                offset: [0, (depth * offset).round() as i8],
-                                blur: (depth * blur).round() as u8,
-                                spread: 0,
-                                color: Color32::from_black_alpha((alpha * lift).round() as u8),
-                            };
-                            Shape::from(shadow.as_shape(
-                                shadow_art.shrink(inset),
-                                (shadow_corner - inset).max(0.),
-                            ))
-                        });
-                        ui.data_mut(|d| {
-                            d.insert_temp(
-                                cache_id,
-                                ArtShadowCache {
-                                    key: q,
-                                    shapes: built.clone(),
-                                },
-                            )
-                        });
-                        built
+            let shapes = ui
+                .data(|d| d.get_temp::<ArtShadowCache>(cache_id))
+                .filter(|c| c.key == q)
+                .map(|c| c.shapes)
+                .unwrap_or_else(|| {
+                    let built = [
+                        (0.046_f32, 0.139_f32, 0.014_f32, 82.0_f32),
+                        (0.009, 0.031, 0.002, 44.),
+                    ]
+                    .map(|(offset, blur, inset, alpha)| {
+                        let inset = depth * inset;
+                        let shadow = Shadow {
+                            offset: [0, (depth * offset).round() as i8],
+                            blur: (depth * blur).round() as u8,
+                            spread: 0,
+                            color: Color32::from_black_alpha((alpha * lift).round() as u8),
+                        };
+                        Shape::from(shadow.as_shape(art.shrink(inset), (corner - inset).max(0.)))
                     });
+                    ui.data_mut(|d| {
+                        d.insert_temp(
+                            cache_id,
+                            ArtShadowCache {
+                                key: q,
+                                shapes: built.clone(),
+                            },
+                        )
+                    });
+                    built
+                });
             for shape in shapes {
                 ui.painter().add(shape);
             }
@@ -2390,42 +2325,5 @@ mod tests {
         }
         let (prev, mix) = sample_meta("Song B", "Artist B", false, 0.03);
         assert!(prev.is_none() && mix == 1.0);
-    }
-
-    #[test]
-    fn album_breath_is_slow_rate_limited_and_respects_reduced() {
-        let ctx = Context::default();
-        let mut fx = Reveal::default();
-        let active = audio::Analysis {
-            beat: 0.9,
-            energy: 0.8,
-            ..Default::default()
-        };
-        let mut sample =
-            |analysis: Option<&audio::Analysis>, playing: bool, reduced: bool, dt: f32| {
-                let mut out = 0.0;
-                let _ = ctx.run(RawInput::default(), |ctx| {
-                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
-                        out = fx.advance_breath(ui, analysis, playing, reduced, dt);
-                    });
-                });
-                out
-            };
-        let dt = 1.0 / 120.0;
-        let limit = ALBUM_BREATH_SLEW * dt + 0.0001;
-        let mut last = 0.0;
-        for _ in 0..60 {
-            let now = sample(Some(&active), true, false, dt);
-            assert!(now >= last, "breath must not retreat");
-            assert!(now - last <= limit, "breath must stay rate-limited");
-            last = now;
-        }
-        assert!(
-            last > 0.02 && last < 0.45,
-            "breath should grow slowly: {last}"
-        );
-        let paused = sample(None, false, false, dt);
-        assert!(paused < last && last - paused <= limit);
-        assert_eq!(sample(Some(&active), true, true, dt), 0.0);
     }
 }

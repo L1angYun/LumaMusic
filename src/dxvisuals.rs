@@ -29,6 +29,7 @@ struct Programs {
     variants: [OnceLock<Program>; scenes::HERO + 1],
     requested: AtomicUsize,
     async_warm: AtomicBool,
+    paused: AtomicBool,
 }
 
 struct Program {
@@ -134,6 +135,7 @@ impl DxVisuals {
                 variants: std::array::from_fn(|_| OnceLock::new()),
                 requested: AtomicUsize::new(0),
                 async_warm: AtomicBool::new(false),
+                paused: AtomicBool::new(false),
             }),
             first: Once::new(),
             gallery: Once::new(),
@@ -142,6 +144,13 @@ impl DxVisuals {
 
     pub fn ready(&self, mode: usize) -> bool {
         self.programs.ready(mode)
+    }
+
+    /// Background specialization can hold GPU/driver locks while D3DCompile
+    /// runs. Hold queued gallery work during the cover transition so it never
+    /// competes with presenting the handoff frames.
+    pub fn pause_warm(&self, paused: bool) {
+        self.programs.paused.store(paused, Ordering::Relaxed);
     }
 
     // Prepare only the saved choice while the library is visible. Once the
@@ -176,14 +185,22 @@ impl DxVisuals {
                         vec![scenes::HERO, mode]
                     };
                     for i in initial {
-                        let Some(bank) = weak.upgrade() else { return };
-                        let requested = bank.requested.load(Ordering::Relaxed);
-                        // Honor a click on a loading thumbnail before the next job.
-                        for key in [requested, i] {
-                            if !bank.ready(key) {
-                                bank.get(key);
-                                repaint.request_repaint();
+                        loop {
+                            let Some(bank) = weak.upgrade() else { return };
+                            if bank.paused.load(Ordering::Relaxed) {
+                                drop(bank);
+                                std::thread::sleep(std::time::Duration::from_millis(20));
+                                continue;
                             }
+                            let requested = bank.requested.load(Ordering::Relaxed);
+                            // Honor a click on a loading thumbnail before the next job.
+                            for key in [requested, i] {
+                                if !bank.ready(key) {
+                                    bank.get(key);
+                                    repaint.request_repaint();
+                                }
+                            }
+                            break;
                         }
                     }
                 });

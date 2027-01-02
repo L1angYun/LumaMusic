@@ -78,6 +78,12 @@ impl Visuals {
         }
     }
 
+    pub fn pause_warm(&self, paused: bool) {
+        if let Some(dx) = &self.dx {
+            dx.pause_warm(paused);
+        }
+    }
+
     pub fn ready(&self, mode: usize) -> bool {
         self.dx.as_ref().is_none_or(|dx| dx.ready(mode))
     }
