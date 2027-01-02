@@ -18,7 +18,7 @@
 - `python -B tools/test_release_boundary.py`：10 项通过；`python -B tools/notices.py checks\tmp\notices-final.txt`：361 crates、255 distinct texts、42 shared references，输出 914,998 字节。
 - Release 构建（`tools/package.py` 的 release 参数，路径重映射与 MSVC 确定性编译开启）：`LumaMusic.exe` 58,158,592 字节，SHA-256 `4f3caa4059b676d4934be4baea6baac212e2a100ecab92664305faececadf747`；嵌入该二进制的 0.11.6 安装包 31,068,672 字节，便携包 `LumaMusic-0.11.6-windows-x64.zip` 30,199,612 字节。可执行文件内容可复现；安装包与两个 zip 的最终 SHA-256 会随提交时间戳和链接元数据变化，以各次 Release 附件中的 `SHA256SUMS.txt` 为准。
 - 安装器 E2E（`checks/installer-test/e2e.ps1 -Setup <0.11.6 安装包>`，最终发布包）：47 项检查通过、失败 0 项。覆盖静默安装与便携数据迁移、覆盖升级保留数据、文件占用回滚、卸载保留/删除数据、重装后彻底卸载、注册表与快捷方式清理、无临时 worker 残留。测试前备份并移除了本机 0.11.5 的开始菜单/桌面快捷方式与卸载注册表项，测试后原样恢复并核对 `DisplayVersion=0.11.5`、`InstallLocation` 与快捷方式存在。
-- 更新交接 E2E（`checks\tmp\relaunch_test.ps1`，最终发布包）：DSH 沙箱会给工作区内的可执行文件受限令牌，工作区内启动的安装程序写 HKCU 会得到 `ERROR_ACCESS_DENIED`，因此把 0.11.6 安装包复制到 `%LOCALAPPDATA%\Temp\luma-e2e-relaunch\` 后从那里运行，安装目标也在 `%TEMP%` 下。先静默安装 0.11.6，再从该目录启动 LumaMusic；带 `--force-close --relaunch --wait-pid <PID>` 启动安装程序，1.8 秒后确认安装程序仍在等待；关闭旧 LumaMusic（PID 35468）后安装程序退出码 0，注册表 `DisplayVersion` 为 0.11.6、`InstallLocation` 为临时安装目录，并观察到新的 `LumaMusic.exe` 进程从该目录启动（PID 19044）。随后关闭测试实例、删除临时目录、恢复本机 0.11.5 注册表与快捷方式，确认没有遗留进程。
+- 更新交接 E2E（`checks\tmp\relaunch_test.ps1`，最终发布包）：DSH 沙箱会给工作区内的可执行文件受限令牌，工作区内启动的安装程序写 HKCU 会得到 `ERROR_ACCESS_DENIED`，因此把 0.11.6 安装包复制到 `%LOCALAPPDATA%\Temp\luma-e2e-relaunch\` 后从那里运行，安装目标也在 `%TEMP%` 下。先静默安装 0.11.6，再从该目录启动 LumaMusic；带 `--force-close --relaunch --wait-pid <PID>` 启动安装程序，1.8 秒后确认安装程序仍在等待；关闭旧 LumaMusic 后安装程序退出码 0，注册表 `DisplayVersion` 为 0.11.6、`InstallLocation` 为临时安装目录，并观察到新的 `LumaMusic.exe` 进程从该目录启动。随后关闭测试实例、删除临时目录、恢复本机 0.11.5 注册表与快捷方式，确认没有遗留进程。
 - 隔离真实窗口（`checks\tmp\updater-ui2\LumaMusic.exe`，1845×2088，D3D12）：设置页截图确认“软件更新”分组（自动检查开关、更新状态、重试检查按钮）和“字体　MiSans（© Xiaomi）”署名正常显示；版本行显示 `Luma Music 0.11.6`。截图时仓库仍为私有，手动检查显示“尚未找到可用的发布版本”，公开后的在线返回另行核对。
 
 ## 实测数据
@@ -31,7 +31,7 @@
 | MiSans SHA-256（Bold） | `c01078cf5e0ca166672612e29ae8c94f3a6b224d047ffbf3801e33003051ec0e` |
 | Release `LumaMusic.exe` | 58,158,592 字节 |
 | 0.11.6 安装包 | 31,068,672 字节 |
-| 更新交接测试 | 等待成立；安装退出码 0；重启新 PID 19044 |
+| 更新交接测试 | 等待成立；安装退出码 0；重启新进程 |
 | 安装器 E2E | 47 通过 / 0 失败 |
 | 自动测试 | 1093 通过 / 31 跳过 / 0 失败 |
 
