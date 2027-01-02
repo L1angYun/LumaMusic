@@ -111,6 +111,8 @@ pub struct App {
     dirty: bool,
     notice: Option<(Instant, String)>,
     cover: Option<TextureHandle>,
+    art_pending: bool,
+    had_lyrics_before_switch: bool,
     palette: [[f32; 3]; 4],
     background: Option<background::Background>,
     dock_glass: Option<TextureHandle>,
@@ -360,6 +362,8 @@ impl App {
                 .or_else(|| lib.load_warning.clone())
                 .map(|s| (Instant::now(), s)),
             cover: None,
+            art_pending: false,
+            had_lyrics_before_switch: false,
             palette,
             background,
             dock_glass: None,
@@ -654,7 +658,7 @@ impl App {
         self.dirty = true;
         if self.current == Some(i) {
             self.lines = lines;
-            self.karaoke = Default::default();
+            self.karaoke.prepare_for_new_lines();
             self.lyric_open = true;
             if self.deep {
                 self.queue_open = false;
@@ -684,18 +688,23 @@ impl App {
     fn load_art(&mut self, ctx: &Context) {
         let path = self.track().path;
         // Replace art and palette together on the worker reply, without a
-        // transient flash of the fallback palette between two real covers.
+        // transient flash of the fallback palette or an empty lyrics void.
         if path.as_os_str().is_empty() {
+            self.art_pending = false;
+            self.had_lyrics_before_switch = false;
             self.cover = None;
             self.palette = DEFAULT_PALETTE;
+            self.lines.clear();
+            self.karaoke = Default::default();
+            return;
         }
+        self.had_lyrics_before_switch = self.has_lyric_panel();
+        self.art_pending = true;
+        self.karaoke.begin_track_change();
         self.lines.clear();
-        self.karaoke = Default::default();
-        if !path.as_os_str().is_empty() {
-            let linked = self.track().lyric_file;
-            let _ = self.art_tx.send((path, linked));
-            ctx.request_repaint();
-        }
+        let linked = self.track().lyric_file;
+        let _ = self.art_tx.send((path, linked));
+        ctx.request_repaint();
     }
 
     fn thumb(&mut self, ui: &mut Ui, r: Rect, index: usize) {
@@ -915,10 +924,12 @@ impl App {
                 }
                 Msg::Art(p, linked, img, palette, lines) => {
                     if !self.deck.active() && self.remote.is_none() && p == self.track().path {
+                        self.art_pending = false;
+                        self.had_lyrics_before_switch = false;
                         if self.track().lyric_file == linked {
                             self.lines = lines;
                         }
-                        self.karaoke = Default::default();
+                        self.karaoke.prepare_for_new_lines();
                         self.palette = palette;
                         self.cover = img.as_ref().map(|cover| texture(ctx, cover));
                     }

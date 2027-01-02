@@ -46,6 +46,38 @@ impl LyricTiming {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ShowContext {
+    pub scrubbing: bool,
+    pub energy: f32,
+    pub beat: f32,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ReanchorMode {
+    #[default]
+    None,
+    Hard,
+    Smooth,
+    Scrub,
+}
+
+#[derive(Clone)]
+struct DrawnRow {
+    index: usize,
+    origin: Pos2,
+    galley: Arc<Galley>,
+    alpha: f32,
+    fade: f32,
+}
+
+struct Departing {
+    rows: Vec<DrawnRow>,
+    elapsed: f32,
+    duration: f32,
+    direction: f32,
+}
+
 #[derive(Default)]
 pub struct Karaoke {
     // The top of this line is 'offset' points below the reading position.
@@ -73,6 +105,29 @@ pub struct Karaoke {
     shaped: Vec<(usize, Arc<Galley>)>,
     shaped_atlas: Option<Weak<egui::epaint::mutex::Mutex<egui::epaint::TextureAtlas>>>,
     shaped_geometry: (u32, u32),
+    // Continuous visual transition channels ("潮汐聚焦"):
+    play_mix: f32,
+    play_mix_init: bool,
+    browse_mix: f32,
+    browse_mix_init: bool,
+    line_focus: Vec<f32>,
+    companion_focus: Vec<f32>,
+    focus_init: bool,
+    wait_slot_mix: f32,
+    last_wait: Option<(Wait, f32)>,
+    hover_rect: Option<Rect>,
+    hover_alpha: f32,
+    // Purely visual vertical settle offset for nearby seeks / click-to-seek
+    // and scrub previews; absorbed into `offset` immediately if the user drags.
+    visual_glide: f32,
+    reanchor: ReanchorMode,
+    last_drawn: Vec<DrawnRow>,
+    last_active: Option<usize>,
+    departing: Option<Departing>,
+    enter_elapsed: f32,
+    enter_duration: f32,
+    enter_direction: f32,
+    pending_swap: bool,
 }
 
 const SHAPED_ROWS: usize = 96;
@@ -88,12 +143,153 @@ impl Karaoke {
         self.browsing_until = 0.0;
         self.pressed_time = None;
         self.fling = 0.;
+        self.visual_glide = 0.0;
+        self.reanchor = ReanchorMode::Hard;
+    }
+
+    /// Smoothly re-anchor after a user seek or lyric click: glides directly
+    /// from the row's last rendered screen Y if visible, or cross-dissolves
+    /// across long jumps instead of teleporting in one frame.
+    pub(crate) fn smooth_seek(&mut self) {
+        self.anchor = None;
+        self.velocity = 0.0;
+        self.trail = 0.;
+        self.offset = 0.0;
+        self.browsing_until = 0.0;
+        self.pressed_time = None;
+        self.fling = 0.;
+        self.reanchor = ReanchorMode::Smooth;
+    }
+
+    /// Continuous preview while dragging the progress rail.
+    pub(crate) fn smooth_scrub(&mut self) {
+        self.anchor = None;
+        self.velocity = 0.0;
+        self.trail = 0.;
+        self.offset = 0.0;
+        self.browsing_until = 0.0;
+        self.pressed_time = None;
+        self.fling = 0.;
+        self.reanchor = ReanchorMode::Scrub;
+    }
+
+    /// Capture currently visible lines as a softly fading outgoing layer
+    /// before a track change or lyric replacement so the column never flashes
+    /// to an empty void while the background worker loads the next file.
+    pub(crate) fn begin_track_change(&mut self) {
+        self.pressed_time = None;
+        self.browsing_until = 0.0;
+        self.fling = 0.0;
+        self.velocity = 0.0;
+        self.trail = 0.0;
+        self.visual_glide = 0.0;
+        if self.departing.is_none() && !self.last_drawn.is_empty() {
+            self.departing = Some(Departing {
+                rows: std::mem::take(&mut self.last_drawn),
+                elapsed: 0.0,
+                duration: 0.17,
+                direction: 1.0,
+            });
+        }
+        self.pending_swap = true;
+    }
+
+    /// Reset playback/layout caches for incoming lyrics while preserving any
+    /// outgoing ghost layer so old and new verses crossfade continuously.
+    pub(crate) fn prepare_for_new_lines(&mut self) {
+        self.begin_track_change();
+        let departing = self.departing.take();
+        let timing = self.timing;
+        let play_mix = self.play_mix;
+        let play_mix_init = self.play_mix_init;
+        *self = Self {
+            timing,
+            departing,
+            play_mix,
+            play_mix_init,
+            pending_swap: true,
+            ..Default::default()
+        };
+    }
+
+    pub(crate) fn has_departing(&self) -> bool {
+        self.departing.is_some()
+    }
+
+    /// Paint only the fading outgoing lyrics while waiting for the next
+    /// track's lyric file or after switching to an instrumental track.
+    pub(crate) fn show_departing(&mut self, ui: &mut Ui, rect: Rect, reduced: bool) {
+        let (dt, focused, minimized) = ui.input(|i| {
+            (
+                i.unstable_dt.clamp(0., 0.065),
+                i.focused,
+                i.viewport().minimized == Some(true),
+            )
+        });
+        if minimized || rect.width() < 40.0 || rect.height() < 40.0 || !ui.is_rect_visible(rect) {
+            self.departing = None;
+            return;
+        }
+        let reduced = reduced || !focused;
+        let painter = ui.painter().with_clip_rect(rect);
+        if self.step_and_paint_departing(&painter, dt, reduced) && focused {
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn step_and_paint_departing(&mut self, painter: &Painter, dt: f32, reduced: bool) -> bool {
+        let Some(dep) = self.departing.as_mut() else {
+            return false;
+        };
+        let duration = if reduced {
+            dep.duration.min(0.10)
+        } else {
+            dep.duration
+        };
+        dep.elapsed += dt;
+        if dep.elapsed >= duration || duration <= 0.0 {
+            self.departing = None;
+            return false;
+        }
+        let t = (dep.elapsed / duration).clamp(0.0, 1.0);
+        let fade_out = 1.0 - smooth(t);
+        let drift = if reduced {
+            0.0
+        } else {
+            -dep.direction * 14.0 * ease_out_cubic(t)
+        };
+        let blur = if reduced { 0.0 } else { 1.4 * smooth(t) };
+        for row in &dep.rows {
+            let alpha = row.alpha * fade_out;
+            if alpha <= 0.008 {
+                continue;
+            }
+            draw_line(
+                painter,
+                pos2(row.origin.x, row.origin.y + drift),
+                row.galley.clone(),
+                LineStyle {
+                    alpha,
+                    blur,
+                    cursor: None,
+                    reduced,
+                    playing: false,
+                    play_mix: 0.0,
+                    scale: 1.0,
+                    companion_alpha: 1.0,
+                    fade: row.fade,
+                },
+            );
+        }
+        true
     }
 
     pub(crate) fn set_timing(&mut self, timing: LyricTiming) {
         if timing != self.timing {
             // Even a 50 ms output change can move a syllable under a held
             // pointer. Discard the old click and follow the new clock at once.
+            self.last_drawn.clear();
+            self.departing = None;
             self.follow_position();
             self.timing = timing;
         }
@@ -102,9 +298,38 @@ impl Karaoke {
     pub(crate) fn cue(&mut self, lines: &[Line], position: f32) -> Cue {
         let source = (lines.as_ptr() as usize, lines.len());
         if self.source != Some(source) {
+            let had_source = self.source.is_some();
+            let old_drawn = std::mem::take(&mut self.last_drawn);
+            let old_departing = self.departing.take();
+            let pending_swap = self.pending_swap;
+            let play_mix = self.play_mix;
+            let play_mix_init = self.play_mix_init;
+            let departing = if old_departing.is_some() {
+                old_departing
+            } else if had_source && !old_drawn.is_empty() {
+                Some(Departing {
+                    rows: old_drawn,
+                    elapsed: 0.0,
+                    duration: 0.16,
+                    direction: 1.0,
+                })
+            } else {
+                None
+            };
+            let arm_enter = departing.is_some() || pending_swap;
             *self = Self {
                 source: Some(source),
                 timing: self.timing,
+                departing,
+                play_mix,
+                play_mix_init,
+                enter_elapsed: 0.0,
+                enter_duration: if arm_enter {
+                    crate::design::MOTION_LYRIC_SWAP
+                } else {
+                    0.0
+                },
+                enter_direction: 1.0,
                 ..Default::default()
             };
         }
@@ -134,6 +359,7 @@ impl Karaoke {
         cue
     }
 
+    #[cfg(test)]
     pub fn show(
         &mut self,
         ui: &mut Ui,
@@ -142,6 +368,27 @@ impl Karaoke {
         position: f32,
         playing: bool,
         reduced: bool,
+    ) -> Option<f32> {
+        self.show_immersive(
+            ui,
+            rect,
+            lines,
+            position,
+            playing,
+            reduced,
+            ShowContext::default(),
+        )
+    }
+
+    pub(crate) fn show_immersive(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        lines: &[Line],
+        position: f32,
+        playing: bool,
+        reduced: bool,
+        sctx: ShowContext,
     ) -> Option<f32> {
         let (now, dt, focused, minimized) = ui.input(|i| {
             (
@@ -154,7 +401,11 @@ impl Karaoke {
             )
         });
         if lines.is_empty() {
-            *self = Self::default();
+            if self.departing.is_some() {
+                self.show_departing(ui, rect, reduced);
+            } else {
+                *self = Self::default();
+            }
             return None;
         }
         if minimized || rect.width() < 40.0 || rect.height() < 40.0 || !ui.is_rect_visible(rect) {
@@ -162,6 +413,8 @@ impl Karaoke {
             self.velocity = 0.0;
             self.trail = 0.;
             self.fling = 0.;
+            self.visual_glide = 0.0;
+            self.departing = None;
             self.pointer_activity = None;
             return None;
         }
@@ -188,8 +441,13 @@ impl Karaoke {
         let response = ui.interact(rect, ui.id().with("karaoke"), Sense::click_and_drag());
         let elapsed = position - self.previous_time;
         let jump = !(-0.025..=0.8).contains(&elapsed) || (!playing && elapsed.abs() > 0.025);
-        if timed && (jump || (playing && !self.was_playing && self.browsing_until > 0.0)) {
-            self.follow_position();
+        let resuming_from_browse = playing && !self.was_playing && self.browsing_until > 0.0;
+        if timed && (jump || resuming_from_browse) && self.reanchor == ReanchorMode::None {
+            if sctx.scrubbing {
+                self.smooth_scrub();
+            } else {
+                self.smooth_seek();
+            }
         }
         self.was_playing = playing;
         self.previous_time = position;
@@ -225,7 +483,13 @@ impl Karaoke {
         };
         let shift = wheel + response.drag_delta().y + coast;
         if shift != 0.0 || response.dragged() {
-            self.offset += shift.clamp(-rect.height(), rect.height());
+            // Absorb any residual glide into manual scroll so user input
+            // immediately owns the lyric position with zero fight or jump.
+            self.offset += self.visual_glide + shift.clamp(-rect.height(), rect.height());
+            self.visual_glide = 0.0;
+            self.reanchor = ReanchorMode::None;
+            self.enter_duration = 0.0;
+            self.departing = None;
             self.velocity = 0.0;
             self.trail = 0.;
             self.browsing_until = now + 4.0;
@@ -234,9 +498,60 @@ impl Karaoke {
         // pulling it back under the pointer. Playback or a seek restores focus.
         let browsing =
             !timed || (self.browsing_until > 0.0 && (!playing || now < self.browsing_until));
+
+        // Continuous play/pause and browse/follow transition channels.
+        let mut needs_repaint = false;
+        let target_play = f32::from(playing);
+        if !self.play_mix_init || reduced {
+            self.play_mix = target_play;
+            self.play_mix_init = true;
+        } else {
+            let (next, moving) = approach_linear(
+                self.play_mix,
+                target_play,
+                dt,
+                crate::design::MOTION_LYRIC_PLAY,
+                false,
+            );
+            self.play_mix = next;
+            needs_repaint |= moving;
+        }
+        let play_mix = smooth(self.play_mix);
+
+        let target_browse = f32::from(browsing && timed);
+        if !self.browse_mix_init || reduced {
+            self.browse_mix = target_browse;
+            self.browse_mix_init = true;
+        } else {
+            let (next, moving) = approach_linear(
+                self.browse_mix,
+                target_browse,
+                dt,
+                crate::design::MOTION_LYRIC_BROWSE,
+                false,
+            );
+            self.browse_mix = next;
+            needs_repaint |= moving;
+        }
+        let browse_mix = smooth(self.browse_mix);
+
         let wait = cue.wait.filter(|_| !browsing);
-        let slot = wait.map_or(0.0, |w| w.visibility(position, reduced) * size * 0.56);
+        if let Some(w) = wait {
+            self.last_wait = Some((w, position));
+        }
+        let target_wait_vis = wait.map_or(0.0, |w| w.visibility(position, reduced));
+        let (next_wait_mix, wait_moving) =
+            approach_exp(self.wait_slot_mix, target_wait_vis, dt, 0.085, reduced);
+        self.wait_slot_mix = next_wait_mix;
+        if self.wait_slot_mix <= 0.002 && wait.is_none() {
+            self.wait_slot_mix = 0.0;
+            self.last_wait = None;
+        } else {
+            needs_repaint |= wait_moving;
+        }
+        let slot = self.wait_slot_mix * size * 0.56;
         let extra_gap = |i: usize| if i + 1 == active { slot } else { 0.0 };
+
         // Scrolling and drawing revisit the same few lines. Keep their shaped
         // rows for the whole lyric, not just this frame: `layout_line` runs
         // `layout_job` (and the balanced two-row search) for every visible
@@ -268,6 +583,7 @@ impl Karaoke {
             galley
         };
         let pitch = |index| layout(index).size().y + gap;
+        let reanchor = std::mem::take(&mut self.reanchor);
         if browsing {
             // Re-base on the next visible line instead of accumulating a
             // potentially large absolute offset for the whole song.
@@ -336,13 +652,79 @@ impl Karaoke {
                 let first_height = first.rows.first().map_or(size * 1.22, |row| row.height());
                 reading_offset(rect, focus, first_height, height, progress)
             };
+
+            // Handle discontinuous re-anchors (seeks, lyric clicks, browse return)
+            // without corrupting anchor/velocity invariants.
+            if matches!(reanchor, ReanchorMode::Smooth | ReanchorMode::Scrub)
+                && !self.last_drawn.is_empty()
+            {
+                let direction = match self.last_active {
+                    Some(prev) if active > prev => 1.0,
+                    Some(prev) if active < prev => -1.0,
+                    _ => {
+                        if elapsed >= 0.0 {
+                            1.0
+                        } else {
+                            -1.0
+                        }
+                    }
+                };
+                if let Some(prev_row) = self.last_drawn.iter().find(|r| r.index == active) {
+                    if !reduced {
+                        let new_y = focus + target;
+                        let delta = (prev_row.origin.y - new_y)
+                            .clamp(-rect.height() * 0.85, rect.height() * 0.85);
+                        if delta.abs() > 1.5 {
+                            self.visual_glide = delta;
+                        }
+                    }
+                } else if reanchor == ReanchorMode::Smooth {
+                    // Long-distance jump: fade out previous visible rows and
+                    // softly glide in the destination verse instead of flying
+                    // across dozens of lines or snapping hard.
+                    self.departing = Some(Departing {
+                        rows: std::mem::take(&mut self.last_drawn),
+                        elapsed: 0.0,
+                        duration: 0.15,
+                        direction,
+                    });
+                    self.enter_elapsed = 0.0;
+                    self.enter_duration = if reduced {
+                        0.10
+                    } else {
+                        crate::design::MOTION_LYRIC_SWAP
+                    };
+                    self.enter_direction = direction;
+                    self.visual_glide = 0.0;
+                } else if !reduced {
+                    // Scrubbing across a large gap: light directional micro-drift.
+                    self.visual_glide = direction * (size * 0.42);
+                }
+            }
+
             if anchor != active {
                 if anchor.abs_diff(active) <= 4 {
                     let distance: f32 = (anchor.min(active)..anchor.max(active)).map(pitch).sum();
                     self.offset += if active > anchor { distance } else { -distance };
                 } else {
-                    // Skip the intervening verses when seeking across the track.
-                    self.offset = if active > anchor { size } else { -size };
+                    // Far change while already anchored: cross-dissolve smoothly.
+                    let direction = if active > anchor { 1.0 } else { -1.0 };
+                    if !self.last_drawn.is_empty() {
+                        self.departing = Some(Departing {
+                            rows: std::mem::take(&mut self.last_drawn),
+                            elapsed: 0.0,
+                            duration: 0.15,
+                            direction,
+                        });
+                        self.enter_elapsed = 0.0;
+                        self.enter_duration = if reduced {
+                            0.10
+                        } else {
+                            crate::design::MOTION_LYRIC_SWAP
+                        };
+                        self.enter_direction = direction;
+                    }
+                    self.offset = target;
                     self.velocity = 0.0;
                     self.trail = 0.;
                 }
@@ -364,18 +746,61 @@ impl Karaoke {
                 self.offset = target + next;
                 self.velocity = velocity;
                 self.trail = trail;
+                needs_repaint = true;
             }
         }
+
+        // Decay purely visual glide smoothly (responsive during scrub, silky on seeks).
+        if reduced || self.visual_glide.abs() <= 0.15 {
+            self.visual_glide = 0.0;
+        } else if dt > 0.0 {
+            let tau = if sctx.scrubbing { 0.052 } else { 0.082 };
+            self.visual_glide *= (-dt / tau).exp();
+            if self.visual_glide.abs() <= 0.15 {
+                self.visual_glide = 0.0;
+            } else {
+                needs_repaint = true;
+            }
+        }
+
+        // Advance incoming swap reveal clock.
+        let mut enter_active = false;
+        if self.enter_duration > 0.0 {
+            self.enter_elapsed += dt;
+            if self.enter_elapsed >= self.enter_duration {
+                self.enter_duration = 0.0;
+                self.enter_elapsed = 0.0;
+            } else {
+                enter_active = true;
+                needs_repaint = true;
+            }
+        }
+
+        // Paint outgoing departing lines underneath incoming lyrics.
+        if self.step_and_paint_departing(&painter, dt, reduced) {
+            needs_repaint = true;
+        }
+
         self.anchor = Some(anchor);
+        self.last_active = Some(active);
         let mut first = anchor;
-        let mut top = focus + self.offset;
-        if let Some(wait) = wait {
+        let mut top = focus + self.offset + self.visual_glide;
+        if self.wait_slot_mix > 0.005
+            && let Some((draw_w, wait_pos)) = wait.map(|w| (w, position)).or(self.last_wait)
+        {
             draw_wait(
                 &painter,
                 pos2(rect.left() + size * 0.36, top - (gap + slot) * 0.5),
                 size,
-                wait,
-                position,
+                draw_w,
+                wait_pos,
+                self.wait_slot_mix,
+                now as f32,
+                if playing {
+                    (sctx.energy * 0.65 + sctx.beat * 0.35).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                },
                 reduced,
             );
         }
@@ -393,6 +818,14 @@ impl Karaoke {
         } else {
             anchor as f32
         };
+
+        // Ensure per-line focus trackers match line count cleanly.
+        if self.line_focus.len() != lines.len() {
+            self.line_focus.resize(lines.len(), 0.0);
+            self.companion_focus.resize(lines.len(), 0.0);
+            self.focus_init = false;
+        }
+
         let pointer = response
             .interact_pointer_pos()
             .or_else(|| response.hover_pos());
@@ -425,7 +858,21 @@ impl Karaoke {
                 }
             })
         };
+
+        // First pass: collect visible rows so hover pill & scrub marker paint
+        // cleanly behind text and `last_drawn` records exact screen origins.
+        struct VisibleRow {
+            index: usize,
+            origin: Pos2,
+            galley: Arc<Galley>,
+            hit: Rect,
+            distance: f32,
+            hover: bool,
+            selected: bool,
+        }
+        let mut visible: Vec<VisibleRow> = Vec::with_capacity(14);
         let mut pointed_time = None;
+        let mut hover_target: Option<Rect> = None;
         for (index, line) in lines.iter().enumerate().skip(first) {
             if top > rect.bottom() + gap {
                 break;
@@ -449,76 +896,263 @@ impl Karaoke {
             let hover = timed
                 && (response.hovered() || response.clicked())
                 && pointer.is_some_and(|p| hit.contains(p));
-            let intent = if hover { feedback } else { 0. };
             if hover {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 pointed_time = Some(line.time);
-            }
-            if intent > 0. {
-                let bounds = Rect::from_min_size(origin, galley.size())
-                    .expand2(vec2(size * 0.30, gap * 0.18))
-                    .intersect(hit);
-                let strength = if response.is_pointer_button_down_on() {
-                    24.
-                } else {
-                    12.
-                };
-                painter.rect_filled(
-                    bounds,
-                    size * 0.32,
-                    Color32::from_white_alpha((strength * intent) as u8),
+                hover_target = Some(
+                    Rect::from_min_size(origin, galley.size())
+                        .expand2(vec2(size * 0.30, gap * 0.18))
+                        .intersect(hit),
                 );
             }
-
             let selected = cue.selected(index, line, position);
-            let focus_amount = if browsing || reduced || !playing || jump {
+            visible.push(VisibleRow {
+                index,
+                origin,
+                galley,
+                hit,
+                distance,
+                hover,
+                selected,
+            });
+        }
+
+        // Smoothly glide and fade the hover glass pill between lyric rows.
+        let target_hover_alpha = if hover_target.is_some() {
+            feedback
+        } else {
+            0.0
+        };
+        let (next_ha, ha_moving) =
+            approach_exp(self.hover_alpha, target_hover_alpha, dt, 0.06, reduced);
+        self.hover_alpha = next_ha;
+        needs_repaint |= ha_moving;
+        if let Some(target_r) = hover_target {
+            if let Some(cur_r) = self.hover_rect {
+                if reduced || self.hover_alpha <= 0.02 {
+                    self.hover_rect = Some(target_r);
+                } else {
+                    let k = -(-dt / 0.055).exp_m1();
+                    let next_r = Rect::from_min_max(
+                        cur_r.min.lerp(target_r.min, k),
+                        cur_r.max.lerp(target_r.max, k),
+                    );
+                    if (next_r.min - target_r.min).length_sq() > 0.25
+                        || (next_r.max - target_r.max).length_sq() > 0.25
+                    {
+                        needs_repaint = true;
+                        self.hover_rect = Some(next_r);
+                    } else {
+                        self.hover_rect = Some(target_r);
+                    }
+                }
+            } else {
+                self.hover_rect = Some(target_r);
+            }
+        } else if self.hover_alpha <= 0.004 {
+            self.hover_rect = None;
+        }
+        if self.hover_alpha > 0.004
+            && let Some(bounds) = self.hover_rect
+        {
+            let pressed_now = response.is_pointer_button_down_on();
+            let strength = if pressed_now { 24.0 } else { 13.0 };
+            let radius = size * 0.32;
+            painter.rect_filled(
+                bounds,
+                radius,
+                Color32::from_white_alpha((strength * self.hover_alpha) as u8),
+            );
+            painter.rect_stroke(
+                bounds,
+                radius,
+                egui::Stroke::new(
+                    1.0 / ui.pixels_per_point(),
+                    Color32::from_white_alpha(
+                        ((if pressed_now { 34.0 } else { 18.0 }) * self.hover_alpha) as u8,
+                    ),
+                ),
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        // Paint visible lyric rows with continuous tidal focus, staggered swap
+        // arrival, delayed companion bloom, subtle active scale, and scrub cue.
+        self.last_drawn.clear();
+        let fade = if timed {
+            rect.height() * 0.135
+        } else {
+            size * 0.87
+        };
+        for (vis_order, row) in visible.into_iter().enumerate() {
+            let index = row.index;
+            let line = &lines[index];
+            let selected = row.selected;
+            let intent = if row.hover { feedback } else { 0.0 };
+
+            // Target line focus: respects word/line timing cues while smoothly
+            // damping every state change (word-timed onset, LRC transition,
+            // pause/resume, browse exit).
+            let raw_target = if browsing || reduced || !playing || jump {
                 f32::from(selected)
             } else if selected {
                 entering_focus(position - line.time, !line.words.is_empty())
             } else if index < active {
                 let end = explicit_phrase_end(line).map_or(focus_start, |t| t.max(focus_start));
-                leaving_focus(position - end, distance)
+                leaving_focus(position - end, row.distance)
             } else {
-                0.
+                0.0
             };
-            let mut alpha = if !timed {
+            if !self.focus_init || reduced {
+                self.line_focus[index] = raw_target;
+                self.companion_focus[index] = raw_target;
+            } else {
+                let tau = if raw_target >= self.line_focus[index] {
+                    crate::design::MOTION_LYRIC_FOCUS_IN
+                } else {
+                    crate::design::MOTION_LYRIC_FOCUS_OUT
+                };
+                let (next_f, f_moving) =
+                    approach_exp(self.line_focus[index], raw_target, dt, tau, false);
+                self.line_focus[index] = next_f;
+                needs_repaint |= f_moving;
+
+                // Companion (translation / romanization) trails slightly behind
+                // the primary vocal onset so the sung line leads visually.
+                let comp_goal = smooth(((next_f - 0.16) / 0.84).clamp(0.0, 1.0));
+                let (next_c, c_moving) =
+                    approach_exp(self.companion_focus[index], comp_goal, dt, 0.105, false);
+                self.companion_focus[index] = next_c;
+                needs_repaint |= c_moving;
+            }
+            let focus_amount = self.line_focus[index];
+            let companion_focus = self.companion_focus[index];
+
+            // Staggered entrance during discontinuous swap (long seek / track change).
+            let (enter_alpha, enter_shift) = if enter_active {
+                let stagger = if reduced {
+                    0.0
+                } else {
+                    (vis_order as f32 * 0.018).min(0.09)
+                };
+                let span = (self.enter_duration - stagger).max(0.08);
+                let local_t = ((self.enter_elapsed - stagger) / span).clamp(0.0, 1.0);
+                let eased = ease_out_cubic(local_t);
+                let shift = if reduced {
+                    0.0
+                } else {
+                    self.enter_direction * 12.0 * (1.0 - eased)
+                };
+                (smooth(local_t), shift)
+            } else {
+                (1.0, 0.0)
+            };
+
+            let origin = pos2(row.origin.x, row.origin.y + enter_shift);
+
+            // Cinematic depth-of-field luminance blending smoothly with browse mode.
+            let synced_base = if !timed {
                 0.89
-            } else if browsing {
-                0.72
             } else {
-                0.61 - 0.23 * smooth((distance.abs() - 0.8) / 2.3)
+                let depth_drop = 0.28 * smooth((row.distance.abs() - 0.72) / 2.25);
+                let past_dim = if row.distance < -0.45 {
+                    0.045 * smooth((-row.distance - 0.45) / 1.2)
+                } else {
+                    0.0
+                };
+                (0.58 - depth_drop - past_dim).clamp(0.24, 0.62)
             };
+            let mut alpha = egui::lerp(synced_base..=0.76, browse_mix);
             alpha += (1.0 - alpha) * focus_amount;
-            alpha += (0.90 - alpha).max(0.) * intent;
-            let blur = if browsing || selected || reduced {
+            alpha += (0.92 - alpha).max(0.0) * intent;
+            alpha *= enter_alpha;
+
+            // Smooth camera rack-focus defocus: clears smoothly on focus, hover, or browse.
+            let blur = if reduced {
                 0.0
             } else {
-                (1. - intent) * (size * 0.067).min(2.7) * smooth((distance.abs() - 0.62) / 1.92)
+                let raw_blur =
+                    (size * 0.068).min(2.75) * smooth((row.distance.abs() - 0.58) / 1.95);
+                raw_blur * (1.0 - browse_mix) * (1.0 - focus_amount) * (1.0 - intent)
             };
+
+            // Subtle active-line depth prominence (+3% scale anchored at left-center).
+            let row_scale = if reduced || !timed {
+                1.0
+            } else {
+                1.0 + 0.030 * focus_amount * (1.0 - browse_mix)
+            };
+
+            // Delayed translation / romanization luminance lift.
+            let companion_alpha = if !timed || browsing || reduced {
+                1.0
+            } else {
+                0.78 + 0.22 * companion_focus
+            };
+
+            // Scrub preview anchor: slender sky-accent indicator beside the target verse.
+            if sctx.scrubbing && index == active && timed {
+                let main_h = row
+                    .galley
+                    .rows
+                    .first()
+                    .map_or(size * 1.1, |r| r.height())
+                    .clamp(16.0, size * 1.35);
+                let bar_x = (origin.x - size * 0.26).max(rect.left() + 3.0);
+                let bar_rect = Rect::from_center_size(
+                    pos2(bar_x, origin.y + main_h * 0.52),
+                    vec2(3.0, main_h * 0.72),
+                );
+                painter.rect_filled(
+                    bar_rect.expand(2.5),
+                    3.0,
+                    crate::design::ACC.gamma_multiply(0.18 * enter_alpha),
+                );
+                painter.rect_filled(
+                    bar_rect,
+                    1.5,
+                    crate::design::ACC.gamma_multiply(0.92 * enter_alpha),
+                );
+            }
+
             let cursor = if selected && !line.words.is_empty() {
                 Some(sweep_at(line, position, cue.until))
             } else {
                 None
             };
-            let fade = if timed {
-                rect.height() * 0.135
-            } else {
-                size * 0.87
-            };
+
+            self.last_drawn.push(DrawnRow {
+                index,
+                origin: row.origin,
+                galley: row.galley.clone(),
+                alpha,
+                fade,
+            });
+
             draw_line(
                 &painter,
                 origin,
-                galley,
+                row.galley,
                 LineStyle {
                     alpha,
                     blur,
                     cursor,
                     reduced,
                     playing,
+                    play_mix,
+                    scale: row_scale,
+                    companion_alpha,
                     fade,
                 },
             );
+            let _ = row.hit;
         }
+        self.focus_init = true;
+
+        if needs_repaint && focused {
+            ui.ctx().request_repaint();
+        }
+
         // Latch on press so a moving line cannot turn a click into a seek to
         // its neighbour. A drag, discarded press, or replaced file cancels it.
         self.shaped = shaped.into_inner();
@@ -531,7 +1165,7 @@ impl Karaoke {
         if response.clicked() && pointer.is_some_and(|p| rect.contains(p)) {
             let seek = self.pressed_time.take();
             if seek.is_some() {
-                self.follow_position();
+                self.smooth_seek();
                 ui.ctx().request_repaint();
             }
             return seek;
@@ -723,6 +1357,54 @@ fn smooth(x: f32) -> f32 {
     x * x * (3.0 - 2.0 * x)
 }
 
+fn ease_out_cubic(x: f32) -> f32 {
+    let t = 1.0 - x.clamp(0.0, 1.0);
+    1.0 - t * t * t
+}
+
+fn approach_exp(current: f32, target: f32, dt: f32, tau: f32, instant: bool) -> (f32, bool) {
+    let diff = target - current;
+    if instant || diff.abs() <= 0.002 || tau <= 0.0 {
+        return (target, false);
+    }
+    if dt <= 0.0 {
+        return (current, true);
+    }
+    let next = current + diff * -(-dt / tau).exp_m1();
+    if (target - next).abs() <= 0.002 {
+        (target, false)
+    } else {
+        (next, true)
+    }
+}
+
+fn approach_linear(
+    current: f32,
+    target: f32,
+    dt: f32,
+    duration: f32,
+    instant: bool,
+) -> (f32, bool) {
+    let diff = target - current;
+    if instant || diff.abs() <= 0.001 || duration <= 0.0 {
+        return (target, false);
+    }
+    if dt <= 0.0 {
+        return (current, true);
+    }
+    let step = dt / duration;
+    let next = if diff > 0.0 {
+        (current + step).min(target)
+    } else {
+        (current - step).max(target)
+    };
+    if (target - next).abs() <= 0.001 {
+        (target, false)
+    } else {
+        (next, true)
+    }
+}
+
 pub(crate) fn split_translation(text: &str) -> (&str, Option<&str>) {
     text.split_once(" / ")
         .or_else(|| text.split_once('\n'))
@@ -891,9 +1573,27 @@ fn phrase_end(line: &Line) -> f32 {
     line.time + estimate.max(5.8)
 }
 
-fn draw_wait(p: &Painter, origin: Pos2, size: f32, wait: Wait, position: f32, reduced: bool) {
-    let progress = ((position - wait.start) / (wait.end - wait.start)).clamp(0.0, 1.0);
-    let alpha = wait.visibility(position, reduced);
+fn draw_wait(
+    p: &Painter,
+    origin: Pos2,
+    size: f32,
+    wait: Wait,
+    position: f32,
+    slot_mix: f32,
+    clock: f32,
+    energy: f32,
+    reduced: bool,
+) {
+    let progress = ((position - wait.start) / (wait.end - wait.start).max(0.001)).clamp(0.0, 1.0);
+    let alpha = slot_mix.clamp(0.0, 1.0);
+    if alpha <= 0.005 {
+        return;
+    }
+    let beat_lift = if reduced {
+        0.0
+    } else {
+        energy.clamp(0.0, 1.0) * 0.14
+    };
     for i in 0..3 {
         let phase = progress * 3.0 - i as f32;
         let fill = if reduced {
@@ -901,13 +1601,29 @@ fn draw_wait(p: &Painter, origin: Pos2, size: f32, wait: Wait, position: f32, re
         } else {
             smooth(phase)
         };
-        let radius = size * if reduced { 0.12 } else { 0.115 + 0.028 * fill };
-        let c = origin + vec2(size * (0.17 + i as f32 * 0.53), 0.0);
-        p.circle_filled(
-            c,
-            radius,
-            Color32::from_white_alpha(((96.0 + 150.0 * fill) * alpha) as u8),
-        );
+        let breath = if reduced {
+            0.0
+        } else {
+            0.5 + 0.5 * (clock * 2.4 - i as f32 * 0.78).sin()
+        };
+        let radius = size
+            * if reduced {
+                0.12
+            } else {
+                0.112 + 0.028 * fill + (0.010 * breath + 0.012 * beat_lift) * (0.4 + 0.6 * fill)
+            };
+        let lift_y = if reduced {
+            0.0
+        } else {
+            -size * 0.042 * breath * (0.35 + 0.65 * fill)
+        };
+        let c = origin + vec2(size * (0.17 + i as f32 * 0.53), lift_y);
+        if !reduced && fill > 0.04 {
+            let halo_a = ((28.0 + 24.0 * breath) * fill * alpha).clamp(0.0, 64.0) as u8;
+            p.circle_filled(c, radius * 2.05, Color32::from_white_alpha(halo_a));
+        }
+        let core_a = ((88.0 + 148.0 * fill + 18.0 * breath) * alpha).clamp(0.0, 255.0) as u8;
+        p.circle_filled(c, radius, Color32::from_white_alpha(core_a));
     }
 }
 
@@ -1147,6 +1863,9 @@ struct LineStyle {
     cursor: Option<Sweep>,
     reduced: bool,
     playing: bool,
+    play_mix: f32,
+    scale: f32,
+    companion_alpha: f32,
     fade: f32,
 }
 
@@ -1157,12 +1876,20 @@ fn draw_line(painter: &Painter, origin: Pos2, mut galley: Arc<Galley>, style: Li
         cursor,
         reduced,
         playing,
+        play_mix,
+        scale: row_scale,
+        companion_alpha,
         fade,
     } = style;
+    let play_mix = play_mix.clamp(0.0, 1.0);
+    let row_scale = if reduced { 1.0 } else { row_scale };
+    let companion_alpha = companion_alpha.clamp(0.0, 1.0);
+    let has_row_scale = (row_scale - 1.0).abs() > 0.0005;
+    let has_companion_mod = (companion_alpha - 1.0).abs() > 0.005;
     let lift = cursor
-        .filter(|_| playing && !reduced)
-        .map_or(0., |s| s.lift);
-    let sweeping = playing && !reduced && cursor.is_some_and(|s| s.moving);
+        .filter(|_| !reduced && play_mix > 0.01)
+        .map_or(0., |s| s.lift * play_mix);
+    let sweeping = !reduced && cursor.is_some_and(|s| s.moving) && (playing || play_mix > 0.01);
     // Emphasis follows the vocal position, so a paused word keeps its static
     // highlight. Reduced motion removes both the halo and the scale.
     let active = if reduced {
@@ -1186,12 +1913,15 @@ fn draw_line(painter: &Painter, origin: Pos2, mut galley: Arc<Galley>, style: Li
         return;
     }
 
-    // Fast path: non-sweeping lines safely inside the vertical clip fade band
-    // need ZERO per-vertex mesh cloning! Keep Arc<Row> completely shared and
+    // Fast path: non-sweeping, unscaled lines safely inside the vertical clip
+    // fade band need ZERO per-vertex mesh cloning! Keep Arc<Row> shared and
     // apply `alpha` through TextShape::with_opacity_factor.
     let visible_rows = &galley.rows[first..end];
+    let has_companion_rows = galley.rows.iter().any(|r| r.ends_with_newline);
     let safely_inside_fade = cursor.is_none()
         && active.is_none()
+        && !has_row_scale
+        && !(has_companion_mod && has_companion_rows)
         && visible_rows.iter().all(|placed| {
             let top = origin.y + placed.min_y();
             let bottom = origin.y + placed.max_y();
@@ -1264,14 +1994,17 @@ fn draw_line(painter: &Painter, origin: Pos2, mut galley: Arc<Galley>, style: Li
 
     // Only copy the meshes that can actually reach the scissor. This matters
     // for lyrics imported as a single very long paragraph.
+    let total_mid_y = galley.size().y * 0.5;
     let layout = Arc::make_mut(&mut galley);
     let mut glyph_base = Some(0usize);
+    let mut in_companion = false;
     if first != 0 || end < layout.rows.len() {
         layout.rows.truncate(end);
         for row in layout.rows.drain(..first) {
             if row.ends_with_newline {
                 cursor = None;
                 glyph_base = None;
+                in_companion = true;
             } else {
                 if let Some(n) = &mut cursor {
                     *n -= row.glyphs.len() as f32;
@@ -1299,6 +2032,13 @@ fn draw_line(painter: &Painter, origin: Pos2, mut galley: Arc<Galley>, style: Li
     let mut row_char = glyph_base;
     let mut mask: Vec<bool> = Vec::new();
     for placed in &mut layout.rows {
+        let is_companion = in_companion;
+        let row_y_before = placed.pos.y;
+        if has_row_scale {
+            // Anchor subtle active-line scale at left-center so left alignment
+            // stays razor-straight while the phrase gently steps forward.
+            placed.pos.y = total_mid_y + (placed.pos.y - total_mid_y) * row_scale;
+        }
         let y = origin.y + placed.pos.y;
         let height = placed.height();
         placed.pos += offset;
@@ -1319,6 +2059,7 @@ fn draw_line(painter: &Painter, origin: Pos2, mut galley: Arc<Galley>, style: Li
         if row.ends_with_newline {
             cursor = None; // The translated line follows the original's overall focus.
             row_char = None;
+            in_companion = true;
         } else {
             if let Some(n) = &mut cursor {
                 *n -= row.glyphs.len() as f32;
@@ -1374,6 +2115,8 @@ fn draw_line(painter: &Painter, origin: Pos2, mut galley: Arc<Galley>, style: Li
                 pivot = Some((1. + grow, center.x, center.y));
             }
         }
+        let row_opacity_mult = if is_companion { companion_alpha } else { 1.0 };
+        let _ = row_y_before;
         for (quad_index, quad) in row.visuals.mesh.vertices[glyphs]
             .as_chunks_mut::<4>()
             .0
@@ -1396,23 +2139,51 @@ fn draw_line(painter: &Painter, origin: Pos2, mut galley: Arc<Galley>, style: Li
                     vertex.pos.x = cx + (vertex.pos.x - cx) * grow;
                     vertex.pos.y = cy + (vertex.pos.y - cy) * grow;
                 }
+                let unscaled_x = vertex.pos.x;
+                if has_row_scale {
+                    vertex.pos.x *= row_scale;
+                    vertex.pos.y *= row_scale;
+                }
                 vertex.pos.y -= dy;
                 let screen_y = y + vertex.pos.y;
                 let edge = (screen_y - clip.top()).min(clip.bottom() - screen_y);
-                let mut opacity = alpha * smooth(edge / fade);
+                let mut opacity = alpha * row_opacity_mult * smooth(edge / fade);
                 if let Some(x) = sweep {
-                    let phase = (x - vertex.pos.x) / height;
-                    let floor = if playing { 0.58 } else { 0.78 };
-                    let softness = if sweeping { 1.45 } else { 16.0 };
-                    let lit = if sweeping {
+                    let phase = (x - unscaled_x) / height;
+                    let floor = egui::lerp(0.76..=0.56, play_mix);
+                    let lit_factor = if sweeping {
+                        let softness = egui::lerp(12.0..=1.32, play_mix);
                         smooth(0.5 + phase * softness)
+                    } else if play_mix > 0.01 && play_mix < 0.99 {
+                        smooth(0.5 + phase * egui::lerp(14.0..=1.45, play_mix))
                     } else {
                         f32::from(center < x)
                     };
-                    opacity *= floor + (1.0 - floor) * lit;
+                    opacity *= floor + (1.0 - floor) * lit_factor;
                 }
                 vertex.color = vertex.color.gamma_multiply(opacity);
             }
+        }
+        if has_row_scale {
+            row.visuals.mesh_bounds = Rect::from_min_max(
+                pos2(
+                    row.visuals.mesh_bounds.min.x * row_scale,
+                    row.visuals.mesh_bounds.min.y * row_scale,
+                ),
+                pos2(
+                    row.visuals.mesh_bounds.max.x * row_scale,
+                    row.visuals.mesh_bounds.max.y * row_scale,
+                ),
+            );
+        }
+    }
+    if has_row_scale {
+        let mut bounds = Rect::NOTHING;
+        for placed in &layout.rows {
+            bounds = bounds.union(placed.visuals.mesh_bounds.translate(placed.pos.to_vec2()));
+        }
+        if bounds.is_positive() {
+            layout.mesh_bounds = bounds;
         }
     }
 
@@ -1775,6 +2546,9 @@ mod tests {
                     cursor: Some(sweep_at(phrase, at, 99.)),
                     reduced,
                     playing: true,
+                    play_mix: 1.,
+                    scale: 1.,
+                    companion_alpha: 1.,
                     fade: 12.,
                 },
             );
@@ -2042,6 +2816,9 @@ mod tests {
                     cursor: Some(sweep_at(&phrase, 1.6, 3.)),
                     reduced,
                     playing: true,
+                    play_mix: 1.,
+                    scale: 1.,
+                    companion_alpha: 1.,
                     fade: 12.,
                 },
             );
@@ -2577,5 +3354,251 @@ mod tests {
         assert_eq!(sung_chars(&line, 2.5, 4.0), 1.5);
         assert_eq!(sung_chars(&line, 3.5, 4.0), 4.0);
         assert_eq!(sung_chars(&line, 4.0, 4.0), 5.0);
+    }
+
+    #[test]
+    fn approach_helpers_hit_endpoints_and_reverse_continuously() {
+        assert_eq!(ease_out_cubic(0.0), 0.0);
+        assert_eq!(ease_out_cubic(1.0), 1.0);
+        assert!(ease_out_cubic(0.5) > 0.8);
+        assert_eq!(approach_exp(0.2, 1.0, 0.016, 0.085, true), (1.0, false));
+        assert_eq!(approach_linear(0.2, 1.0, 0.016, 0.20, true), (1.0, false));
+
+        for hz in [30, 60, 120] {
+            let dt = 1.0 / hz as f32;
+            let mut v = 0.0;
+            let mut prev = 0.0;
+            for _ in 0..hz {
+                let (next, _) = approach_exp(v, 1.0, dt, 0.085, false);
+                assert!(next >= prev && next <= 1.0);
+                prev = next;
+                v = next;
+            }
+            assert_eq!(v, 1.0);
+        }
+
+        // Mid-flight reversal picks up from current value without jumping.
+        let (mid, moving) = approach_linear(0.0, 1.0, 0.10, 0.20, false);
+        assert!(moving && (mid - 0.5).abs() < 1e-5);
+        let (back, still) = approach_linear(mid, 0.0, 0.05, 0.20, false);
+        assert!(still && back < mid && back > 0.0);
+    }
+
+    #[test]
+    fn smooth_seek_glides_visible_rows_and_crossfades_far_jumps() {
+        let ctx = test_context();
+        let area = Rect::from_min_size(Pos2::ZERO, vec2(440., 560.));
+        let lines: Vec<Line> = (0..32)
+            .map(|i| line(i as f32 * 3.0 + 1.0, &format!("第 {i} 句歌词")))
+            .collect();
+        let mut state = Karaoke::default();
+        let run = |state: &mut Karaoke, time: f64, pos: f32, playing: bool, reduced: bool| {
+            let input = egui::RawInput {
+                screen_rect: Some(area),
+                time: Some(time),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        state.show(ui, area, &lines, pos, playing, reduced);
+                    });
+            });
+        };
+
+        // Initial render at line 0 (lines 0..5 visible).
+        run(&mut state, 0.0, 1.5, true, false);
+        assert_eq!(state.anchor, Some(0));
+        assert!(!state.last_drawn.is_empty());
+
+        // Nearby smooth seek to visible line 2 glides smoothly without velocity spike.
+        state.smooth_seek();
+        run(&mut state, 0.016, 7.5, true, false);
+        assert_eq!(state.anchor, Some(2));
+        assert_eq!(state.velocity, 0.0);
+        let initial_glide = state.visual_glide.abs();
+        assert!(initial_glide > 20.0, "expected glide, got {initial_glide}");
+        for step in 1..=30 {
+            let prev = state.visual_glide.abs();
+            run(
+                &mut state,
+                0.016 * (step + 1) as f64,
+                7.5 + 0.016 * step as f32,
+                true,
+                false,
+            );
+            assert!(state.visual_glide.abs() <= prev + 0.001);
+        }
+        assert!(state.visual_glide.abs() < 2.0);
+
+        // Far smooth seek to off-screen line 25 triggers departing ghost + enter reveal.
+        state.smooth_seek();
+        run(&mut state, 1.0, 76.5, true, false);
+        assert_eq!(state.anchor, Some(25));
+        assert!(state.departing.is_some());
+        assert!(state.enter_duration > 0.0);
+        for step in 1..=25 {
+            run(
+                &mut state,
+                1.0 + 0.016 * step as f64,
+                76.5 + 0.016 * step as f32,
+                true,
+                false,
+            );
+        }
+        assert!(state.departing.is_none());
+        assert_eq!(state.enter_duration, 0.0);
+    }
+
+    #[test]
+    fn manual_scroll_immediately_absorbs_glide_and_never_fights_user() {
+        let ctx = test_context();
+        let area = Rect::from_min_size(Pos2::ZERO, vec2(440., 560.));
+        let lines: Vec<Line> = (0..12)
+            .map(|i| line(i as f32 * 3.0 + 1.0, &format!("歌词行 {i}")))
+            .collect();
+        let mut state = Karaoke::default();
+        let run = |state: &mut Karaoke, time: f64, pos: f32, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(area),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        state.show(ui, area, &lines, pos, true, false);
+                    });
+            });
+        };
+        run(
+            &mut state,
+            0.0,
+            1.5,
+            vec![egui::Event::PointerMoved(area.center())],
+        );
+        state.smooth_seek();
+        run(
+            &mut state,
+            0.016,
+            7.5,
+            vec![egui::Event::PointerMoved(area.center())],
+        );
+        assert!(state.visual_glide.abs() > 10.0);
+
+        // User scrolls mid-glide: glide must be absorbed immediately, never fighting scroll.
+        run(
+            &mut state,
+            0.032,
+            7.52,
+            vec![
+                egui::Event::PointerMoved(area.center()),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, -48.0),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(state.visual_glide, 0.0);
+        assert!(state.browsing_until > 0.0);
+        assert!(state.departing.is_none());
+    }
+
+    #[test]
+    fn track_change_preserves_departing_ghosts_across_clear_and_new_lines() {
+        let ctx = test_context();
+        let area = Rect::from_min_size(Pos2::ZERO, vec2(440., 560.));
+        let track_a = [line(1.0, "旧歌第一句"), line(4.0, "旧歌第二句")];
+        let track_b = [line(1.0, "新歌第一句"), line(4.0, "新歌第二句")];
+        let mut state = Karaoke::default();
+        let run_lines = |state: &mut Karaoke, time: f64, lines: &[Line]| {
+            let input = egui::RawInput {
+                screen_rect: Some(area),
+                time: Some(time),
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        state.show(ui, area, lines, 1.5, true, false);
+                    });
+            })
+        };
+
+        run_lines(&mut state, 0.0, &track_a);
+        state.begin_track_change();
+        assert!(state.has_departing());
+
+        // While next track lyrics load (empty slice), outgoing ghosts still render cleanly.
+        let out = run_lines(&mut state, 0.03, &[]);
+        assert!(
+            out.shapes
+                .iter()
+                .any(|s| matches!(s.shape, egui::Shape::Text(_)))
+        );
+
+        // New track lyrics arrive: departing ghosts continue fading while new lines enter.
+        state.prepare_for_new_lines();
+        assert!(state.has_departing());
+        run_lines(&mut state, 0.06, &track_b);
+        assert!(state.enter_duration > 0.0);
+        for step in 1..=25 {
+            run_lines(&mut state, 0.06 + step as f64 * 0.016, &track_b);
+        }
+        assert!(!state.has_departing());
+        assert_eq!(state.enter_duration, 0.0);
+    }
+
+    #[test]
+    fn pause_resume_and_companion_focus_smooth_normally_and_snap_in_reduced_motion() {
+        let ctx = test_context();
+        let area = Rect::from_min_size(Pos2::ZERO, vec2(440., 560.));
+        let mut l0 = line(1.0, "主唱第一句");
+        l0.translation = "First translation".into();
+        let mut l1 = line(4.0, "主唱第二句");
+        l1.translation = "Second translation".into();
+        let lines = [l0, l1];
+        let mut state = Karaoke::default();
+        let run = |state: &mut Karaoke, time: f64, pos: f32, playing: bool, reduced: bool| {
+            let input = egui::RawInput {
+                screen_rect: Some(area),
+                time: Some(time),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        state.show(ui, area, &lines, pos, playing, reduced);
+                    });
+            });
+        };
+
+        // Start playing at line 0.
+        run(&mut state, 0.0, 1.5, true, false);
+        assert_eq!(state.play_mix, 1.0);
+        assert_eq!(state.line_focus[0], 1.0);
+        assert_eq!(state.line_focus[1], 0.0);
+
+        // Toggle pause: play_mix eases instead of snapping to 0 in one frame.
+        run(&mut state, 0.05, 1.5, false, false);
+        assert!(state.play_mix > 0.0 && state.play_mix < 1.0);
+
+        // Advance to line 1 while playing: focus ramps smoothly and companion lags behind.
+        run(&mut state, 0.08, 4.05, true, false);
+        run(&mut state, 0.12, 4.09, true, false);
+        assert!(state.line_focus[1] > 0.0 && state.line_focus[1] < 1.0);
+        assert!(state.companion_focus[1] <= state.line_focus[1]);
+
+        // Reduced motion snaps focus/play state immediately with zero glide.
+        run(&mut state, 0.16, 4.10, false, true);
+        assert_eq!(state.play_mix, 0.0);
+        assert_eq!(state.visual_glide, 0.0);
+        assert_eq!(state.line_focus[1], 1.0);
     }
 }

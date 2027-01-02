@@ -310,7 +310,7 @@ impl App {
         self.resume_at = 0.;
         self.ledger.reset(0.);
         self.history_index = None;
-        self.karaoke = Default::default();
+        self.karaoke.prepare_for_new_lines();
         let result = if let Some((track, stream)) = &self.remote {
             self.engine
                 .play_stream(stream.reader(), Some(stream.extension()), track.duration)
@@ -384,7 +384,7 @@ impl App {
         if let Err(e) = self.engine.seek(t) {
             self.say(e)
         } else {
-            self.karaoke.follow_position();
+            self.karaoke.smooth_seek();
             self.ledger.reset(t)
         }
     }

@@ -1226,7 +1226,9 @@ pub fn floating(ui: &Ui, r: Rect, radius: f32, base: Color32, highlight: f32) {
 
 fn paint_crystal(ui: &Ui, r: Rect, radius: f32, base: Color32, highlight: f32, shadow: bool) {
     let painter = ui.painter();
-    if !r.is_finite()
+    let op = ui.opacity().clamp(0.0, 1.0);
+    if op <= 0.01
+        || !r.is_finite()
         || !r.is_positive()
         || !painter.is_visible()
         || !ui.is_rect_visible(r.expand(18.0))
@@ -1235,11 +1237,14 @@ fn paint_crystal(ui: &Ui, r: Rect, radius: f32, base: Color32, highlight: f32, s
     }
     if glass_gpu::available(ui.ctx()) {
         let strength = if highlight.is_finite() {
-            highlight.clamp(0.0, 1.0)
+            highlight.clamp(0.0, 1.0) * op
         } else {
             0.0
         };
         let short = r.width().min(r.height());
+        let [br, bg, bb, ba] = base.to_srgba_unmultiplied();
+        let tint = Color32::from_rgba_unmultiplied(br, bg, bb, (f32::from(ba) * op).round() as u8);
+        let shadow_alpha = ((if short > 96.0 { 92.0 } else { 44.0 }) * op).round() as u8;
         let spec = DrawSpec {
             slot_key: 0,
             surface: r,
@@ -1253,15 +1258,15 @@ fn paint_crystal(ui: &Ui, r: Rect, radius: f32, base: Color32, highlight: f32, s
             tint_strength: 1.0,
             wide_mix: 0.0,
             edge_clarity: 0.0,
-            tint: base,
-            rim_key: if shadow { 0.30 } else { 0.38 },
-            rim_cool: if shadow { 0.13 } else { 0.17 },
-            inner_glow: if shadow { 0.08 } else { 0.12 },
-            top_sheen: if shadow { 0.028 } else { 0.038 },
+            tint,
+            rim_key: (if shadow { 0.30 } else { 0.38 }) * op,
+            rim_cool: (if shadow { 0.13 } else { 0.17 }) * op,
+            inner_glow: (if shadow { 0.08 } else { 0.12 }) * op,
+            top_sheen: (if shadow { 0.028 } else { 0.038 }) * op,
             highlight: strength,
             pointer: near_pointer(ui, r, strength),
             shadow: shadow.then(|| GlassShadow {
-                color: Color32::from_black_alpha(if short > 96.0 { 92 } else { 44 }),
+                color: Color32::from_black_alpha(shadow_alpha),
                 offset: vec2(0.0, if short > 96.0 { 12.0 } else { 5.0 }),
                 radius: if short > 96.0 { 54.0 } else { 22.0 },
                 dispersion: 1.65,

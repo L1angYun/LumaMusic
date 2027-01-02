@@ -212,6 +212,19 @@ pub const MOTION_STANDARD: f32 = 0.24;
 pub const MOTION_ENTER: f32 = 0.34;
 /// Cover return from the immersive page.
 pub const MOTION_EXIT: f32 = 0.26;
+/// Immersive lyric focus attack / release damping time constants (seconds).
+pub const MOTION_LYRIC_FOCUS_IN: f32 = 0.085;
+pub const MOTION_LYRIC_FOCUS_OUT: f32 = 0.145;
+/// Smooth luminance and sweep-edge transition when toggling play ↔ pause.
+pub const MOTION_LYRIC_PLAY: f32 = 0.20;
+/// Camera rack-focus transition between synced depth-of-field and manual browse.
+pub const MOTION_LYRIC_BROWSE: f32 = 0.22;
+/// Discontinuous lyric handoff (long seek, track switch, late-arriving lyrics).
+pub const MOTION_LYRIC_SWAP: f32 = 0.24;
+/// Album cover crossfade duration on track switch in the immersive view.
+pub const MOTION_COVER_FADE: f32 = 0.26;
+/// Right-column crossfade between lyrics and queue in split immersive view.
+pub const MOTION_PANEL_SWAP: f32 = 0.24;
 /// Desktop lyrics cadence: the overlay repaints at 30 Hz even when the main
 /// window runs at the display refresh rate.
 pub const OVERLAY_FRAME_MS: u64 = 33;
@@ -997,12 +1010,27 @@ pub fn menu_item(
     }
 }
 pub fn image_rect(ui: &Ui, r: Rect, texture: &TextureHandle, radius: f32, focus: f32) {
+    image_rect_alpha(ui, r, texture, radius, focus, 1.);
+}
+pub fn image_rect_alpha(
+    ui: &Ui,
+    r: Rect,
+    texture: &TextureHandle,
+    radius: f32,
+    focus: f32,
+    alpha: f32,
+) {
+    let alpha = alpha.clamp(0., 1.);
+    if alpha <= 0.001 {
+        return;
+    }
     let aspect = r.width() / r.height() / texture.aspect_ratio();
     let half = vec2(aspect.min(1.), aspect.recip().min(1.)) * 0.5;
     let uv = Rect::from_center_size(pos2(0.5, focus.clamp(half.y, 1. - half.y)), half * 2.);
     Image::new(texture)
         .uv(uv)
         .corner_radius(radius)
+        .tint(Color32::from_white_alpha((alpha * 255.).round() as u8))
         .paint_at(ui, r);
 }
 pub fn gradient(ui: &Ui, r: Rect, left: Color32, right: Color32, vertical: bool) {

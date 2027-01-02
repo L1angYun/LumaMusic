@@ -24,6 +24,20 @@ pub(super) struct Reveal {
     pub lifted_banner: Option<bool>,
     // Keep the departing panel visible until the transport changes sides.
     last_queue: bool,
+    // Smooth immersive crossfade channels (cover, metadata, right-panel swap, beat breath).
+    cover_current: Option<TextureHandle>,
+    cover_prev: Option<TextureHandle>,
+    cover_mix: f32,
+    cover_init: bool,
+    meta_current: (String, String),
+    meta_prev: Option<(String, String)>,
+    meta_mix: f32,
+    meta_init: bool,
+    queue_mix: f32,
+    queue_mix_init: bool,
+    scene_queue_mix: f32,
+    scene_queue_init: bool,
+    beat_breath: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -203,6 +217,193 @@ impl Reveal {
         }
         false
     }
+
+    fn paint_cover(
+        &mut self,
+        ui: &Ui,
+        current: Option<&TextureHandle>,
+        r: Rect,
+        corner: f32,
+        reduced: bool,
+        dt: f32,
+    ) {
+        let cur_id = current.map(TextureHandle::id);
+        let shown_id = self.cover_current.as_ref().map(TextureHandle::id);
+        if !self.cover_init {
+            self.cover_init = true;
+            self.cover_current = current.cloned();
+            self.cover_prev = None;
+            self.cover_mix = 1.0;
+        } else if cur_id != shown_id {
+            self.cover_prev = self.cover_current.take();
+            self.cover_current = current.cloned();
+            self.cover_mix = if reduced { 1.0 } else { 0.0 };
+        }
+        if self.cover_mix < 1.0 {
+            let dur = crate::design::MOTION_COVER_FADE;
+            if reduced || dur <= 0.0 {
+                self.cover_mix = 1.0;
+            } else {
+                self.cover_mix = (self.cover_mix + dt.clamp(0., 1. / 30.) / dur).min(1.0);
+                if self.cover_mix < 1.0 && ui.input(|i| i.focused) {
+                    ui.ctx().request_repaint();
+                }
+            }
+            if self.cover_mix >= 1.0 {
+                self.cover_prev = None;
+            }
+        }
+        let draw_layer = |tex: Option<&TextureHandle>, alpha: f32| {
+            if alpha <= 0.002 {
+                return;
+            }
+            if let Some(t) = tex {
+                image_rect_alpha(ui, r, t, corner, 0.5, alpha);
+            } else {
+                ui.painter().rect_filled(
+                    r,
+                    corner,
+                    crate::design::ARTWORK_FALLBACK.gamma_multiply(alpha),
+                );
+                draw(
+                    ui,
+                    r.center().x,
+                    r.center().y,
+                    r.width() * 0.44,
+                    S::Music,
+                    pale((165. * alpha) as u8),
+                );
+            }
+        };
+        if self.cover_mix < 1.0 {
+            let t = standard(self.cover_mix);
+            draw_layer(self.cover_prev.as_ref(), 1.0);
+            draw_layer(self.cover_current.as_ref(), t);
+        } else {
+            draw_layer(self.cover_current.as_ref(), 1.0);
+        }
+    }
+
+    fn advance_meta(
+        &mut self,
+        ui: &Ui,
+        title: &str,
+        artist: &str,
+        reduced: bool,
+        dt: f32,
+    ) -> (Option<(String, String)>, f32) {
+        if !self.meta_init {
+            self.meta_init = true;
+            self.meta_current = (title.to_owned(), artist.to_owned());
+            self.meta_prev = None;
+            self.meta_mix = 1.0;
+        } else if self.meta_current.0 != title || self.meta_current.1 != artist {
+            self.meta_prev = Some(std::mem::replace(
+                &mut self.meta_current,
+                (title.to_owned(), artist.to_owned()),
+            ));
+            self.meta_mix = 0.0;
+        }
+        if self.meta_mix < 1.0 {
+            let dur = if reduced { 0.10 } else { 0.20 };
+            self.meta_mix = (self.meta_mix + dt.clamp(0., 1. / 30.) / dur).min(1.0);
+            if self.meta_mix < 1.0 && ui.input(|i| i.focused) {
+                ui.ctx().request_repaint();
+            } else if self.meta_mix >= 1.0 {
+                self.meta_prev = None;
+            }
+        }
+        (self.meta_prev.clone(), self.meta_mix)
+    }
+
+    fn advance_queue(&mut self, ui: &Ui, open: bool, reduced: bool, dt: f32) -> f32 {
+        let goal = f32::from(open);
+        if !self.queue_mix_init {
+            self.queue_mix_init = true;
+            self.queue_mix = goal;
+            return goal;
+        }
+        let dur = if reduced {
+            0.10
+        } else {
+            crate::design::MOTION_PANEL_SWAP
+        };
+        let diff = goal - self.queue_mix;
+        if diff.abs() <= 0.001 || dur <= 0.0 {
+            self.queue_mix = goal;
+        } else {
+            let step = dt.clamp(0., 1. / 30.) / dur;
+            self.queue_mix = if diff > 0. {
+                (self.queue_mix + step).min(goal)
+            } else {
+                (self.queue_mix - step).max(goal)
+            };
+            if (goal - self.queue_mix).abs() > 0.001 && ui.input(|i| i.focused) {
+                ui.ctx().request_repaint();
+            } else {
+                self.queue_mix = goal;
+            }
+        }
+        self.queue_mix
+    }
+
+    fn advance_scene_queue(&mut self, ui: &Ui, open: bool, reduced: bool, dt: f32) -> f32 {
+        let goal = f32::from(open);
+        if !self.scene_queue_init {
+            self.scene_queue_init = true;
+            self.scene_queue_mix = goal;
+            return goal;
+        }
+        let dur = if reduced { 0.10 } else { 0.22 };
+        let diff = goal - self.scene_queue_mix;
+        if diff.abs() <= 0.001 || dur <= 0.0 {
+            self.scene_queue_mix = goal;
+        } else {
+            let step = dt.clamp(0., 1. / 30.) / dur;
+            self.scene_queue_mix = if diff > 0. {
+                (self.scene_queue_mix + step).min(goal)
+            } else {
+                (self.scene_queue_mix - step).max(goal)
+            };
+            if (goal - self.scene_queue_mix).abs() > 0.001 && ui.input(|i| i.focused) {
+                ui.ctx().request_repaint();
+            } else {
+                self.scene_queue_mix = goal;
+            }
+        }
+        self.scene_queue_mix
+    }
+
+    fn advance_beat(
+        &mut self,
+        analysis: Option<&audio::Analysis>,
+        playing: bool,
+        reduced: bool,
+        dt: f32,
+    ) -> f32 {
+        if reduced {
+            self.beat_breath = 0.0;
+            return 0.0;
+        }
+        let target = if playing {
+            analysis
+                .map(|a| (a.beat * 0.62 + a.energy * 0.38).clamp(0.0, 1.0))
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let dt = dt.clamp(0.0, 1. / 30.);
+        let tau = if target > self.beat_breath {
+            0.075
+        } else {
+            0.24
+        };
+        self.beat_breath += (target - self.beat_breath) * -(-dt / tau).exp_m1();
+        if self.beat_breath < 0.002 && target == 0.0 {
+            self.beat_breath = 0.0;
+        }
+        self.beat_breath
+    }
 }
 
 // Compose two scene passes over the desktop. Their total coverage is always
@@ -221,13 +422,16 @@ struct AlbumGeometry {
     art: Rect,
     controls_top: f32,
     split: bool,
-    show_words: bool,
     x: f32,
     side: f32,
     full_side: f32,
     opacity: f32,
     departing: bool,
     pulse: f32,
+    panel_alpha: f32,
+    panel_slide_x: f32,
+    queue_mix: f32,
+    beat_breath: f32,
 }
 
 // The cover leads the controls into the split layout, leaving enough room
@@ -236,6 +440,46 @@ fn album_handoff(progress: f32) -> (f32, f32) {
     let travel = 1. - (1. - progress).powi(3);
     let opacity = smooth((2. * progress - 1.).abs());
     (travel, opacity)
+}
+
+fn ease_out_cubic(x: f32) -> f32 {
+    let t = 1. - x.clamp(0., 1.);
+    1. - t * t * t
+}
+
+/// Overlapping eased cross-dissolve between the album/lyrics view (`amount=1`)
+/// and the full-stage scene bar (`amount=0`), avoiding a dead empty midpoint.
+fn scene_ui_weights(amount: f32) -> (f32, f32) {
+    let a = amount.clamp(0., 1.);
+    let album = smooth(((a - 0.36) / 0.64).clamp(0., 1.));
+    let scene = smooth(((0.64 - a) / 0.64).clamp(0., 1.));
+    (album, scene)
+}
+
+/// Independent right-column reveal so hiding/showing lyrics glides cleanly
+/// from the right without the transport controls' midpoint fade dip.
+fn right_panel_reveal(layout_a: f32, reduced: bool) -> (f32, f32) {
+    let alpha = smooth(((layout_a - 0.28) / 0.72).clamp(0., 1.));
+    let slide = if reduced {
+        0.0
+    } else {
+        (1.0 - ease_out_cubic(alpha)) * 22.0
+    };
+    (alpha, slide)
+}
+
+/// Cross-dissolve weights and subtle depth slide between Lyrics (`queue_mix=0`)
+/// and Queue (`queue_mix=1`) inside the split right column.
+fn panel_crossfade(queue_mix: f32, reduced: bool) -> (f32, f32, f32, f32) {
+    let q = queue_mix.clamp(0., 1.);
+    let lyrics_alpha = smooth((1.0 - q / 0.56).clamp(0., 1.));
+    let queue_alpha = smooth(((q - 0.34) / 0.66).clamp(0., 1.));
+    let (lyrics_dx, queue_dx) = if reduced {
+        (0.0, 0.0)
+    } else {
+        (-14.0 * ease_out_cubic(q), 16.0 * (1.0 - ease_out_cubic(q)))
+    };
+    (lyrics_alpha, lyrics_dx, queue_alpha, queue_dx)
 }
 
 fn scene_cover(r: Rect, s: f32) -> Rect {
@@ -521,13 +765,49 @@ impl App {
             0.
         };
         let stage = album_stage(r);
-        let geom = self.album_geometry(ui, stage, scale);
+        let geom = self.album_geometry(ui, stage, scale, analysis.as_ref());
         let opacity = ui.opacity();
-        ui.multiply_opacity((2. * amount - 1.).abs());
-        if amount >= 0.5 {
-            self.album_page(ui, stage, scale, &track, &geom);
-        } else {
-            self.scene_player(ui, r, scale, &track);
+        let (album_alpha, scene_alpha) = scene_ui_weights(amount);
+        if album_alpha > 0.005 {
+            let dy = if self.reduced {
+                0.0
+            } else {
+                -10.0 * (1.0 - album_alpha)
+            };
+            let mut layer = ui.new_child(
+                UiBuilder::new()
+                    .id_salt("immersive-album-layer")
+                    .max_rect(stage.translate(vec2(0., dy))),
+            );
+            if amount < 0.85 {
+                layer.disable();
+            }
+            layer.set_opacity(opacity * album_alpha);
+            self.album_page(
+                &mut layer,
+                stage.translate(vec2(0., dy)),
+                scale,
+                &track,
+                &geom,
+                analysis.as_ref(),
+            );
+        }
+        if scene_alpha > 0.005 {
+            let dy = if self.reduced {
+                0.0
+            } else {
+                14.0 * (1.0 - scene_alpha)
+            };
+            let mut layer = ui.new_child(
+                UiBuilder::new()
+                    .id_salt("immersive-scene-layer")
+                    .max_rect(r.translate(vec2(0., dy))),
+            );
+            if amount > 0.15 {
+                layer.disable();
+            }
+            layer.set_opacity(opacity * scene_alpha);
+            self.scene_player(&mut layer, r.translate(vec2(0., dy)), scale, &track);
         }
         ui.set_opacity(chrome);
         self.moving_art(ui, r, scale, &geom, amount, reveal);
@@ -631,11 +911,21 @@ impl App {
         self.scene_picker(ui, &resp, palette, analysis);
     }
 
-    fn has_lyric_panel(&self) -> bool {
-        !self.lines.is_empty() || self.deck.active()
+    pub(super) fn has_lyric_panel(&self) -> bool {
+        !self.lines.is_empty()
+            || self.deck.active()
+            || (self.art_pending && self.had_lyrics_before_switch)
+            || self.karaoke.has_departing()
     }
 
-    fn album_geometry(&mut self, ui: &Ui, r: Rect, s: f32) -> AlbumGeometry {
+    fn album_geometry(
+        &mut self,
+        ui: &Ui,
+        r: Rect,
+        s: f32,
+        analysis: Option<&audio::Analysis>,
+    ) -> AlbumGeometry {
+        let dt = ui.input(|i| i.unstable_dt.clamp(0., 0.065));
         let split = (self.lyric_open && self.has_lyric_panel()) || self.queue_open;
         if split {
             self.reveal.last_queue = self.queue_open;
@@ -676,19 +966,30 @@ impl App {
                 smooth,
             )
         };
-        let art = Rect::from_center_size(artwork.center(), artwork.size() * (0.89 + 0.11 * pulse));
+        let beat_breath = self
+            .reveal
+            .advance_beat(analysis, playing, self.reduced, dt);
+        let scale_factor = (0.89 + 0.11 * pulse) * (1.0 + 0.009 * beat_breath);
+        let art = Rect::from_center_size(artwork.center(), artwork.size() * scale_factor);
         let showing_split = a >= 0.5;
+        let (panel_alpha, panel_slide_x) = right_panel_reveal(a, self.reduced);
+        let queue_mix = self
+            .reveal
+            .advance_queue(ui, self.queue_open, self.reduced, dt);
         AlbumGeometry {
             art,
             controls_top: artwork.bottom().min(small.bottom() + 12. * s),
             split: showing_split,
-            show_words: showing_split && !self.reveal.last_queue && self.has_lyric_panel(),
             x,
             side,
             full_side,
             opacity,
             departing: split != showing_split,
             pulse,
+            panel_alpha,
+            panel_slide_x,
+            queue_mix,
+            beat_breath,
         }
     }
 
@@ -714,6 +1015,7 @@ impl App {
         } else {
             (target, radius)
         };
+        let dt = ui.input(|i| i.unstable_dt.clamp(0., 0.065));
         let lift = amount * reveal;
         if lift > 0. {
             // Keep a crisp contact shadow near the sleeve. Cache the two
@@ -724,7 +1026,8 @@ impl App {
                 key: [i32; 7],
                 shapes: [Shape; 2],
             }
-            let depth = art.width().min(560.) * (0.68 + 0.32 * album.pulse);
+            let depth =
+                art.width().min(560.) * (0.68 + 0.32 * album.pulse + 0.04 * album.beat_breath);
             let q = [
                 (art.min.x * 2.).round() as i32,
                 (art.min.y * 2.).round() as i32,
@@ -769,7 +1072,8 @@ impl App {
                 ui.painter().add(shape);
             }
         }
-        self.artwork(ui, art, corner);
+        self.reveal
+            .paint_cover(ui, self.cover.as_ref(), art, corner, self.reduced, dt);
         ui.painter().rect_stroke(
             art,
             corner,
@@ -806,9 +1110,16 @@ impl App {
         }
     }
 
-    fn album_page(&mut self, ui: &mut Ui, r: Rect, s: f32, track: &Track, album: &AlbumGeometry) {
+    fn album_page(
+        &mut self,
+        ui: &mut Ui,
+        r: Rect,
+        s: f32,
+        track: &Track,
+        album: &AlbumGeometry,
+        analysis: Option<&audio::Analysis>,
+    ) {
         let AlbumGeometry {
-            show_words,
             split,
             x,
             side,
@@ -816,88 +1127,183 @@ impl App {
             full_side,
             opacity,
             departing,
+            panel_alpha,
+            panel_slide_x,
+            queue_mix,
             ..
         } = *album;
-        if opacity <= 0. {
+        let base_opacity = ui.opacity();
+        let dt = ui.input(|i| i.unstable_dt.clamp(0., 0.065));
+        let mut scrub = None;
+
+        // Transport & metadata column follows `album_handoff` opacity so it
+        // cleanly yields while the cover moves across the stage.
+        if opacity > 0.002 {
+            let mut page = ui.new_child(UiBuilder::new().id_salt("album-page").max_rect(r));
+            if departing {
+                page.disable();
+            }
+            page.set_opacity(base_opacity * opacity);
+            let ui = &mut page;
+            // Keep the transport beneath the moving cover throughout the change
+            // from a large cover to the two-column lyric layout.
+            let (cx, width, y, unit) = if split {
+                (x, side, controls_top, s)
+            } else {
+                let k = s * 1.13;
+                (
+                    r.left() + r.width() * 0.734,
+                    full_side * 0.92,
+                    r.center().y - 163. * k,
+                    k,
+                )
+            };
+            let left = cx - width * 0.5;
+            let end = left + width;
+            let title_w = width - 92. * unit;
+            let (prev_meta, meta_mix) =
+                self.reveal
+                    .advance_meta(ui, &track.title, &track.artist, self.reduced, dt);
+            if meta_mix < 1.0
+                && let Some((old_title, old_artist)) = prev_meta
+            {
+                let out_alpha = smooth((1.0 - meta_mix * 2.1).clamp(0., 1.));
+                if out_alpha > 0.01 {
+                    let dy = if self.reduced { 0.0 } else { -4.0 * meta_mix };
+                    let mut prev_ui =
+                        ui.new_child(UiBuilder::new().id_salt("meta-prev").max_rect(r));
+                    prev_ui.disable();
+                    prev_ui.set_opacity(ui.opacity() * out_alpha);
+                    title_at(
+                        &prev_ui,
+                        pos2(left, y + 38. * unit + dy),
+                        &old_title,
+                        23.5 * unit,
+                        title_w,
+                    );
+                    label(
+                        &prev_ui,
+                        left,
+                        y + 67. * unit + dy,
+                        &old_artist,
+                        20.5 * unit,
+                        1,
+                        pale(181),
+                        title_w,
+                    );
+                }
+            }
+            let in_alpha = if meta_mix < 1.0 {
+                smooth(((meta_mix - 0.18) / 0.82).clamp(0., 1.))
+            } else {
+                1.0
+            };
+            let in_dy = if self.reduced || meta_mix >= 1.0 {
+                0.0
+            } else {
+                6.0 * (1.0 - ease_out_cubic(in_alpha))
+            };
+            let meta_op = ui.opacity();
+            ui.set_opacity(meta_op * in_alpha);
+            title_at(
+                ui,
+                pos2(left, y + 38. * unit + in_dy),
+                &track.title,
+                23.5 * unit,
+                title_w,
+            );
+            label(
+                ui,
+                left,
+                y + 67. * unit + in_dy,
+                &track.artist,
+                20.5 * unit,
+                1,
+                pale(181),
+                title_w,
+            );
+            ui.set_opacity(meta_op);
+            self.album_actions(ui, end - 17. * unit, y + 53. * unit, unit, track.favorite);
+            scrub = self.album_progress(ui, center(cx, y + 108. * unit, width, 24. * unit), unit);
+            self.album_transport(ui, pos2(cx, y + 184. * unit), unit);
+            self.album_volume(ui, center(cx, y + 244. * unit, width, 28. * unit), unit);
+            self.album_tools(ui, pos2(cx, y + 300. * unit), unit, 82. * unit);
+        }
+
+        // Right column (Lyrics ↔ Queue) glides independently from the right
+        // without the transport midpoint blackout and cross-dissolves smoothly.
+        if panel_alpha <= 0.005 {
             return;
         }
-        let mut page = ui.new_child(UiBuilder::new().id_salt("album-page").max_rect(r));
-        if departing {
-            page.disable();
-        }
-        page.set_opacity(ui.opacity() * opacity);
-        let ui = &mut page;
         // Header buttons are fixed-size even in a compact high-DPI window.
         let inset = (57. * s).max(60.);
         let right = rect(
-            r.left() + r.width() * 0.505,
+            r.left() + r.width() * 0.505 + panel_slide_x,
             r.top() + inset,
             r.width() * 0.417,
             r.height() - inset - 34. * s,
         );
-        // Keep the transport beneath the moving cover throughout the change
-        // from a large cover to the two-column lyric layout.
-        let (cx, width, y, unit) = if split {
-            (x, side, controls_top, s)
-        } else {
-            let k = s * 1.13;
-            (
-                r.left() + r.width() * 0.734,
-                full_side * 0.92,
-                r.center().y - 163. * k,
-                k,
-            )
-        };
-        let left = cx - width * 0.5;
-        let end = left + width;
-        let title_w = width - 92. * unit;
-        title_at(
-            ui,
-            pos2(left, y + 38. * unit),
-            &track.title,
-            23.5 * unit,
-            title_w,
-        );
-        label(
-            ui,
-            left,
-            y + 67. * unit,
-            &track.artist,
-            20.5 * unit,
-            1,
-            pale(181),
-            title_w,
-        );
-        self.album_actions(ui, end - 17. * unit, y + 53. * unit, unit, track.favorite);
-        let scrub = self.album_progress(ui, center(cx, y + 108. * unit, width, 24. * unit), unit);
-        self.album_transport(ui, pos2(cx, y + 184. * unit), unit);
-        self.album_volume(ui, center(cx, y + 244. * unit, width, 28. * unit), unit);
-        self.album_tools(ui, pos2(cx, y + 300. * unit), unit, 82. * unit);
-        if split && self.reveal.last_queue {
-            self.queue_view(ui, right);
-        } else if show_words {
-            if self.lines.is_empty() && self.deck.active() {
-                if qq_words_prompt(ui, right, self.deck.words_loading()) {
+        let (lyrics_alpha, lyrics_dx, queue_alpha, queue_dx) =
+            panel_crossfade(queue_mix, self.reduced);
+
+        if lyrics_alpha > 0.005 && self.has_lyric_panel() {
+            let lrect = right.translate(vec2(lyrics_dx, 0.));
+            let mut lchild = ui.new_child(
+                UiBuilder::new()
+                    .id_salt("immersive-lyrics-panel")
+                    .max_rect(lrect),
+            );
+            if departing || queue_mix > 0.25 || panel_alpha < 0.7 {
+                lchild.disable();
+            }
+            lchild.set_opacity(base_opacity * panel_alpha * lyrics_alpha);
+            if self.lines.is_empty() {
+                if self.karaoke.has_departing() {
+                    self.karaoke
+                        .show_departing(&mut lchild, lrect, self.reduced);
+                } else if self.deck.active()
+                    && qq_words_prompt(&mut lchild, lrect, self.deck.words_loading())
+                {
                     self.choose_qq_words();
                 }
-                return;
+            } else {
+                // While dragging, let the user see which lyric they will land on.
+                // The decoder keeps playing uninterrupted until the drag ends.
+                let position = scrub.unwrap_or_else(|| self.position());
+                let timing = karaoke::LyricTiming::new(track.lyric_delay_ms, self.device_offset());
+                self.karaoke.set_timing(timing);
+                let sctx = karaoke::ShowContext {
+                    scrubbing: scrub.is_some(),
+                    energy: analysis.map_or(0., |a| a.energy),
+                    beat: analysis.map_or(0., |a| a.beat),
+                };
+                if let Some(seconds) = self.karaoke.show_immersive(
+                    &mut lchild,
+                    lrect,
+                    &self.lines,
+                    timing.display(position),
+                    self.engine.is_playing() && scrub.is_none(),
+                    self.reduced,
+                    sctx,
+                ) {
+                    self.seek(timing.audio(seconds));
+                    ui.ctx().request_repaint();
+                }
             }
-            // While dragging, let the user see which lyric they will land on.
-            // The decoder keeps playing uninterrupted until the drag ends.
-            let position = scrub.unwrap_or_else(|| self.position());
-            let timing = karaoke::LyricTiming::new(track.lyric_delay_ms, self.device_offset());
-            self.karaoke.set_timing(timing);
-            if let Some(seconds) = self.karaoke.show(
-                ui,
-                right,
-                &self.lines,
-                timing.display(position),
-                self.engine.is_playing() && scrub.is_none(),
-                self.reduced,
-            ) {
-                self.seek(timing.audio(seconds));
-                ui.ctx().request_repaint();
+        }
+
+        if queue_alpha > 0.005 {
+            let qrect = right.translate(vec2(queue_dx, 0.));
+            let mut qchild = ui.new_child(
+                UiBuilder::new()
+                    .id_salt("immersive-queue-panel")
+                    .max_rect(qrect),
+            );
+            if departing || queue_mix < 0.75 || panel_alpha < 0.7 {
+                qchild.disable();
             }
+            qchild.set_opacity(base_opacity * panel_alpha * queue_alpha);
+            self.queue_view(&mut qchild, qrect);
         }
     }
 
@@ -976,10 +1382,12 @@ impl App {
         let scrub = player_rail(ui, bar, "album-progress", value, s, self.reduced);
         if let Some(t) = scrub.update {
             position = duration * t;
-            self.karaoke.follow_position();
             // Show the pending time continuously, restart the decoder only
             // on release. Clicking without dragging also commits immediately.
-            if !scrub.dragging {
+            if scrub.dragging {
+                self.karaoke.smooth_scrub();
+            } else {
+                self.karaoke.smooth_seek();
                 self.seek(position);
                 ui.ctx().request_repaint();
             }
@@ -1272,31 +1680,50 @@ impl App {
             s,
             55. * s,
         );
-        if self.queue_open {
+        let dt = ui.input(|i| i.unstable_dt.clamp(0., 0.065));
+        let sq = self
+            .reveal
+            .advance_scene_queue(ui, self.queue_open, self.reduced, dt);
+        if sq > 0.005 {
+            let sq_alpha = smooth(sq);
+            let sq_dx = if self.reduced {
+                0.0
+            } else {
+                16.0 * (1.0 - ease_out_cubic(sq))
+            };
             let panel_w = (r.width() * 0.365).clamp(320., 485.);
             let inset = (65. * s).max(60.);
             let panel = rect(
-                r.right() - margin - panel_w,
+                r.right() - margin - panel_w + sq_dx,
                 r.top() + inset,
                 panel_w,
                 r.height() - inset - 151. * s,
             );
+            let mut qchild = ui.new_child(
+                UiBuilder::new()
+                    .id_salt("scene-queue-drawer")
+                    .max_rect(panel),
+            );
+            if sq < 0.75 {
+                qchild.disable();
+            }
+            qchild.set_opacity(ui.opacity() * sq_alpha);
             if self.glass {
                 crate::glass::plane(
-                    ui,
+                    &qchild,
                     panel,
                     19.,
                     Color32::from_rgba_unmultiplied(20, 24, 34, 224),
                     if self.reduced { 0. } else { 0.42 },
                 );
             } else {
-                ui.painter().rect_filled(
+                qchild.painter().rect_filled(
                     panel,
                     19.,
-                    Color32::from_rgba_unmultiplied(22, 23, 32, 235),
+                    Color32::from_rgba_unmultiplied(22, 23, 32, (235. * sq_alpha) as u8),
                 );
             }
-            self.queue_view(ui, panel.shrink(11.));
+            self.queue_view(&mut qchild, panel.shrink(11.));
         }
     }
 }
@@ -1861,5 +2288,85 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn scene_ui_and_right_panel_curves_hit_endpoints_and_avoid_empty_midpoint() {
+        assert_eq!(scene_ui_weights(0.0), (0.0, 1.0));
+        assert_eq!(scene_ui_weights(1.0), (1.0, 0.0));
+        let (mid_a, mid_s) = scene_ui_weights(0.5);
+        assert!(
+            mid_a > 0.0 && mid_s > 0.0,
+            "midpoint should cross-dissolve, not blank out"
+        );
+
+        assert_eq!(right_panel_reveal(0.0, false), (0.0, 22.0));
+        assert_eq!(right_panel_reveal(1.0, false), (1.0, 0.0));
+        assert_eq!(right_panel_reveal(0.5, true).1, 0.0);
+
+        let (la0, ldx0, qa0, qdx0) = panel_crossfade(0.0, false);
+        assert_eq!((la0, ldx0, qa0), (1.0, 0.0, 0.0));
+        assert!((qdx0 - 16.0).abs() < 1e-5);
+        let (la1, ldx1, qa1, qdx1) = panel_crossfade(1.0, false);
+        assert_eq!((la1, qa1, qdx1), (0.0, 1.0, 0.0));
+        assert!((ldx1 + 14.0).abs() < 1e-5);
+        let (lam, _, qam, _) = panel_crossfade(0.5, false);
+        assert!(lam > 0.0 && qam > 0.0);
+        let (_, rldx, _, rqdx) = panel_crossfade(0.5, true);
+        assert_eq!((rldx, rqdx), (0.0, 0.0));
+    }
+
+    #[test]
+    fn reveal_queue_metadata_and_beat_reverse_smoothly_and_respect_reduced() {
+        let ctx = Context::default();
+        let mut fx = Reveal::default();
+        let mut sample_queue = |open: bool, reduced: bool, dt: f32| {
+            let mut val = 0.0;
+            let _ = ctx.run(RawInput::default(), |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    val = fx.advance_queue(ui, open, reduced, dt);
+                });
+            });
+            val
+        };
+        assert_eq!(sample_queue(false, false, 0.016), 0.0);
+        let mid = sample_queue(true, false, 0.03);
+        let more = sample_queue(true, false, 0.03);
+        assert!(mid > 0.0 && more > mid && more < 1.0);
+        // Reverse mid-flight: must decrease smoothly from `more` without jumping to 1.
+        let back = sample_queue(false, false, 0.03);
+        assert!(back < more && back > 0.0);
+
+        // Metadata crossfade settles and drops previous title cleanly.
+        let mut sample_meta = |title: &str, artist: &str, reduced: bool, dt: f32| {
+            let mut out = (None, 0.0);
+            let _ = ctx.run(RawInput::default(), |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    out = fx.advance_meta(ui, title, artist, reduced, dt);
+                });
+            });
+            out
+        };
+        let (prev, mix) = sample_meta("Song A", "Artist A", false, 0.016);
+        assert!(prev.is_none() && mix == 1.0);
+        let (prev, mix) = sample_meta("Song B", "Artist B", false, 0.03);
+        assert_eq!(prev, Some(("Song A".to_owned(), "Artist A".to_owned())));
+        assert!(mix > 0.0 && mix < 1.0);
+        for _ in 0..12 {
+            sample_meta("Song B", "Artist B", false, 0.03);
+        }
+        let (prev, mix) = sample_meta("Song B", "Artist B", false, 0.03);
+        assert!(prev.is_none() && mix == 1.0);
+
+        // Beat breath damps smoothly when playing and zeroes instantly under reduced motion.
+        let active = audio::Analysis {
+            energy: 0.8,
+            beat: 0.9,
+            ..Default::default()
+        };
+        let b1 = fx.advance_beat(Some(&active), true, false, 0.016);
+        let b2 = fx.advance_beat(Some(&active), true, false, 0.016);
+        assert!(b1 > 0.0 && b2 > b1 && b2 <= 1.0);
+        assert_eq!(fx.advance_beat(Some(&active), true, true, 0.016), 0.0);
     }
 }
