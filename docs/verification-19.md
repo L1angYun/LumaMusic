@@ -16,9 +16,9 @@
 - `cargo fmt --all -- --check`、`cargo check --offline --all-targets` 通过，0 warning。
 - `cargo test --offline --workspace`：桌面应用 647 项通过、22 项跳过；`luma-core` 132 项通过；`luma-codec` 313 项通过、9 项跳过；`luma-installer` 1 项通过；合计 **1093 项通过、31 项跳过、0 失败**。更新模块覆盖版本比较、稳定版筛选、资产名与摘要校验、大小/重定向限制、说明截断、SHA-256 与下载清理；设置页测试覆盖更新区和字体署名布局；安装器测试覆盖 `--relaunch` 与 `--wait-pid` 参数解析及非法 PID 拒绝。
 - `python -B tools/test_release_boundary.py`：10 项通过；`python -B tools/notices.py checks\tmp\notices-final.txt`：361 crates、255 distinct texts、42 shared references，输出 914,998 字节。
-- Release 构建（`tools/package.py` 的 release 参数，路径重映射开启）：`LumaMusic.exe` 58,162,688 字节，SHA-256 `619ebf743f41893b094f56150bc37d5428f14b63322e6bd9c3daf092a70e62bc`；嵌入该二进制的 0.11.6 安装包 31,068,672 字节，SHA-256 `c6e35c8784697c8e62ec49ec62b7ff0928f5abf10d12c01e419ab49e617c29e1`。
-- 安装器 E2E（`checks/installer-test/e2e.ps1 -Setup <0.11.6 安装包>`）：47 项检查通过、失败 0 项。覆盖静默安装与便携数据迁移、覆盖升级保留数据、文件占用回滚、卸载保留/删除数据、重装后彻底卸载、注册表与快捷方式清理、无临时 worker 残留。测试前备份并移除了本机 0.11.5 的开始菜单/桌面快捷方式与卸载注册表项，测试后原样恢复并核对 `DisplayVersion=0.11.5`、`InstallLocation` 与快捷方式存在。
-- 更新交接 E2E（`checks\tmp\relaunch_test.ps1`）：DSH 沙箱会给工作区内的可执行文件受限令牌，工作区内启动的安装程序写 HKCU 会得到 `ERROR_ACCESS_DENIED`，因此把 0.11.6 安装包复制到 `%LOCALAPPDATA%\Temp\luma-e2e-relaunch\` 后从那里运行，安装目标也在 `%TEMP%` 下。先静默安装 0.11.6，再从该目录启动 LumaMusic；带 `--force-close --relaunch --wait-pid <PID>` 启动安装程序，1.8 秒后确认安装程序仍在等待；关闭旧 LumaMusic 后安装程序退出码 0，注册表 `DisplayVersion` 为 0.11.6、`InstallLocation` 为临时安装目录，并观察到新的 `LumaMusic.exe` 进程从该目录启动（PID 15004）。随后关闭测试实例、删除临时目录、恢复本机 0.11.5 注册表与快捷方式，确认没有遗留进程。
+- Release 构建（`tools/package.py` 的 release 参数，路径重映射与 MSVC 确定性编译开启）：`LumaMusic.exe` 58,158,592 字节，SHA-256 `4f3caa4059b676d4934be4baea6baac212e2a100ecab92664305faececadf747`；嵌入该二进制的 0.11.6 安装包 31,068,672 字节，SHA-256 `4a693b77672d3c3672b6c825840d751c7eec5d29c7a524d3b258d0b3b7f0a2c9`；便携包 `LumaMusic-0.11.6-windows-x64.zip` 30,199,612 字节，SHA-256 `2060f0ccf67b47143e399fb732051f34d31d5ba79772abb58b60403a3d9cd93f`。
+- 安装器 E2E（`checks/installer-test/e2e.ps1 -Setup <0.11.6 安装包>`，最终发布包）：47 项检查通过、失败 0 项。覆盖静默安装与便携数据迁移、覆盖升级保留数据、文件占用回滚、卸载保留/删除数据、重装后彻底卸载、注册表与快捷方式清理、无临时 worker 残留。测试前备份并移除了本机 0.11.5 的开始菜单/桌面快捷方式与卸载注册表项，测试后原样恢复并核对 `DisplayVersion=0.11.5`、`InstallLocation` 与快捷方式存在。
+- 更新交接 E2E（`checks\tmp\relaunch_test.ps1`，最终发布包）：DSH 沙箱会给工作区内的可执行文件受限令牌，工作区内启动的安装程序写 HKCU 会得到 `ERROR_ACCESS_DENIED`，因此把 0.11.6 安装包复制到 `%LOCALAPPDATA%\Temp\luma-e2e-relaunch\` 后从那里运行，安装目标也在 `%TEMP%` 下。先静默安装 0.11.6，再从该目录启动 LumaMusic；带 `--force-close --relaunch --wait-pid <PID>` 启动安装程序，1.8 秒后确认安装程序仍在等待；关闭旧 LumaMusic（PID 35468）后安装程序退出码 0，注册表 `DisplayVersion` 为 0.11.6、`InstallLocation` 为临时安装目录，并观察到新的 `LumaMusic.exe` 进程从该目录启动（PID 19044）。随后关闭测试实例、删除临时目录、恢复本机 0.11.5 注册表与快捷方式，确认没有遗留进程。
 - 隔离真实窗口（`checks\tmp\updater-ui2\LumaMusic.exe`，1845×2088，D3D12）：设置页截图确认“软件更新”分组（自动检查开关、更新状态、重试检查按钮）和“字体　MiSans（© Xiaomi）”署名正常显示；版本行显示 `Luma Music 0.11.6`。截图时仓库仍为私有，手动检查显示“尚未找到可用的发布版本”，公开后的在线返回另行核对。
 
 ## 实测数据
@@ -29,9 +29,9 @@
 | MiSans SHA-256（Regular） | `6aa32ded55e110a95be10080e0c322f2382681cd581c5cbb24f4fd4ce96fbb08` |
 | MiSans SHA-256（Medium） | `b8b1bdea22256904d05d576aa2e53d8092e5f92ea88ed6d68be6d827a82b402d` |
 | MiSans SHA-256（Bold） | `c01078cf5e0ca166672612e29ae8c94f3a6b224d047ffbf3801e33003051ec0e` |
-| Release `LumaMusic.exe` | 58,162,688 字节 |
+| Release `LumaMusic.exe` | 58,158,592 字节 |
 | 0.11.6 安装包 | 31,068,672 字节 |
-| 更新交接测试 | 等待成立；安装退出码 0；重启新 PID 15004 |
+| 更新交接测试 | 等待成立；安装退出码 0；重启新 PID 19044 |
 | 安装器 E2E | 47 通过 / 0 失败 |
 | 自动测试 | 1093 通过 / 31 跳过 / 0 失败 |
 
